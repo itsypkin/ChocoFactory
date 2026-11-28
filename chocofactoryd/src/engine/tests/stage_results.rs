@@ -1159,8 +1159,10 @@ async fn a_send_that_fails_a_write_or_is_dropped_before_its_commit_keeps_no_half
     }
     f.barrier.release(&f.pool).await;
     assert_eq!(f.seen_by_another_process().await, before, "dropped");
-    // The lock and the connection are free again.
-    send().await.unwrap();
+    // The lock and the connection are free again. A stuck gate is not
+    // waiting for an answer, so this one is only recorded.
+    let sent = send().await.unwrap();
+    assert_eq!(sent.action, SendAction::Recorded, "answered while stuck");
     assert_eq!(operator_texts(&f.pool, &f.task_id).await.len(), 1);
     // A failed rescue is reported beside the failure it followed.
     sqlx::query("UPDATE tasks SET status = 'open'")
