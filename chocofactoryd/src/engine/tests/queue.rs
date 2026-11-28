@@ -3539,6 +3539,23 @@ async fn a_send_waits_for_the_task_lock_reads_under_it_and_is_known_by_its_event
     }
 }
 
+/// The launch reads the history before it writes anything, so a refused one
+/// leaves no session behind.
+#[tokio::test]
+async fn a_launch_with_an_unreadable_history_is_refused_and_leaves_no_session() {
+    let q = Q::new(None).await;
+    let id = q.task_at("coding", "stuck").await.id;
+    let damage = "UPDATE workflow_state SET payload = \
+                  json_set(payload, '$.operator_messages', 'x')";
+    sql(&q.pool, damage.into()).await;
+    let retried = q.engine.retry_task(&id, RetryMode::Fresh).await;
+    let err = retried
+        .expect_err("launched without the history")
+        .to_string();
+    assert!(err.contains("unreadable"), "{err}");
+    assert!(q.sessions(&id).await.is_empty());
+}
+
 const PLANNED_FLOW: &str = "name: planned\nworktree: false\nroles:\n  planner: { cli: claude, model: sonnet }\n  coder: { cli: claude, model: sonnet }\n  second-pair-of-eyes: { cli: claude, model: sonnet }\nstages:\n  planning: { kind: agent_turn, role: planner, prompt_file: plan.md, capture: json, on: { ready: coding } }\n  coding: { kind: agent_turn, role: coder, prompt_file: code.md, on: { done: checking } }\n  checking: { kind: agent_turn, role: second-pair-of-eyes, prompt_file: check.md, on: { done: finished } }\n  finished: { kind: terminal }\n";
 
 #[tokio::test]

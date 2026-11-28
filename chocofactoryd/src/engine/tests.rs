@@ -4163,6 +4163,12 @@ async fn a_send_at_a_standing_chat_is_kept_once_and_relayed_only_once_kept() {
     wait_until_events_contain(&pool, &session, "echo:hello").await;
     let send = |text| engine.send_message_or_resume(&task.id, text);
 
+    let sent = send("check the other branch").await.unwrap();
+    assert_eq!(sent.action, SendAction::ChatHandoff);
+    wait_until_events_contain(&pool, &session, "echo:check the other branch").await;
+    let once = ["check the other branch"];
+    assert_eq!(operator_texts(&pool, &task.id).await, once, "kept once");
+
     // Storage refuses the write: an error, with nothing kept. That nothing
     // was relayed either shows in the replies below, which arrive in order.
     sql(&pool, rejecting("no_audit", AUDIT_WRITE)).await;
@@ -4171,12 +4177,8 @@ async fn a_send_at_a_standing_chat_is_kept_once_and_relayed_only_once_kept() {
         err.contains("rejected") && err.contains("nothing was recorded or sent"),
         "{err}"
     );
-    assert!(operator_texts(&pool, &task.id).await.is_empty());
+    assert_eq!(operator_texts(&pool, &task.id).await, once);
     sql(&pool, "DROP TRIGGER no_audit".into()).await;
-
-    let sent = send("check the other branch").await.unwrap();
-    assert_eq!(sent.action, SendAction::ChatHandoff);
-    wait_until_events_contain(&pool, &session, "echo:check the other branch").await;
     // A held or stuck chat is not woken.
     for status in ["pausing", "paused", "stuck"] {
         tasks::update_status(&pool, &task.id, status).await.unwrap();

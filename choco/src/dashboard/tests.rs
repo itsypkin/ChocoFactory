@@ -5943,10 +5943,13 @@ fn exit_report_lists_kept_and_unanswered_files() {
         .push(("bbbb2222-0".into(), "/tmp/two.md".into()));
     app.kept_messages
         .push(("aaaa1111-0".into(), "/tmp/one.md".into()));
+    app.kept_causes
+        .push(("/tmp/one.md".into(), "send failed: nope".into()));
     assert_eq!(
         super::app::exit_report(&app),
         vec![
             "kept message for task aaaa1111: /tmp/one.md".to_string(),
+            "  why it was kept: send failed: nope".to_string(),
             "message for task bbbb2222 got no answer before exit (it may have been recorded): /tmp/two.md"
                 .to_string(),
         ]

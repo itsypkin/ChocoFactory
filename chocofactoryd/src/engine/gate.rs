@@ -262,27 +262,27 @@ impl WorkflowEngine {
             .stages
             .get(&departed.next_stage)
             .is_some_and(|stage| matches!(stage.kind, StageKind::Terminal));
-        let mut sent = SendOutcome {
+        let sent = SendOutcome {
             action: SendAction::GateAnswer,
             message_id: message.id,
             recorded_at: message.recorded_at,
-            // A paused task's departure is recorded and its next stage held.
-            held: is_pause_status(&task.status) && !terminal,
+            held: false,
         };
         let Err(err) = departed.entered else {
-            return Ok(sent);
+            return Ok(SendOutcome {
+                // A paused task's departure is recorded and its next stage
+                // held.
+                held: is_pause_status(&task.status) && !terminal,
+                ..sent
+            });
         };
         // The answer is committed and stays: the task is already past the
         // gate, so it is marked `stuck` where it now is, and `retry` re-enters
         // that stage without asking for the answer again. Mirrors the
         // catch-alls in `finish_detached`/`finish_turn` (#61).
         let next = &departed.next_stage;
-        let reason = if next == gate {
-            format!("stage '{gate}': resumed but the transition failed: {err}")
-        } else {
-            format!("stage '{next}': could not be entered after '{gate}' was resumed: {err}")
-        };
-        sent.held = false;
+        let reason =
+            format!("stage '{next}': could not be entered after '{gate}' was resumed: {err}");
         Err(SendMessageOrResumeError::AfterCommit {
             recorded: Box::new(sent),
             source: Box::new(self.rescue_gate_reply(task_id, &reason, err).await),

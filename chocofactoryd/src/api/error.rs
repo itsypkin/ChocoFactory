@@ -311,6 +311,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_sends_refusal_for_the_tasks_state_is_409_and_a_storage_failure_500() {
+        use SendMessageOrResumeError as Send;
+        for err in [
+            Send::TaskCancelled,
+            Send::TaskClosed,
+            Send::UnknownTaskStatus("lost".into()),
+            Send::StuckWithoutStage {
+                task_id: "t".into(),
+                reason: "r".into(),
+            },
+        ] {
+            let said = err.to_string();
+            let mapped = ApiError::from(err);
+            assert!(matches!(mapped, ApiError::Conflict(_)), "{said}");
+        }
+        let failed = || Send::NotRecorded(EngineError::OperatorHistory("x".into()));
+        for err in [failed(), Send::RescueFailed(Box::new(failed()))] {
+            let mapped = ApiError::from(err);
+            assert!(matches!(mapped, ApiError::Internal(_)), "{mapped:?}");
+        }
+    }
+
+    #[test]
     fn group_retry_refusals_map_to_409() {
         for err in [
             RetryTaskError::BranchStillActive {

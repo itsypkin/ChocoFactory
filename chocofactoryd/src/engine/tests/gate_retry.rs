@@ -899,6 +899,15 @@ async fn a_gate_answer_stops_the_watcher_only_once_it_has_committed() {
     watching("after the dropped answer");
     send().await.unwrap();
     wait_process_gone(p.gate_pid, "the answered gate's command").await;
+
+    // An answer that can't be written marks the task stuck, and a stuck
+    // gate keeps no watcher.
+    let (p, _) = reach_held(Source::ReviewGate).await;
+    sql(&p.pool, rejecting("no_audit", AUDIT_WRITE)).await;
+    let sent = p.engine.send_message_or_resume(&p.task_id, "redo").await;
+    sent.unwrap_err();
+    assert_eq!(runner_slots(&p.engine, &p.task_id), 0, "after the failure");
+    wait_process_gone(p.gate_pid, "the stuck gate's command").await;
 }
 
 /// Replacing a gate's watchers asks every one of them to stop before waiting

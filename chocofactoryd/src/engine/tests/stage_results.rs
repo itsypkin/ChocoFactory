@@ -192,6 +192,22 @@ async fn a_refused_or_discarded_outcome_records_nothing() {
     // The accepted reply was kept whole, markers included; this one not at all.
     assert_eq!(operator_texts(&f.pool, &f.task_id).await, ["note\n/again"]);
     assert_eq!(human_messages(&f.pool, &f.task_id).await.len(), 1);
+    // An unreadable history refuses a good reply before the gate acts on it:
+    // nothing is written and the task is not marked stuck.
+    let payload = f.state().await.payload.to_string();
+    let set_payload = "UPDATE workflow_state SET payload = ?";
+    let damaged = r#"{"operator_messages":"x"}"#;
+    let query = sqlx::query(set_payload).bind(damaged);
+    query.execute(&f.pool).await.unwrap();
+    let err = f.reply("note\n/again").await.unwrap_err().to_string();
+    assert!(
+        err.contains("unreadable") && err.contains("nothing was recorded"),
+        "{err}"
+    );
+    let task = tasks::get(&f.pool, &f.task_id).await.unwrap().unwrap();
+    assert_eq!(task.status, "open", "{:?}", task.stuck_reason);
+    let query = sqlx::query(set_payload).bind(payload);
+    query.execute(&f.pool).await.unwrap();
     // An outcome the stage has no edge for.
     let err = f
         .engine
