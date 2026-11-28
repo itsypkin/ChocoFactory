@@ -178,6 +178,33 @@ async fn wait_launches(q: &Q, task_id: &str, count: usize) -> Vec<Launch> {
     .await
 }
 
+/// Makes every scripted turn first repeat its input, so a test can read what
+/// the process was really given.
+fn echo_inputs(q: &Q) {
+    let path = q.dir.join("fake-claude-queue.json");
+    let script = fs::read_to_string(&path).unwrap();
+    assert!(script.contains("read_turn"), "{script}");
+    fs::write(&path, script.replace("read_turn", "echo_turn")).unwrap();
+}
+
+async fn tell(engine: &Arc<WorkflowEngine>, task_id: &str, texts: &[&str]) {
+    for text in texts {
+        engine.send_message_or_resume(task_id, text).await.unwrap();
+    }
+}
+
+/// The input of `session_id`'s process holds `texts`, in this order.
+async fn assert_launched_with(q: &Q, session_id: &str, texts: &[&str]) {
+    let input = launched_input(&q.pool, session_id).await;
+    let mut rest = input.as_str();
+    for text in texts {
+        let Some(at) = rest.find(text) else {
+            panic!("the launch lacks {text:?}, in order: {input}")
+        };
+        rest = &rest[at + text.len()..];
+    }
+}
+
 /// A fixture whose engine is told the address of a private daemon that
 /// really answers context lookups over its database.
 async fn bound_q(max_agents: Option<u32>) -> (Q, Served) {
@@ -391,11 +418,14 @@ async fn parallel_branches_get_their_own_sessions_and_keep_the_pointer_until_the
     assert_eq!(pointer_of(&q, &g.id).await, Some(before.clone()));
     q.script_branches(&[("BRANCH-TWO", "two", Ending::Report)]);
     fs::remove_file(q.dir.join("release-two")).unwrap();
+    echo_inputs(&q);
+    tell(&q.engine, &g.id, &["for the panel"]).await;
     q.engine.retry_task(&g.id, RetryMode::Fresh).await.unwrap();
     let launches = wait_launches(&q, &g.id, 3).await;
     let retried = launches.last().unwrap();
     assert_eq!(retried.anchor.as_deref(), Some(before.as_str()));
     assert!(!branch_sessions.contains(&retried.session));
+    assert_launched_with(&q, &retried.session, &["BRANCH-TWO", "for the panel"]).await;
     assert_sees_history(&q, retried, &g, "panel").await;
     assert!(daemon.hits() > 0);
     q.release("two");
@@ -413,12 +443,20 @@ async fn a_fresh_retry_gets_a_new_session_with_the_same_preceding_result() {
     fs::remove_file(q.dir.join("release-job-a")).unwrap();
     fs::remove_file(q.dir.join("started-job-a")).unwrap();
     q.script(&[("job-a", Ending::Report)]);
+    echo_inputs(&q);
+    tell(&q.engine, &task.id, &["use library Y", "keep the cache"]).await;
+    let other = q.task_at("coding", "open").await;
+    tell(&q.engine, &other.id, &["OTHER-TASK-ONLY"]).await;
     q.engine
         .retry_task(&task.id, RetryMode::Fresh)
         .await
         .unwrap();
     let launches = wait_launches(&q, &task.id, 2).await;
     assert_ne!(launches[0].session, launches[1].session);
+    let kept = ["job-a", "use library Y", "keep the cache"];
+    assert_launched_with(&q, &launches[1].session, &kept).await;
+    let input = launched_input(&q.pool, &launches[1].session).await;
+    assert!(!input.contains("OTHER-TASK-ONLY"), "{input}");
     assert_eq!(launches[1].resumed, None, "a fresh retry resumes nothing");
     for launch in &launches {
         assert_eq!(launch.anchor.as_deref(), Some(result.as_str()));
@@ -449,6 +487,8 @@ async fn a_paused_turn_resumes_with_the_same_boundary_and_the_new_session() {
         json!(held(&q.dir, "job-a", Ending::Report)).to_string(),
     )
     .unwrap();
+    echo_inputs(&q);
+    tell(&q.engine, &task.id, &["use library Y", "keep the cache"]).await;
     q.release("job-a");
     let outcome = q.engine.resume_task(&task.id).await.unwrap();
     assert_eq!(outcome.resumed, vec!["coding".to_string()]);
@@ -465,6 +505,7 @@ async fn a_paused_turn_resumes_with_the_same_boundary_and_the_new_session() {
         .unwrap();
     assert_eq!(new.resumed_from.as_deref(), Some(old.id.as_str()));
     assert_eq!(resumed.session, new.id, "bound to the resumed session");
+    assert_launched_with(&q, &new.id, &["use library Y", "keep the cache"]).await;
     // The resumed turn reads the same two preceding results, in full,
     // through its own binding.
     assert_sees_history(&q, resumed, &task, "coding").await;
@@ -480,6 +521,7 @@ async fn a_restart_then_resume_keeps_the_boundary_and_binds_the_new_address() {
     let task = create_from(&q, &prep_flow("job-a.md"), "bind.yaml", "job-a", json!({})).await;
     q.wait_started("job-a").await;
     q.engine.pause_task(&task.id, false).await.unwrap();
+    tell(&q.engine, &task.id, &["sent before the restart"]).await;
     // The restarted daemon listens somewhere else; the old address stays up
     // (and counts) so a launch sent to it would show.
     let (listener, new_url) = bind_context_listener().await;
@@ -498,6 +540,7 @@ async fn a_restart_then_resume_keeps_the_boundary_and_binds_the_new_address() {
         json!(held(&q.dir, "job-a", Ending::Report)).to_string(),
     )
     .unwrap();
+    echo_inputs(&q);
     q.release("job-a");
     next.resume_task(&task.id).await.unwrap();
 
@@ -510,6 +553,7 @@ async fn a_restart_then_resume_keeps_the_boundary_and_binds_the_new_address() {
         .find(|s| s.id != old.id)
         .unwrap();
     assert_eq!(launches[1].session, new.id);
+    assert_launched_with(&q, &new.id, &["sent before the restart"]).await;
     // The first launch reads real content from the daemon it was told about.
     assert_sees_history(&q, &launches[0], &task, "coding").await;
     // The old address now stands for a wrong one: valid answers under the
@@ -761,6 +805,10 @@ async fn a_standing_session_reestablished_by_a_message_is_bound_to_its_existing_
     })
     .await;
 
+    // Live, the process is given the message alone, exactly as typed.
+    tell(&engine, &task.id, &["The cache cost is accepted."]).await;
+    wait_until_events_contain(&pool, &session.id, "echo:The cache cost is accepted.").await;
+
     // A restarted daemon on another address: the session is idle, not live.
     sessions::recover_stale_active_sessions(&pool)
         .await
@@ -799,6 +847,28 @@ async fn a_standing_session_reestablished_by_a_message_is_bound_to_its_existing_
     assert_eq!(launches[0].base_url, format!("{first_url}/"));
     let resumed = &launches[1];
     assert!(resumed.resumed.is_some(), "the message resumed the session");
+    // The re-established process is given the live text, then every message
+    // kept so far, in order.
+    let given = crate::test_support::wait_until("the resumed chat's reply", || async {
+        let events = events::list_for_session(&pool, &session.id).await.unwrap();
+        let mut texts = events.iter().filter_map(|e| e.payload["text"].as_str());
+        texts
+            .find_map(|t| {
+                t.starts_with("echo:are you still there?")
+                    .then(|| t.to_string())
+            })
+            .ok_or_else(|| recent_texts(&events))
+    })
+    .await;
+    let history = given
+        .split_once("## Operator messages")
+        .unwrap_or_else(|| panic!("no history was given: {given}"))
+        .1;
+    let earlier = history.find("The cache cost is accepted.");
+    assert!(
+        earlier.is_some() && earlier < history.find("are you still there?"),
+        "{given}"
+    );
     assert_eq!(
         resumed.session, session.id,
         "the existing session, not a new row"
@@ -837,7 +907,10 @@ async fn a_standing_session_reestablished_by_a_message_is_bound_to_its_existing_
             .count()
     };
     let messages_before = human_messages().await;
-    assert_eq!(messages_before, 2, "the first message and the resumed one");
+    assert_eq!(
+        messages_before, 3,
+        "the first, the live one and the resumed one"
+    );
     sqlx::query("UPDATE workflow_state SET payload = ? WHERE task_id = ?")
         .bind(json!({"current_result_id": 7}).to_string())
         .bind(&task.id)

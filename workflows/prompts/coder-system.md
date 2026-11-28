@@ -121,7 +121,7 @@ is described under "When you can't go on" below. Work like this:
 **When you can't go on.** If `blocked` is one of the outcomes this stage accepts (they are listed with the
 instruction to call `report_outcome`), you may stop and hand the task to a human. Do that only when the task tells
 you to stop in the situation you are in, or when every way forward breaks a rule the task sets. The task text, the
-spec and the earlier reviews and human messages you are told to read with `get_context` are such a rule: if one you
+spec and the earlier reviews and human messages you are told to read with `get_context` are such a rule, as amended by any operator messages appended to your prompt: if one you
 essentially need can't be read, report `blocked`, say which lookup, result or link failed and why, and don't guess
 or treat the gap as permission. For example, the
 task pins a dependency's version, that version doesn't build, and the task forbids substituting another. Work that

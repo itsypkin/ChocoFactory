@@ -3396,3 +3396,223 @@ async fn queued_admission_with_old_capture(pause_first: bool) {
     );
     assert_eq!(after["current_result_id"], json!("result-pointer"));
 }
+
+// ---- operator messages -----------------------------------------------------
+
+fn echo_and_report() -> Value {
+    json!([{"op": "echo_turn"}, {"op": "report", "outcome": "done"}, {"op": "result"}])
+}
+
+#[tokio::test]
+async fn a_context_only_send_moves_no_work_and_a_queued_turn_is_launched_with_it() {
+    let q = Q::new(Some(1)).await;
+    let steps = held(&q.dir, "job-a", Ending::Report);
+    let script = json!({"by_prompt": {"job-a": steps, "job-b": echo_and_report()}});
+    fs::write(q.dir.join("fake-claude-queue.json"), script.to_string()).unwrap();
+    q.names.lock().unwrap().push("job-a".into());
+    let running = q.create("job-a").await.id;
+    q.wait_started("job-a").await;
+    let queued = q.create("job-b").await.id;
+    let mut unfinished = vec![running, queued.clone()];
+    for status in ["pausing", "paused", "stuck"] {
+        unfinished.push(q.task_at("coding", status).await.id);
+    }
+    let work = async |id: &str| {
+        let mut state = state_of(&q.pool, id).await;
+        let list = state.payload.as_object_mut().unwrap();
+        list.remove("operator_messages");
+        (
+            q.status(id).await,
+            state,
+            q.sessions(id).await,
+            q.rows().await.len(),
+        )
+    };
+    let text = " keep it {{ task.input }}\n/approve ";
+    for id in &unfinished {
+        let before = work(id).await;
+        let sent = q.engine.send_message_or_resume(id, text).await.unwrap();
+        assert_eq!((sent.action, sent.held), (SendAction::Recorded, false));
+        assert_eq!(work(id).await, before, "the send moved work");
+        assert_eq!(operator_texts(&q.pool, id).await, [text]);
+    }
+    q.release("job-a");
+    q.wait_status(&queued, "closed").await;
+    let run = runs_for_stage(&q.pool, &queued, "coding").await.remove(0);
+    assert!(
+        launched_input(&q.pool, &run.id).await.contains(text),
+        "queued launch"
+    );
+
+    let refused = q.task_at("coding", "open").await.id;
+    let send = || q.engine.send_message_or_resume(&refused, "no");
+    for (status, why) in [
+        ("closed", "is closed"),
+        ("cancelled", "cancelled"),
+        ("lost", "unknown"),
+    ] {
+        tasks::update_status(&q.pool, &refused, status)
+            .await
+            .unwrap();
+        assert!(
+            send().await.unwrap_err().to_string().contains(why),
+            "{status}"
+        );
+    }
+    let missing = q.engine.send_message_or_resume("nope", "no").await;
+    assert!(matches!(missing, Err(SendMessageOrResumeError::NoSuchTask)));
+    tasks::update_status(&q.pool, &refused, "open")
+        .await
+        .unwrap();
+    for damaged in [
+        r#"{"operator_messages":null}"#,
+        r#"{"operator_messages":"x"}"#,
+        r#"{"operator_messages":[{"id":"x"}]}"#,
+        "[]",
+    ] {
+        sql(
+            &q.pool,
+            format!("UPDATE workflow_state SET payload = '{damaged}'"),
+        )
+        .await;
+        assert!(send().await.unwrap_err().to_string().contains("unreadable"));
+        assert_eq!(
+            state_of(&q.pool, &refused).await.payload.to_string(),
+            damaged
+        );
+    }
+    sql(&q.pool, "DELETE FROM workflow_state".into()).await;
+    assert!(matches!(
+        send().await,
+        Err(SendMessageOrResumeError::NoWorkflowState)
+    ));
+    assert!(
+        human_messages(&q.pool, &refused).await.is_empty(),
+        "a refusal was recorded"
+    );
+}
+
+#[tokio::test]
+async fn a_send_waits_for_the_task_lock_reads_under_it_and_is_known_by_its_event() {
+    let q = Q::new(None).await;
+    let a = q.task_at("coding", "open").await.id;
+    let b = q.task_at("coding", "open").await.id;
+    let lock = q.engine.lock_for_task(&a).await;
+    let held = lock.lock().await;
+    let mut waiting = Box::pin(q.engine.send_message_or_resume(&a, "second"));
+    // `waiting` is polled first each time, and needs half the witness's work.
+    tokio::select! {
+        biased;
+        sent = &mut waiting => panic!("sent while the task lock was held: {sent:?}"),
+        () = async {
+            for text in ["other 1", "other 2"] {
+                q.engine.send_message_or_resume(&b, text).await.unwrap();
+            }
+        } => {}
+    }
+    assert!(
+        operator_texts(&q.pool, &a).await.is_empty(),
+        "wrote past the lock"
+    );
+    q.engine.accept_send_locked(&a, "first").await.unwrap();
+    drop(held);
+    waiting.await.unwrap();
+    assert_eq!(operator_texts(&q.pool, &a).await, ["first", "second"]);
+    assert_eq!(operator_texts(&q.pool, &b).await, ["other 1", "other 2"]);
+    let kept = operator::history(&state_of(&q.pool, &a).await.payload).unwrap();
+    assert_ne!(kept[0].id, kept[1].id);
+    for entry in kept {
+        let event = events::get(&q.pool, &entry.id)
+            .await
+            .unwrap()
+            .expect("its event");
+        assert_eq!((&event.task_id, event.created_at), (&a, entry.recorded_at));
+        assert_eq!(event.payload["text"], json!(entry.text));
+    }
+    // A cancel or close that got the lock first: the locked helper itself refuses.
+    for status in ["cancelled", "closed"] {
+        let _held = lock.lock().await;
+        tasks::update_status(&q.pool, &a, status).await.unwrap();
+        let late = q.engine.accept_send_locked(&a, "late").await;
+        let count = operator_texts(&q.pool, &a).await.len();
+        assert_eq!(count, 2, "{status} kept another: {late:?}");
+    }
+}
+
+/// The launch reads the history before it writes anything, so a refused one
+/// leaves no session behind.
+#[tokio::test]
+async fn a_launch_with_an_unreadable_history_is_refused_and_leaves_no_session() {
+    let q = Q::new(None).await;
+    let id = q.task_at("coding", "stuck").await.id;
+    let damage = "UPDATE workflow_state SET payload = \
+                  json_set(payload, '$.operator_messages', 'x')";
+    sql(&q.pool, damage.into()).await;
+    let retried = q.engine.retry_task(&id, RetryMode::Fresh).await;
+    let err = retried
+        .expect_err("launched without the history")
+        .to_string();
+    assert!(err.contains("unreadable"), "{err}");
+    assert!(q.sessions(&id).await.is_empty());
+}
+
+const PLANNED_FLOW: &str = "name: planned\nworktree: false\nroles:\n  planner: { cli: claude, model: sonnet }\n  coder: { cli: claude, model: sonnet }\n  second-pair-of-eyes: { cli: claude, model: sonnet }\nstages:\n  planning: { kind: agent_turn, role: planner, prompt_file: plan.md, capture: json, on: { ready: coding } }\n  coding: { kind: agent_turn, role: coder, prompt_file: code.md, on: { done: checking } }\n  checking: { kind: agent_turn, role: second-pair-of-eyes, prompt_file: check.md, on: { done: finished } }\n  finished: { kind: terminal }\n";
+
+#[tokio::test]
+async fn a_paused_planners_correction_reaches_later_roles_and_rewrites_nothing() {
+    let q = Q::new(None).await;
+    fs::write(&q.flow, PLANNED_FLOW).unwrap();
+    for (file, marker) in [("plan", "PLAN"), ("code", "CODE"), ("check", "CHECK")] {
+        let prompt = format!("{marker}-PROMPT for {{{{ task.input }}}}");
+        fs::write(q.dir.join(format!("{file}.md")), prompt).unwrap();
+    }
+    let go = q.dir.join("plan-may-report");
+    let plan = json!([{"op": "echo_turn"}, {"op": "wait_file", "path": go},
+        {"op": "report", "outcome": "ready", "summary": "Use library X."}, {"op": "result"}]);
+    let script = json!({"by_prompt": {"PLAN-PROMPT": plan,
+        "CODE-PROMPT": echo_and_report(), "CHECK-PROMPT": echo_and_report()}});
+    fs::write(q.dir.join("fake-claude-queue.json"), script.to_string()).unwrap();
+    let id = q.create("the thing").await.id;
+    let planner = runs_for_stage(&q.pool, &id, "planning").await.remove(0);
+    let planner_input = launched_input(&q.pool, &planner.id).await;
+    q.engine.pause_task(&id, false).await.unwrap();
+    fs::write(&go, "").unwrap();
+    q.wait_status(&id, "paused").await;
+    let record = async || {
+        let payload = state_of(&q.pool, &id).await.payload;
+        let ready = stage_results(&q.pool, &id).await.remove(0);
+        (
+            payload["task"].clone(),
+            payload["stages"]["planning"].clone(),
+            ready,
+        )
+    };
+    let planned = record().await;
+    assert_eq!(planned.2.payload["outcome"], "ready");
+    let first = "The cache cost is accepted. Keep `{{ task.input }}` literal.";
+    let correction = "Library X is wrong: use library Y.\n/approve";
+    for text in [first, correction] {
+        q.engine.send_message_or_resume(&id, text).await.unwrap();
+    }
+    q.engine.resume_task(&id).await.unwrap();
+    q.wait_status(&id, "closed").await;
+    for (stage, marker) in [("coding", "CODE"), ("checking", "CHECK")] {
+        let run = runs_for_stage(&q.pool, &id, stage).await.remove(0);
+        let input = launched_input(&q.pool, &run.id).await;
+        let rendered = format!("{marker}-PROMPT for the thing\n\n## Operator messages");
+        assert!(input.starts_with(&rendered), "{stage}: {input}");
+        assert!(
+            input.contains("amend any conflicting requirement"),
+            "{input}"
+        );
+        let at = |text| {
+            input
+                .find(text)
+                .unwrap_or_else(|| panic!("{stage} lacks {text}"))
+        };
+        assert!(at(first) < at(correction), "{stage} out of order");
+    }
+    assert_eq!(launched_input(&q.pool, &planner.id).await, planner_input);
+    assert_eq!(planner_input, "PLAN-PROMPT for the thing");
+    assert_eq!(record().await, planned);
+}

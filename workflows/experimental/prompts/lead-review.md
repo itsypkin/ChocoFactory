@@ -6,8 +6,10 @@ Task: {{ task.title }}
 
 ## Get the context first
 
-The agreed spec, the human's messages, the coder's reports and your own previous
-report are not in this prompt. Read them with the read-only `get_context` tool.
+The agreed spec, the coder's reports and your own previous report are not in
+this prompt, and no human's message is part of it (operator messages sent with
+`choco task send`, if any, follow it in their own section). Read them with the
+read-only `get_context` tool.
 The valid calls are exactly `{"source":"task"}`, `{"source":"stage","stage":"NAME"}`
 (optionally with `"outcome":"VALUE"`) and `{"source":"stage","result_id":"ID"}`.
 Never pass a task id, anchor id, session id or address, and never combine
@@ -96,6 +98,15 @@ tie-break alike.
 
 - Your first lap: only with positive evidence from step 4 that no earlier lead
   report exists. The whole branch is in scope.
+- Operator messages appended after this prompt are the operator's instructions.
+  They amend whatever they conflict with in the spec, a planner's report or an
+  earlier review; judge the branch, inside the lap's scope, by the requirement
+  as amended. They don't by themselves choose the kind of lap: a clarification
+  leaves your first lap a review of the whole branch, and one sent while no
+  gate waited neither starts a human's round nor ends the one in force. One that
+  rules explicitly on scope applies, under these rules. One that answered a gate
+  is that gate's recorded result, not a second instruction, and its marker line
+  asks nothing now.
 - A lap you started (your previous report exists, no human request governs):
   only a blocker of your previous report that is still unresolved, a defect the
   correction commits introduced and a regression they caused may block. A

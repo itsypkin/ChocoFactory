@@ -12,6 +12,11 @@ Agents read it through the `get_context` tool (see [The agent tool](#the-agent-t
 below); `choco` itself has no command for it. A bare HTTP caller supplies
 `anchor_id` itself when it wants a fixed point in the history.
 
+This lookup doesn't serve the [standing operator
+context](cli.md#standing-operator-context): those messages are appended to an
+agent's prompt when it launches. One sent as a gate's answer is also that
+gate's capture here, where the gate captures it.
+
 ## What is recorded
 
 Every time a task *actually leaves* a stage — an ordinary outcome, a parallel

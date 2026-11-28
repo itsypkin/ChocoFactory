@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chocofactory_core::models::{
-    Event, PauseOutcome, Project, ResumeOutcome, RetryMode, RetryOutcome, Task,
+    Event, PauseOutcome, Project, ResumeOutcome, RetryMode, RetryOutcome, SendAction, SendOutcome,
+    Task,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,6 +41,22 @@ const FULL_TASK_ID_LEN: usize = 36;
 /// Shortest task id prefix `choco` resolves.
 const MIN_TASK_ID_PREFIX_LEN: usize = 8;
 
+/// A non-success response's error message, and its body.
+async fn error_body(resp: reqwest::Response) -> (String, Value) {
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    // The daemon always sends `{"error": "..."}` (`api/error.rs`), and
+    // that message is self-contained enough to show verbatim. Anything
+    // else on this path didn't come from the daemon — a proxy's HTML
+    // 502, say — so fall back to the status code rather than a bare
+    // "unknown error" that gives the user nothing to act on.
+    let message = match body.get("error").and_then(Value::as_str) {
+        Some(message) => message.to_string(),
+        None => format!("chocofactoryd returned HTTP {status}"),
+    };
+    (message, body)
+}
+
 /// Mirrors this repo's hand-rolled `Display`-impl error convention
 /// (`ApiError`, `EngineError`, ...) rather than pulling in `anyhow`/`thiserror`.
 #[derive(Debug)]
@@ -51,6 +68,13 @@ pub enum ClientError {
     Connect { base_url: String, source: String },
     /// Daemon responded with a 4xx/5xx; carries its `{"error": ...}` body.
     Api(String),
+    /// A `task send` that failed after its message committed: the body's
+    /// `error`, and its `recorded` object.
+    SendRecorded {
+        task_id: String,
+        error: String,
+        recorded: SendOutcome,
+    },
     /// Response body wasn't the JSON shape expected.
     Decode(String),
     /// `--project <name>` matched no project.
@@ -91,6 +115,31 @@ impl fmt::Display for ClientError {
                 "failed to connect to chocofactoryd at {base_url} (is it running?): {source}"
             ),
             ClientError::Api(message) => write!(f, "{message}"),
+            ClientError::SendRecorded {
+                task_id,
+                error,
+                recorded,
+            } => {
+                let id = &recorded.message_id;
+                let at = recorded.recorded_at.to_rfc3339();
+                match recorded.action {
+                    SendAction::GateAnswer => write!(
+                        f,
+                        "message {id} was recorded at {at}: the gate answer was applied and kept \
+                         as context, but what came next failed: {error}. Don't send the answer \
+                         again; see `choco task status {task_id}`."
+                    ),
+                    // A chat's failed handoff commits `recorded`; no failure
+                    // carries `chat_handoff`, and if one did, the handoff it
+                    // names is the part that failed.
+                    SendAction::Recorded | SendAction::ChatHandoff => write!(
+                        f,
+                        "message {id} was recorded at {at} as operator context, but the chat \
+                         handoff failed: {error}. Whether the session got it is unconfirmed. \
+                         Sending it again records a second copy and doesn't repair delivery."
+                    ),
+                }
+            }
             ClientError::LostContact(message) => write!(f, "{message}"),
             ClientError::Decode(msg) => write!(f, "unexpected response from chocofactoryd: {msg}"),
             ClientError::NoSuchProject(name) => {
@@ -420,18 +469,7 @@ impl Client {
         if resp.status().is_success() {
             return Ok(resp);
         }
-        let status = resp.status();
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
-        // The daemon always sends `{"error": "..."}` (`api/error.rs`), and
-        // that message is self-contained enough to show verbatim. Anything
-        // else on this path didn't come from the daemon — a proxy's HTML
-        // 502, say — so fall back to the status code rather than a bare
-        // "unknown error" that gives the user nothing to act on.
-        let message = match body.get("error").and_then(Value::as_str) {
-            Some(message) => message.to_string(),
-            None => format!("chocofactoryd returned HTTP {status}"),
-        };
-        Err(ClientError::Api(message))
+        Err(ClientError::Api(error_body(resp).await.0))
     }
 
     async fn decode<T: serde::de::DeserializeOwned>(
@@ -741,7 +779,9 @@ impl Client {
         &self.base_url
     }
 
-    pub async fn send_message(&self, id: &str, text: &str) -> Result<(), ClientError> {
+    /// Sends a message to a task. A failure that came after the message
+    /// committed is [`ClientError::SendRecorded`], never a plain `Api` error.
+    pub async fn send_message(&self, id: &str, text: &str) -> Result<SendOutcome, ClientError> {
         let resp = self
             .send(
                 self.http
@@ -749,8 +789,30 @@ impl Client {
                     .json(&json!({ "text": text })),
             )
             .await?;
-        self.check_status(resp).await?;
-        Ok(())
+        if !resp.status().is_success() {
+            let (error, body) = error_body(resp).await;
+            let Some(recorded) = body.get("recorded") else {
+                return Err(ClientError::Api(error));
+            };
+            return Err(match SendOutcome::deserialize(recorded) {
+                Ok(recorded) => ClientError::SendRecorded {
+                    task_id: id.to_string(),
+                    error,
+                    recorded,
+                },
+                Err(err) => ClientError::Decode(format!(
+                    "the daemon reported a failure ({error}) after recording the message, but \
+                     its record could not be read ({err}); check `choco task events {id}` before \
+                     sending again"
+                )),
+            });
+        }
+        resp.json().await.map_err(|err| {
+            ClientError::Decode(format!(
+                "the daemon accepted the send, but its answer could not be read ({err}); check \
+                 `choco task events {id}` before sending again"
+            ))
+        })
     }
 
     /// Cancels a task (#69). The body carries only `keep` (#102): leave the

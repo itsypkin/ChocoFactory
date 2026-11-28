@@ -93,8 +93,11 @@ question itself.
 
 The planner is instructed not to turn its own session's commit or PR attribution reminders into coder requirements anywhere in its report; attribution is decided by the workflow and the coder's CLI. That instruction preserves attribution text explicitly requested by the task, including marked word-for-word blocks; it is not a deterministic sanitizer.
 
-`choco task send` is refused while `spec_check` runs. To change the spec
-while it runs, cancel the task and create it again with the new spec.
+A `choco task send` while `spec_check` runs is only recorded: the running
+planner doesn't see it, and every turn launched later does, the coder and the
+reviewer included. If the filed report carries a wrong instruction, correct it
+with [pause, send, resume](recover.md#correcting-a-wrong-instruction); the
+report itself stays as filed.
 
 **Unverified claims.** The planner backs a claim about runtime behaviour
 with the command it ran and the output. A claim it couldn't run read-only

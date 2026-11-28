@@ -107,11 +107,16 @@ impl DepartureBarrier {
 
     /// The next stage-result INSERT stops until [`Self::release`].
     pub(crate) async fn arm(&self, pool: &sqlx::SqlitePool) {
-        sqlx::query(sqlx::AssertSqlSafe(
+        self.arm_on(pool, "stage_result").await
+    }
+
+    /// [`Self::arm`] for the next `kind` event instead.
+    pub(crate) async fn arm_on(&self, pool: &sqlx::SqlitePool, kind: &str) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TRIGGER hold_after_result AFTER INSERT ON events
-             WHEN NEW.event_type = 'stage_result'
-             BEGIN SELECT 1 WHERE NEW.id = NEW.task_id COLLATE choco_barrier; END",
-        ))
+             WHEN NEW.event_type = '{kind}'
+             BEGIN SELECT 1 WHERE NEW.id = NEW.task_id COLLATE choco_barrier; END"
+        )))
         .execute(pool)
         .await
         .unwrap();
@@ -153,13 +158,20 @@ impl DepartureBarrier {
 /// statement before it succeeds: the result's INSERT leaves a row that
 /// breaks a deferred foreign key, which SQLite only checks at COMMIT.
 pub(crate) async fn fail_commit_of_stage_results(pool: &sqlx::SqlitePool) {
+    fail_commit_of(pool, "stage_result").await
+}
+
+/// [`fail_commit_of_stage_results`] for a `COMMIT` that includes a `kind` event.
+pub(crate) async fn fail_commit_of(pool: &sqlx::SqlitePool, kind: &str) {
+    let on_event = format!(
+        "CREATE TRIGGER fail_at_commit AFTER INSERT ON events WHEN NEW.event_type = '{kind}'
+         BEGIN INSERT INTO commit_probe_child (parent) VALUES (1); END"
+    );
     for statement in [
         "CREATE TABLE commit_probe_parent (id INTEGER PRIMARY KEY)",
         "CREATE TABLE commit_probe_child (
              parent INTEGER REFERENCES commit_probe_parent(id) DEFERRABLE INITIALLY DEFERRED)",
-        "CREATE TRIGGER fail_at_commit AFTER INSERT ON events
-         WHEN NEW.event_type = 'stage_result'
-         BEGIN INSERT INTO commit_probe_child (parent) VALUES (1); END",
+        &on_event,
     ] {
         sqlx::query(sqlx::AssertSqlSafe(statement))
             .execute(pool)

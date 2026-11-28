@@ -628,6 +628,17 @@ but a write to an ignored path, to `.git`, or outside the worktree is not seen,
 and a plain retry of a failed read-only turn can accept an unreset change as
 its new starting point, so inspect and reset before retrying.
 
+## Operator messages and your prompts
+
+Whatever the operator sends with `choco task send` is appended, after the
+rendered prompt, to every agent turn launched later, with a short statement
+that it amends conflicting requirements
+([standing operator context](cli.md#standing-operator-context)). It is literal
+text: `{{ … }}` in a message is not rendered, and no template root reads the
+list. This works in any workflow, but your prompts aren't rewritten. If one
+says its own text or a `get_context` result is all there is, or that nothing
+else is an instruction, change it so the two don't contradict each other.
+
 ## A human gate that watches for its answer
 
 A `human_gate` normally waits for a reply through `choco task send`. It can
@@ -939,8 +950,9 @@ running branch never waits on a queued one. The group waits for every branch, th
 leaves through `done`, whatever results the branches reported. Any decision
 belongs to a later stage that reads the branches' captures, and that stage
 owns the review loop's `loop_guard` too (a group can't have one). `choco task
-send` to a task sitting at a group is refused: `stage '<g>' cannot accept a
-message or resume signal here`. Entering the group
+send` to a task sitting at a group is only
+[recorded](cli.md#standing-operator-context): a running branch doesn't see it,
+and a branch launched later, by a retry for instance, gets it. Entering the group
 again (after a revise lap, say) runs every branch again.
 
 ### When a branch fails

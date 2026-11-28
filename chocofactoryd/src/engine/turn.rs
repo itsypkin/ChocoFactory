@@ -1,3 +1,4 @@
+use super::operator;
 use super::parallel::{
     BranchApplied, BranchEntry, BranchOutcome, BranchWatch, agent_role_of, ran_beside,
 };
@@ -520,6 +521,16 @@ impl WorkflowEngine {
         } = prepared;
         let adapter_name = adapter_name.as_str();
 
+        // The operator's standing messages are read here, under the task lock
+        // every caller holds, so a queued, resumed or retried turn gets the
+        // list as it is now rather than as it was when the turn was prepared.
+        // Appended after rendering, so they are never read as a template.
+        // Before anything is written: an unreadable list leaves nothing behind.
+        let state = workflow_state::get(&self.pool, task_id)
+            .await?
+            .ok_or(EngineError::NoWorkflowState)?;
+        let launch_input = operator::with_context(&prompt, &operator::history(&state.payload)?);
+
         // #172: a read-only role's baseline is taken (or, for a resumed turn,
         // looked up) before any session row exists, so a failure here leaves
         // nothing behind and the agent is never started.
@@ -652,7 +663,7 @@ impl WorkflowEngine {
         // (session_meta, the reply) at any point, on any thread, so
         // recording first is what guarantees this event always sorts
         // ahead of anything the session produces, regardless of
-        // scheduling (see `send_message`'s identical reasoning). Only
+        // scheduling (see `relay_chat_locked`'s identical reasoning). Only
         // when `prompt` came from human-typed `input`, not a
         // `prompt_file` — a template-rendered system prompt (a
         // coder/reviewer turn's own instructions, say) isn't something a
@@ -680,7 +691,7 @@ impl WorkflowEngine {
                         &session.id,
                         adapter_name,
                         &resume.adapter_session_id,
-                        &prompt,
+                        &launch_input,
                         &resolved.role_config,
                         session_kind,
                     )
@@ -691,7 +702,7 @@ impl WorkflowEngine {
                     .start(
                         &session.id,
                         adapter_name,
-                        &prompt,
+                        &launch_input,
                         &resolved.role_config,
                         session_kind,
                     )
@@ -1773,14 +1784,7 @@ impl WorkflowEngine {
             // and this write, and the capture is keyed by the stage the check
             // confirms is still current.
             let applied = self
-                .advance_from_stage(
-                    task_id,
-                    definition,
-                    &outcome,
-                    Some(stage_name),
-                    captured,
-                    false,
-                )
+                .advance_from_stage(task_id, definition, &outcome, Some(stage_name), captured)
                 .await;
 
             let applied_note = match &applied {

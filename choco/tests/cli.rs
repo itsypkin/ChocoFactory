@@ -478,7 +478,7 @@ async fn task_create_accepts_a_custom_workflow_name() {
 }
 
 #[tokio::test]
-async fn task_send_confirms_in_human_mode_and_stays_silent_under_json() {
+async fn task_send_confirms_in_human_mode() {
     let daemon = Daemon::spawn(TempHome::new()).await;
     let project = run_choco_json(&daemon.base_url, &["project", "create", "demo"])
         .await
@@ -510,21 +510,10 @@ async fn task_send_confirms_in_human_mode_and_stays_silent_under_json() {
     .await;
     assert_eq!(send.code, Some(0), "stderr: {}", send.stderr);
     assert!(
-        send.stdout.contains("accepted"),
+        send.stdout.contains("handed to the chat session"),
         "human mode should confirm the send landed: {:?}",
         send.stdout
     );
-
-    // The endpoint answers 202 with no body, so there is nothing for a
-    // script to parse — `--json` emits nothing rather than a courtesy
-    // message that would break `| jq`.
-    let send = run_choco_json(
-        &daemon.base_url,
-        &["task", "send", &task_id, "--text", "once more"],
-    )
-    .await;
-    assert_eq!(send.code, Some(0), "stderr: {}", send.stderr);
-    assert_eq!(send.stdout, "");
 }
 
 #[tokio::test]
@@ -3503,18 +3492,14 @@ async fn project_init_workflows_prints_the_daemons_answer_as_strict_json() {
 /// nothing at all: not on stdout and not on stderr. (Server actions and
 /// `update` are different: they move their messages to stderr.)
 #[tokio::test]
-async fn task_send_and_cancel_print_nothing_anywhere_under_json() {
+async fn task_cancel_prints_nothing_anywhere_under_json() {
     let home = TempHome::new();
     let wf = home.write_workflow("gatewf", GATE_WF);
     let daemon = Daemon::spawn(home).await;
     let base = daemon.base_url.clone();
     let ids = make_twin_tasks(&base, wf.to_str().unwrap(), 3).await;
 
-    let cases: [(&str, Vec<&str>); 3] = [
-        (
-            "task send",
-            vec!["--json", "task", "send", &ids[0], "--text", "go"],
-        ),
+    let cases: [(&str, Vec<&str>); 2] = [
         ("task cancel", vec!["--json", "task", "cancel", &ids[1]]),
         (
             "task cancel --keep",
@@ -3536,6 +3521,124 @@ async fn task_send_and_cancel_print_nothing_anywhere_under_json() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+/// For each answer the daemon can give a send, what `task send` says in
+/// human and `--json` form. The client's reading of the body is the real one.
+#[tokio::test]
+async fn task_send_prints_what_the_daemon_says_it_did() {
+    const ID: &str = "aaaaaaaa-0000-0000-0000-000000000001";
+    let server = FxServer::start(vec![FxTask::new(ID, "p", "open")], vec![]).await;
+    let sent = |action: &str, held: bool| {
+        let mut body = fx_sent();
+        body["action"] = action.into();
+        body["held"] = held.into();
+        body
+    };
+    let failed = |recorded: Value| serde_json::json!({"error": "boom", "recorded": recorded});
+    let resume = format!("choco task resume {ID}");
+    let status = format!("choco task status {ID}");
+
+    // An accepted send: the words it must print and must not.
+    let accepted: [(Value, &[&str], &[&str]); 4] = [
+        (
+            sent("recorded", false),
+            &["Message recorded for subsequent turns; task state unchanged."],
+            &["Gate", "chat", "resume"],
+        ),
+        (
+            sent("gate_answer", true),
+            &[
+                "Gate answer recorded and retained as context",
+                "held",
+                &resume,
+            ],
+            &["unchanged", "chat"],
+        ),
+        (
+            sent("gate_answer", false),
+            &["Gate answer recorded and retained as context", &status],
+            &["unchanged", "held", "resume"],
+        ),
+        (
+            sent("chat_handoff", false),
+            &["recorded and handed to the chat session", "no receipt"],
+            &["unchanged", "Gate", "delivered"],
+        ),
+    ];
+    for (body, says, never) in accepted {
+        server.set(|s| s.send_reply = Some((202, body.clone())));
+        let args = ["task", "send", ID, "--text", "go"];
+        let human = run_choco(&server.base_url, &args).await;
+        assert_eq!(human.code, Some(0), "{body}: {}", human.stderr);
+        for words in says {
+            assert!(human.stdout.contains(words), "{body}: {}", human.stdout);
+        }
+        for words in never {
+            assert!(!human.stdout.contains(words), "{body}: {}", human.stdout);
+        }
+        let json = run_choco_json(&server.base_url, &args).await;
+        assert_eq!(json.json(), body, "--json is the daemon's own answer");
+    }
+
+    // A failure: nothing on stdout, and stderr states what was committed.
+    let refused: [(u16, Value, &[&str]); 5] = [
+        (
+            500,
+            failed(sent("gate_answer", false)),
+            &[
+                "message m-1 was recorded",
+                "the gate answer was applied",
+                "boom",
+                "Don't send the answer again",
+                &status,
+            ],
+        ),
+        (
+            409,
+            failed(sent("recorded", false)),
+            &[
+                "message m-1 was recorded",
+                "the chat handoff failed: boom",
+                "unconfirmed",
+                "records a second copy and doesn't repair delivery",
+            ],
+        ),
+        (
+            409,
+            failed(serde_json::json!({"action": "recorded"})),
+            &[
+                "boom",
+                "its record could not be read",
+                "before sending again",
+            ],
+        ),
+        (
+            202,
+            serde_json::json!({"action": "recorded"}),
+            &["accepted the send, but its answer could not be read"],
+        ),
+        (409, serde_json::json!({"error": "boom"}), &["boom"]),
+    ];
+    for (code, body, says) in refused {
+        server.set(|s| s.send_reply = Some((code, body.clone())));
+        let out = run_choco(&server.base_url, &["task", "send", ID, "--text", "go"]).await;
+        assert_ne!(out.code, Some(0), "{body}");
+        assert_eq!(out.stdout, "", "{body}");
+        for words in says {
+            assert!(out.stderr.contains(words), "{body}: {}", out.stderr);
+        }
+        // A bare refusal committed nothing and must not say it did.
+        if body.get("recorded").is_none() && code != 202 {
+            assert!(!out.stderr.contains("recorded"), "{}", out.stderr);
+        }
+    }
+}
+
+/// A send result as the daemon answers it.
+fn fx_sent() -> serde_json::Value {
+    serde_json::json!({"action": "recorded", "message_id": "m-1",
+        "recorded_at": "2026-01-01T10:00:00Z", "held": false})
 }
 
 // ---- Short task ids (#378) ----
@@ -3670,6 +3773,8 @@ struct FxInner {
     released: bool,
     /// Status the detail reports until `released`; `None` uses the stored one.
     held_status: Option<&'static str>,
+    /// What `task send` is answered, when not the plain `202`.
+    send_reply: Option<(u16, Value)>,
     /// Exact target paths that answer 409 with this message.
     target_errors: Vec<(String, String)>,
     requests: Vec<FxReq>,
@@ -3854,7 +3959,11 @@ fn fx_dispatch(
             let verb = if verb.is_empty() { "config" } else { verb };
             guard.effects.push((task.id.clone(), verb.to_string()));
             match verb {
-                "messages" | "cancel" => fx_response(202, None),
+                "messages" => match &guard.send_reply {
+                    Some((status, body)) => fx_response(*status, Some(body)),
+                    None => fx_response(202, Some(&fx_sent())),
+                },
+                "cancel" => fx_response(202, None),
                 "retry" => fx_response(
                     202,
                     Some(&serde_json::json!({
@@ -3902,6 +4011,7 @@ impl FxServer {
             refuse: false,
             released: false,
             held_status: None,
+            send_reply: None,
             target_errors: Vec::new(),
             requests: Vec::new(),
             effects: Vec::new(),
@@ -4366,16 +4476,12 @@ async fn task_prefix_routes_all_commands() {
                 "--text",
                 "line one\nline two /approve",
             ],
-            requests: vec![
-                (
-                    "POST",
-                    t("/messages"),
-                    r#"{"text":"line one\nline two /approve"}"#,
-                ),
-                // `send` reads the task afterwards to report where it is.
-                ("GET", t(""), ""),
-            ],
-            stdout: None,
+            requests: vec![(
+                "POST",
+                t("/messages"),
+                r#"{"text":"line one\nline two /approve"}"#,
+            )],
+            stdout: Some(fx_sent()),
             effect: Some("messages"),
         },
         Route {

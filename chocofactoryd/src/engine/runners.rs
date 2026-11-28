@@ -85,9 +85,9 @@ impl WorkflowEngine {
     /// Aborts every detached `shell`/`poll`/gate-watcher runner in flight for
     /// `task_id`, killing the command each one is running. Used by cancel
     /// (#69) and by a reply that resolves a watching gate (#175, under the
-    /// task lock, via `advance_from_stage`'s `stop_watcher`). A runner must
-    /// never call this for its own task: it awaits every handle, itself
-    /// included.
+    /// task lock, from `advance_locked` once the answer has committed). A
+    /// runner must never call this for its own task: it awaits every handle,
+    /// itself included.
     ///
     /// Abort drops the runner's future at its current await point, which
     /// drops `shell::run`'s `ProcessGroup` guard, whose `Drop` SIGKILLs the
@@ -120,6 +120,12 @@ impl WorkflowEngine {
             runners = handles.len(),
             "aborting the task's in-flight detached runners"
         );
+        // Every abort is requested before the first await: a caller dropped
+        // while waiting below must not leave an old watcher running, which on
+        // a gate that loops to itself could answer the new entry.
+        for handle in &handles {
+            handle.abort();
+        }
         // `abort` only *schedules* the task to be dropped, and the SIGKILL
         // happens in that drop — so awaiting each handle afterwards is what
         // makes this deterministic rather than hopeful. A cancelled
@@ -129,7 +135,6 @@ impl WorkflowEngine {
         // `git worktree remove --force` the directory those commands are
         // still running in.
         for handle in handles {
-            handle.abort();
             // The expected outcome is `Err(JoinError::Cancelled)`. `Ok` is
             // a runner that finished on its own just before the abort, and
             // a panicked runner is already reported by its own task — so
@@ -246,14 +251,7 @@ impl WorkflowEngine {
         capture: Option<Value>,
     ) {
         match self
-            .advance_from_stage(
-                task_id,
-                definition,
-                outcome,
-                Some(stage_name),
-                capture,
-                false,
-            )
+            .advance_from_stage(task_id, definition, outcome, Some(stage_name), capture)
             .await
         {
             Ok(()) => match kind {

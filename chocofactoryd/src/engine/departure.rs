@@ -7,8 +7,10 @@
 //! (`rewatch_locked`). Each computes its destination its own way and then
 //! hands the prepared state update here, so a result and the move it
 //! describes can never be written one without the other, and the new stage is
-//! only started after both are durable.
+//! only started after both are durable. A gate reply's operator message
+//! commits in that same transaction.
 
+use super::operator::{self, Message, OperatorMessage};
 use super::*;
 use chocofactory_core::context::{self as results, StageResultPayload};
 use chocofactory_core::models::WorkflowState;
@@ -74,10 +76,32 @@ impl WorkflowEngine {
         departure: Departure<'_>,
         update: workflow_state::WorkflowStateUpdate,
     ) -> Result<WorkflowState, EngineError> {
+        let (updated, _) = self
+            .commit_answered_departure(task_id, departure, update, None)
+            .await?;
+        Ok(updated)
+    }
+
+    /// [`Self::commit_stage_departure`] for a departure a gate reply asked
+    /// for: `reply`'s event and its entry in the operator list commit with
+    /// the result and the move, or not at all.
+    pub(super) async fn commit_answered_departure(
+        &self,
+        task_id: &str,
+        departure: Departure<'_>,
+        mut update: workflow_state::WorkflowStateUpdate,
+        reply: Option<&Message<'_>>,
+    ) -> Result<(WorkflowState, Option<OperatorMessage>), EngineError> {
         let mut tx = self.pool.begin().await?;
+        let message = match reply {
+            Some(reply) => {
+                Some(operator::write_message(&mut tx, task_id, reply, &mut update.payload).await?)
+            }
+            None => None,
+        };
         let updated = write_departure(&mut tx, task_id, departure, update).await?;
         tx.commit().await?;
         self.events_notify.notify_waiters();
-        Ok(updated)
+        Ok((updated, message))
     }
 }

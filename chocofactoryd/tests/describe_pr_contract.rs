@@ -183,10 +183,7 @@ fn every_place_that_calls_the_writer_read_only_says_detection_not_undo() {
                 "A fresh session takes whatever is in the worktree",
             ],
         ),
-        (
-            "docs/cli.md",
-            &["`describe_pr`", "the daemon answers `409`"],
-        ),
+        ("docs/cli.md", &[]),
     ];
     for (file, clauses) in cases {
         let text = flat(&read(file));

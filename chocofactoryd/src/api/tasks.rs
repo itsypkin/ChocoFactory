@@ -9,8 +9,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chocofactory_core::context::ContextResponse;
 use chocofactory_core::models::{
-    Event, PauseOutcome, REVIEW_STAGE_KEY, ResumeOutcome, RetryMode, RetryOutcome, ReviewRef, Task,
-    TaskSummary, WorkflowState, review_ref,
+    Event, PauseOutcome, REVIEW_STAGE_KEY, ResumeOutcome, RetryMode, RetryOutcome, ReviewRef,
+    SendOutcome, Task, TaskSummary, WorkflowState, review_ref,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -472,7 +472,7 @@ pub struct UpdateTaskConfigRequest {
 /// is preserved (same test).
 ///
 /// Takes effect on the task's **next** turn: `resolve` re-reads
-/// `task.config` on every `enter_agent_turn`/`send_message` and caches
+/// `task.config` on every `enter_agent_turn` and chat relay, and caches
 /// nothing, so an in-flight session keeps the config it started with.
 pub async fn update_config(
     State(state): State<AppState>,
@@ -528,17 +528,21 @@ pub struct SendMessageRequest {
     pub text: String,
 }
 
-/// Relays a human message into `id`'s current stage — an open `agent_turn`
-/// or a `human_gate`'s resume — via `WorkflowEngine::send_message_or_resume`
-/// (P1-9). The actual reply, if any, arrives over `/tasks/:id/events`
-/// (paginated) or `/tasks/:id/events/live` (WS), not in this response.
+/// Takes an operator's message for `id` via
+/// `WorkflowEngine::send_message_or_resume` (P1-9). An unfinished task keeps
+/// every accepted message as operator context; at a `human_gate` it also
+/// answers the gate, and at a standing chat stage it is also relayed. The
+/// `202` body ([`SendOutcome`]) says which of those happened. A failure after the message committed carries the same shape under
+/// `recorded`, beside `error`. A chat's reply, if any, arrives over
+/// `/tasks/:id/events` (paginated) or `/tasks/:id/events/live` (WS), not in
+/// this response.
 pub async fn send_message(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<SendMessageRequest>,
-) -> Result<StatusCode, ApiError> {
-    state.engine.send_message_or_resume(&id, &body.text).await?;
-    Ok(StatusCode::ACCEPTED)
+) -> Result<(StatusCode, Json<SendOutcome>), ApiError> {
+    let sent = state.engine.send_message_or_resume(&id, &body.text).await?;
+    Ok((StatusCode::ACCEPTED, Json(sent)))
 }
 
 /// The optional body of `POST …/cancel` (#102). Absent, `{}` and `{"keep":
@@ -652,7 +656,7 @@ fn tests_support_bad_cli_yaml() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use chocofactory_core::models::REVIEW_STAGE_KEY;
+    use chocofactory_core::models::{REVIEW_STAGE_KEY, SendAction, SendOutcome};
     use serde_json::{Value, json};
 
     use super::super::tests::TestServer;
@@ -1416,6 +1420,16 @@ stages:
             )
             .await;
         assert_eq!(response.status(), 202);
+        let sent: SendOutcome = serde_json::from_value(response.json()).unwrap();
+        assert_eq!((sent.action, sent.held), (SendAction::ChatHandoff, false));
+        let event = crate::db::events::get(server.pool(), &sent.message_id)
+            .await
+            .unwrap()
+            .expect("the message's event");
+        assert_eq!(
+            (event.payload["text"].as_str(), event.created_at),
+            (Some("again"), sent.recorded_at)
+        );
 
         // fake_claude.py echoes each line it receives as `echo:<text>` in
         // an assistant message event — proves the HTTP send-message
@@ -1450,6 +1464,70 @@ stages:
         .await;
     }
 
+    /// A failure after the message committed answers with the error's status
+    /// and, beside it, the committed record.
+    #[tokio::test]
+    async fn a_send_that_fails_after_its_commit_answers_with_the_record() {
+        use crate::db::{events, sessions, tasks, workflow_state};
+
+        let server = TestServer::start().await;
+        server.seed_chat_workflow();
+        let project_id = create_project(&server).await;
+        let pool = server.pool();
+        let new = tasks::NewTask {
+            project_id: &project_id,
+            workflow_def: "chat",
+            title: "t",
+            config: json!({}),
+            workflow_path: None,
+            workflow_sha256: None,
+            base_ref: None,
+            base_commit: None,
+            closes: &[],
+        };
+        let task_id = tasks::create(pool, new).await.unwrap().id;
+        workflow_state::create(pool, &task_id, "chatting", "agent_turn", json!({}))
+            .await
+            .unwrap();
+        // An idle session of a CLI this daemon lacks: found only at handoff.
+        let session = sessions::NewSession {
+            task_id: &task_id,
+            stage: "chatting",
+            role: "chat",
+            cli_adapter: "gone-cli",
+            model: "sonnet",
+            cleanup: None,
+        };
+        sessions::create(pool, session).await.unwrap();
+        sqlx::query("UPDATE sessions SET adapter_session_id = 'cli-7', status = 'idle'")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let response = server
+            .post(
+                &format!("/tasks/{task_id}/messages"),
+                json!({ "text": "kept" }),
+            )
+            .await;
+        assert_eq!(response.status(), 409);
+        let body: Value = response.json();
+        assert!(
+            body["error"].as_str().unwrap().contains("gone-cli"),
+            "{body}"
+        );
+        let events = events::list_for_task(pool, &task_id).await.unwrap();
+        let [event] = &events[..] else {
+            panic!("one event: {events:?}")
+        };
+        assert_eq!(
+            body["recorded"],
+            json!({"action": "recorded", "message_id": event.id,
+                   "recorded_at": event.created_at, "held": false}),
+            "{body}"
+        );
+    }
+
     #[tokio::test]
     async fn send_message_to_unknown_task_is_404() {
         let server = TestServer::start().await;
@@ -1457,6 +1535,9 @@ stages:
             .post("/tasks/does-not-exist/messages", json!({ "text": "hi" }))
             .await;
         assert_eq!(response.status(), 404);
+        // Nothing committed, so the body claims no record.
+        let body: Value = response.json();
+        assert_eq!(body.get("recorded"), None, "{body}");
     }
 
     #[tokio::test]
@@ -2125,7 +2206,7 @@ stages:
     }
 
     #[tokio::test]
-    async fn sending_to_a_paused_chat_is_409_and_names_resume() {
+    async fn sending_to_a_paused_chat_only_records() {
         let server = TestServer::start().await;
         let id = chat_task(&server).await;
         let response = server.post_empty(&format!("/tasks/{id}/pause")).await;
@@ -2133,13 +2214,8 @@ stages:
         let sent = server
             .post(&format!("/tasks/{id}/messages"), json!({ "text": "hi" }))
             .await;
-        assert_eq!(sent.status(), 409);
-        assert!(
-            sent.json()["error"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("choco task resume {id}"))
-        );
+        assert_eq!(sent.status(), 202);
+        assert_eq!(sent.json()["action"], "recorded");
         let detail: Value = server.get(&format!("/tasks/{id}")).await.json();
         assert_eq!(detail["status"], "paused");
         server.post_empty(&format!("/tasks/{id}/resume")).await;
@@ -2361,7 +2437,7 @@ stages:
     }
 
     #[tokio::test]
-    async fn sending_a_message_to_a_stuck_task_is_409() {
+    async fn sending_a_message_to_a_stuck_task_only_records() {
         let server = TestServer::start().await;
         let task_id = chat_task(&server).await;
         crate::db::tasks::mark_stuck(server.pool(), &task_id, "stage 'chatting': it broke")
@@ -2374,7 +2450,8 @@ stages:
                 json!({ "text": "hello?" }),
             )
             .await;
-        assert_eq!(response.status(), 409);
+        assert_eq!(response.status(), 202);
+        assert_eq!(response.json()["action"], "recorded");
     }
 
     // ---- workflow_file_status (issue #88) ----

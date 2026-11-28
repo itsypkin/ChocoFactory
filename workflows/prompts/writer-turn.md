@@ -2,7 +2,8 @@ Task: {{ task.title }}
 Closes: {{ task.closes }}
 
 Write the description of this branch's pull request, as your instructions say.
-You have four inputs.
+You have four inputs. Operator messages, if any were sent, follow this prompt
+and amend the spec.
 
 1. The spec, between the markers below:
 

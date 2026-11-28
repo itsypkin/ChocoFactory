@@ -368,6 +368,37 @@ impl FromStr for SessionCleanup {
     }
 }
 
+/// What an accepted `task send` did, decided under the task's lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendAction {
+    /// Kept as operator context; the send itself moved and started nothing.
+    Recorded,
+    /// Answered a human gate: the answer and the stage departure committed
+    /// together, and the answer is kept as operator context.
+    GateAnswer,
+    /// Kept as operator context, and the chat session's relay or resume
+    /// returned success. That is not proof the model received or read it.
+    ChatHandoff,
+}
+
+/// The body of `POST /tasks/{id}/messages`'s `202`. A failure that happened
+/// after the message committed carries the same shape under `recorded`,
+/// beside `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendOutcome {
+    pub action: SendAction,
+    /// The id of the `human_message` event, and of the entry in
+    /// `workflow_state.payload.operator_messages`.
+    pub message_id: String,
+    /// That event's time. Diagnostic only: it orders nothing and proves no
+    /// delivery.
+    pub recorded_at: DateTime<Utc>,
+    /// `true` only for a gate answer whose non-terminal next stage is held
+    /// until the task is resumed. Not the task's status in general.
+    pub held: bool,
+}
+
 /// What `POST /tasks/{id}/pause` did (#295).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PauseOutcome {
@@ -593,11 +624,11 @@ pub struct Session {
 #[serde(rename_all = "snake_case")]
 pub enum EventType {
     /// A human-sent message — the initial prompt a task was created with, a
-    /// `send_message` relay into an already-open `agent_turn` (P1-9), or a
-    /// human's reply resuming a `human_gate` (#59). The first two are
-    /// session-scoped (`session_id` set); a `human_gate` resume has no
-    /// session to attribute it to, so that one is recorded task-scoped
-    /// instead (`session_id` is `None`). This is the only variant here
+    /// `task send` relay into an already-open `agent_turn` (P1-9), or a
+    /// human's reply resuming a `human_gate` (#59), or a `task send` kept
+    /// only as operator context. The first two are session-scoped
+    /// (`session_id` set); the others have no session to attribute them to,
+    /// so they are recorded task-scoped instead (`session_id` is `None`). This is the only variant here
     /// that isn't normalized from an agent adapter's own output; without
     /// it, `events` only ever recorded the agent's half of a conversation.
     HumanMessage,

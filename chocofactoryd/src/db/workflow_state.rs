@@ -141,6 +141,23 @@ pub async fn update_in(
     Ok(row.map(Into::into))
 }
 
+/// Replaces the payload and nothing else, on the caller's transaction: not
+/// the stage or its kind, and not `updated_at`, which the startup sweep reads
+/// for a missing poll window. For a write that moves no work (an operator
+/// message kept as context). `false` means no row.
+pub async fn set_payload_in(
+    conn: &mut sqlx::SqliteConnection,
+    task_id: &str,
+    payload: &Value,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query("UPDATE workflow_state SET payload = ? WHERE task_id = ?")
+        .bind(Json(payload))
+        .bind(task_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// Result of [`settle_with_failures`].
 #[derive(Debug)]
 pub struct SettledWithFailures {

@@ -344,7 +344,7 @@ pub async fn list_for_session(
 /// turn had already reported and ended and so can't be part of its answer.
 ///
 /// Scoped to one session, which on this path is one turn: a stage that captures
-/// has a non-empty `on:` map, and `send_message` only accepts stages whose
+/// has a non-empty `on:` map, and a send is only relayed at a stage whose
 /// `on:` is empty, so no second turn can be added to this session. A future
 /// change that lets a capturing stage take more than one turn would still be
 /// correct here — "the last thing said" is per-turn by construction.

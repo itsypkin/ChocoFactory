@@ -5,6 +5,7 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use chocofactory_core::models::SendOutcome;
 use serde_json::json;
 
 use crate::engine::{
@@ -18,6 +19,12 @@ use crate::worktree::{BaseError, WorktreeError};
 
 #[derive(Debug)]
 pub enum ApiError {
+    /// A send that failed after its message committed: `error`'s status and
+    /// message, with `recorded` beside them in the body.
+    Recorded {
+        error: Box<ApiError>,
+        recorded: Box<SendOutcome>,
+    },
     NotFound(String),
     BadRequest(String),
     Conflict(String),
@@ -26,16 +33,31 @@ pub enum ApiError {
     Internal(String),
 }
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
+impl ApiError {
+    fn parts(self) -> (StatusCode, String, Option<Box<SendOutcome>>) {
         let (status, message) = match self {
+            ApiError::Recorded { error, recorded } => {
+                let (status, message, _) = error.parts();
+                return (status, message, Some(recorded));
+            }
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
             ApiError::Conflict(msg) => (StatusCode::CONFLICT, msg),
             ApiError::BadGateway(msg) => (StatusCode::BAD_GATEWAY, msg),
             ApiError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
         };
-        (status, Json(json!({ "error": message }))).into_response()
+        (status, message, None)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, message, recorded) = self.parts();
+        let mut body = json!({ "error": message });
+        if let Some(recorded) = recorded {
+            body["recorded"] = json!(recorded);
+        }
+        (status, Json(body)).into_response()
     }
 }
 
@@ -102,19 +124,30 @@ impl From<CreateTaskError> for ApiError {
 
 impl From<SendMessageOrResumeError> for ApiError {
     fn from(err: SendMessageOrResumeError) -> Self {
+        // The status is that of what failed; the committed record rides along.
+        let err = match err {
+            SendMessageOrResumeError::AfterCommit { recorded, source } => {
+                return ApiError::Recorded {
+                    error: Box::new(ApiError::from(*source)),
+                    recorded,
+                };
+            }
+            other => other,
+        };
         match &err {
             SendMessageOrResumeError::NoSuchTask | SendMessageOrResumeError::NoWorkflowState => {
                 ApiError::NotFound(err.to_string())
             }
-            SendMessageOrResumeError::UnsupportedStageKind(_)
-            // A cancelled task refusing further input is the same shape of
-            // conflict as a terminal one (#69): the request was
-            // well-formed, the task just isn't in a state that can take it.
-            | SendMessageOrResumeError::TaskCancelled
-            // Same shape again, for a `stuck` task (X-4, issue #61): well
-            // formed request, wrong state — `choco task retry` is what
-            // fixes it, not a different request shape.
-            | SendMessageOrResumeError::TaskStuck { .. } => ApiError::Conflict(err.to_string()),
+            // A cancelled or closed task refusing further input (#69): the
+            // request was well-formed, the task just isn't in a state that
+            // can take it. A task stuck before its first stage, and a status
+            // this daemon doesn't know, are the same shape.
+            SendMessageOrResumeError::TaskCancelled
+            | SendMessageOrResumeError::TaskClosed
+            | SendMessageOrResumeError::UnknownTaskStatus(_)
+            | SendMessageOrResumeError::StuckWithoutStage { .. } => {
+                ApiError::Conflict(err.to_string())
+            }
             // The reply itself is wrong (#175): it lacks the marker line the
             // gate reads its verdict from, or carries markers for different
             // outcomes. Nothing was recorded, so the caller can just resend.
@@ -123,51 +156,22 @@ impl From<SendMessageOrResumeError> for ApiError {
             | SendMessageOrResumeError::ReplyIsOnlyMarkers { .. } => {
                 ApiError::BadRequest(err.to_string())
             }
-            // A `human_gate`'s `resumed` relay lost a race with another
-            // caller resuming the same task concurrently (P1-9 review):
-            // `advance()`'s own per-task lock means `workflow_state` is
-            // never corrupted, but the loser's `advance` call re-reads
-            // the *already-transitioned* stage and finds "resumed" isn't
-            // one of its outcomes (or that it's now terminal) — a benign
-            // "someone already resumed this" conflict, not a server
-            // fault. `StageMovedOn` joins this list as of #59: threading a
-            // `human_gate`'s capture through means this path now calls
-            // `advance_from_stage` with `expected_stage` set (so the
-            // capture lands on the stage that actually produced it), and
-            // that's the exact same race surfacing through a stronger,
-            // more specific check than `UnknownOutcome` used to catch it
-            // with.
-            //
+            // A gate reply whose transition was refused before anything was
+            // written: the stage declares no edge for the outcome, say.
             // `EngineError::is_benign_resume_race` is the single production
-            // definition of this list, also used by `send_message_or_resume`'s
-            // `HumanGate` arm (issue #61) to decide when *not* to mark the
-            // task `stuck` — anything outside it there is a real wedge this
-            // mapping falls through to `Internal` for below. It includes the
-            // same benign race arrived at from the other direction (#69): a
-            // resume passed `send_message_or_resume`'s status check and a
-            // cancel landed before `advance_from_stage`'s guard ran under the
-            // lock. "The task was cancelled while you were resuming it" is a
-            // conflict, not a server fault — and mapping it to 500 here would
-            // contradict the plain `TaskCancelled` → 409 above.
+            // definition of this list, also used by `reply_to_gate_locked`
+            // (issue #61) to decide when *not* to mark the task `stuck` —
+            // anything outside it there is a real wedge this mapping falls
+            // through to `Internal` for below.
             SendMessageOrResumeError::Advance(engine_err) if engine_err.is_benign_resume_race() => {
                 ApiError::Conflict(err.to_string())
             }
-            // Same conflict reached through the `agent_turn` branch, where
-            // `send_message` re-checks the status under the per-task lock.
-            SendMessageOrResumeError::SendMessage(
-                SendMessageError::TaskCancelled
-                | SendMessageError::TaskStuck { .. }
-                | SendMessageError::TaskPaused { .. },
-            ) => ApiError::Conflict(err.to_string()),
             // This task's recorded workflow file (issue #88) is gone — a
             // conflict with the task's own state (someone deleted the file
             // out from under it), not a request the caller could have made
             // differently and not a server fault.
             SendMessageOrResumeError::MissingWorkflowFile(_)
             | SendMessageOrResumeError::BuiltinWorkflowGone(_)
-            | SendMessageOrResumeError::SendMessage(
-                SendMessageError::MissingWorkflowFile(_) | SendMessageError::BuiltinWorkflowGone(_),
-            )
             // The session was recorded on a CLI this daemon no longer has.
             | SendMessageOrResumeError::SendMessage(SendMessageError::Session(
                 SessionError::UnknownCli(_) | SessionError::RoleRejected(_),
@@ -305,6 +309,29 @@ impl From<InitWorkflowsError> for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sends_refusal_for_the_tasks_state_is_409_and_a_storage_failure_500() {
+        use SendMessageOrResumeError as Send;
+        for err in [
+            Send::TaskCancelled,
+            Send::TaskClosed,
+            Send::UnknownTaskStatus("lost".into()),
+            Send::StuckWithoutStage {
+                task_id: "t".into(),
+                reason: "r".into(),
+            },
+        ] {
+            let said = err.to_string();
+            let mapped = ApiError::from(err);
+            assert!(matches!(mapped, ApiError::Conflict(_)), "{said}");
+        }
+        let failed = || Send::NotRecorded(EngineError::OperatorHistory("x".into()));
+        for err in [failed(), Send::RescueFailed(Box::new(failed()))] {
+            let mapped = ApiError::from(err);
+            assert!(matches!(mapped, ApiError::Internal(_)), "{mapped:?}");
+        }
+    }
 
     #[test]
     fn group_retry_refusals_map_to_409() {

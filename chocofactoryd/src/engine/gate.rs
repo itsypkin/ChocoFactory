@@ -1,6 +1,7 @@
 //! `human_gate` stages: entering one (with or without a watcher) and
 //! answering one with a reply through choco (#59, #175).
 
+use super::operator;
 use super::stage_capture::derive_capture;
 use super::*;
 use crate::workflow_def::ReplyMarker;
@@ -130,28 +131,33 @@ impl WorkflowEngine {
         }
     }
 
-    /// A reply through choco to the gate `gate` the task is waiting at.
+    /// A reply through choco to the gate the task is waiting at. `task` and
+    /// `state` were read under the task lock, which the caller still holds, so
+    /// the verdict, the transition and the commit all see one task.
     ///
     /// Without `markers:` the reply is the resume signal itself: outcome
     /// `resumed`, the text captured verbatim (#59). With them, the reply must
     /// carry a marker line, which picks the outcome, and the capture is the
     /// reply without its marker lines. A refused reply returns before
     /// anything is recorded or written, and leaves the watcher running.
-    pub(super) async fn reply_to_gate(
+    ///
+    /// An accepted one commits its `human_message`, its entry in the operator
+    /// list (the text as typed, markers included), the stage result and the
+    /// move in one transaction.
+    pub(super) async fn reply_to_gate_locked(
         self: &Arc<Self>,
-        task_id: &str,
+        task: &Task,
         definition: &Arc<WorkflowDefinition>,
-        gate: &str,
+        state: &WorkflowState,
         text: &str,
-        payload: &Value,
-    ) -> Result<(), SendMessageOrResumeError> {
-        let StageKind::HumanGate {
-            capture, markers, ..
-        } = &definition.stages[gate].kind
-        else {
-            return Err(SendMessageOrResumeError::UnsupportedStageKind(
-                gate.to_string(),
-            ));
+    ) -> Result<SendOutcome, SendMessageOrResumeError> {
+        let task_id = task.id.as_str();
+        let gate = state.current_stage.as_str();
+        let (capture, markers) = match definition.stages.get(gate).map(|stage| &stage.kind) {
+            Some(StageKind::HumanGate {
+                capture, markers, ..
+            }) => (capture, markers),
+            _ => unreachable!("reply_to_gate_locked is only called at a human_gate stage"),
         };
 
         let (outcome, captured, note) = if markers.is_empty() {
@@ -170,7 +176,7 @@ impl WorkflowEngine {
             }
             if let Some(found) = only_marker_lines(text, &marker_lines) {
                 let resumes_to = definition.stages[gate].on.get("resumed").cloned();
-                let rewatch = timed_out_watch(definition, gate, payload).is_some();
+                let rewatch = timed_out_watch(definition, gate, &state.payload).is_some();
                 return Err(SendMessageOrResumeError::ReplyIsOnlyMarkers {
                     task_id: task_id.to_string(),
                     stage: gate.to_string(),
@@ -208,80 +214,100 @@ impl WorkflowEngine {
             (verdict.outcome, captured, note)
         };
 
-        // Best-effort, log-and-continue — same as `send_message`'s
-        // chat-path recording. No `session` exists for a `human_gate`, so
-        // this uses `append_for_task`, the task-scoped, session-less path
-        // `dispatch_stage` already uses for `StageEntered`/`Error`. The
-        // event records what the reply asked for, in the text as typed.
-        let mut payload = json!({ "text": text, "outcome": outcome });
-        if let Some(note) = note {
-            payload["note"] = json!(note);
-        }
-        match events::append_for_task(&self.pool, task_id, EventType::HumanMessage, payload).await {
-            Ok(_) => self.events_notify.notify_waiters(),
-            Err(err) => {
-                tracing::error!(task_id, %err, "failed to record human message event")
-            }
-        }
-
-        // `stop_watcher: true` stops the gate's watcher (if any) inside
-        // `advance_from_stage`, under the task lock, as the last step before
-        // the state write.
-        match self
-            .advance_from_stage(task_id, definition, outcome, Some(gate), captured, true)
-            .await
-        {
-            Ok(()) => Ok(()),
-            // The benign races: another caller already resumed or
-            // cancelled this task, so there's nothing to rescue.
+        // No `session` exists for a `human_gate`, so the event is task-scoped.
+        // It records what the reply asked for, in the text as typed.
+        let reply = operator::Message {
+            text,
+            session_id: None,
+            outcome: Some(outcome),
+            note: note.as_deref(),
+        };
+        let advanced = self
+            .advance_locked(
+                task_id,
+                definition,
+                outcome,
+                Some(gate),
+                captured,
+                Some(&reply),
+            )
+            .await;
+        let departed = match advanced {
+            Ok(departed) => departed,
+            // Nothing committed, so nothing was recorded.
+            // The benign races: the transition was refused before it was
+            // written (no `on:` edge for the outcome, say), so there's
+            // nothing to rescue and the watcher keeps running.
             // `is_benign_resume_race` is also what `api/error.rs`'s
             // `SendMessageOrResumeError` → `ApiError` mapping calls,
-            // which maps these same variants to 409 for exactly this
-            // reason — see the comments there.
-            Err(err) if err.is_benign_resume_race() => Err(SendMessageOrResumeError::Advance(err)),
-            // Anything else — a session that won't spawn, a prompt
-            // template that fails to render, a transient DB error —
-            // and the gate has already committed
-            // `workflow_state.current_stage` to the next stage
-            // before failing to enter it (see `stage_to_blame`'s
-            // doc comment), so the task is left `open` with nothing
-            // running unless this marks it `stuck`. Mirrors the
-            // catch-alls in `finish_detached`/
-            // `finish_turn` — the human-gate path is the one
-            // #61 left without one.
-            Err(err) => {
-                let current_stage = gate;
-                tracing::error!(
-                    task_id, stage = current_stage, %err,
-                    "task wedged: its human_gate was resumed but the transition failed"
-                );
-                let blamed = self.stage_to_blame(task_id, current_stage).await;
-                // `blamed == current_stage` means the failure happened
-                // before `workflow_state::update` committed the next
-                // stage — e.g. a DB error updating state inside
-                // `advance_from_stage` itself. Covered by
-                // `resuming_a_human_gate_whose_own_transition_fails_marks_the_task_stuck_at_the_gate`,
-                // which injects exactly that with a SQLite trigger
-                // on `workflow_state`.
-                let reason = if blamed == current_stage {
-                    format!("stage '{current_stage}': resumed but the transition failed: {err}")
-                } else {
-                    format!(
-                        "stage '{blamed}': could not be entered after '{current_stage}' \
-                         was resumed: {err}"
-                    )
-                };
-                // `enter_stage` already appends its own `Error`
-                // event for a template failure — see `mark_stuck`'s
-                // doc comment.
-                self.mark_stuck(
-                    task_id,
-                    &reason,
-                    matches!(err, EngineError::Template { .. }),
-                )
-                .await;
-                Err(SendMessageOrResumeError::Advance(err))
+            // which maps these same variants to 409.
+            Err(err) if err.is_benign_resume_race() => {
+                return Err(SendMessageOrResumeError::Advance(err));
             }
+            // Anything else — a failed write or commit — leaves the task at
+            // the gate, and it is marked `stuck` there. "Stuck" must mean
+            // nothing is running for the gate, so its watcher is stopped,
+            // still under the task lock: one that outlived the mark could
+            // advance a stuck task, and a retry would start a second one.
+            Err(err) => {
+                self.abort_detached_runners(task_id).await;
+                let reason = format!("stage '{gate}': resumed but the transition failed: {err}");
+                return Err(self.rescue_gate_reply(task_id, &reason, err).await);
+            }
+        };
+        let Some(message) = departed.message else {
+            unreachable!("a departure given a reply commits its message")
+        };
+        let terminal = definition
+            .stages
+            .get(&departed.next_stage)
+            .is_some_and(|stage| matches!(stage.kind, StageKind::Terminal));
+        let sent = SendOutcome {
+            action: SendAction::GateAnswer,
+            message_id: message.id,
+            recorded_at: message.recorded_at,
+            held: false,
+        };
+        let Err(err) = departed.entered else {
+            return Ok(SendOutcome {
+                // A paused task's departure is recorded and its next stage
+                // held.
+                held: is_pause_status(&task.status) && !terminal,
+                ..sent
+            });
+        };
+        // The answer is committed and stays: the task is already past the
+        // gate, so it is marked `stuck` where it now is, and `retry` re-enters
+        // that stage without asking for the answer again. Mirrors the
+        // catch-alls in `finish_detached`/`finish_turn` (#61).
+        let next = &departed.next_stage;
+        let reason =
+            format!("stage '{next}': could not be entered after '{gate}' was resumed: {err}");
+        Err(SendMessageOrResumeError::AfterCommit {
+            recorded: Box::new(sent),
+            source: Box::new(self.rescue_gate_reply(task_id, &reason, err).await),
+        })
+    }
+
+    /// Marks a task `stuck` after a gate reply failed, and returns that
+    /// failure — saying so as well when the mark could not be written.
+    async fn rescue_gate_reply(
+        &self,
+        task_id: &str,
+        reason: &str,
+        err: EngineError,
+    ) -> SendMessageOrResumeError {
+        tracing::error!(task_id, reason, "task wedged: {reason}");
+        // `enter_stage` already appends its own `Error` event for a template
+        // failure — see `mark_stuck`'s doc comment.
+        let mark = self
+            .mark_stuck(task_id, reason, matches!(err, EngineError::Template { .. }))
+            .await;
+        let failure = SendMessageOrResumeError::Advance(err);
+        if mark == StuckMark::WriteFailed {
+            SendMessageOrResumeError::RescueFailed(Box::new(failure))
+        } else {
+            failure
         }
     }
 }

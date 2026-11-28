@@ -1901,6 +1901,40 @@ async fn stage_results(pool: &SqlitePool, task_id: &str) -> Vec<chocofactory_cor
         .collect()
 }
 
+/// The operator list kept on a task, as texts in order.
+async fn operator_texts(pool: &SqlitePool, task_id: &str) -> Vec<String> {
+    let kept = operator::history(&state_of(pool, task_id).await.payload).unwrap();
+    kept.into_iter().map(|message| message.text).collect()
+}
+
+/// What the process behind `session_id` was given, as `echo_turn` repeated it.
+async fn launched_input(pool: &SqlitePool, session_id: &str) -> String {
+    crate::test_support::wait_until("the echoed launch input", || async {
+        let events = events::list_for_session(pool, session_id).await.unwrap();
+        let mut texts = events.iter().filter_map(|e| e.payload["text"].as_str());
+        let echo =
+            texts.find_map(|t| serde_json::from_str::<Value>(t.strip_prefix("turn text: ")?).ok());
+        let echo =
+            echo.and_then(|line| Some(line["message"]["content"][0]["text"].as_str()?.to_string()));
+        echo.ok_or("no echo yet".to_string())
+    })
+    .await
+}
+
+const RESULT_WRITE: &str = "BEFORE INSERT ON events WHEN NEW.event_type = 'stage_result'";
+const AUDIT_WRITE: &str = "BEFORE INSERT ON events WHEN NEW.event_type = 'human_message'";
+const STATE_WRITE: &str = "BEFORE UPDATE OF payload ON workflow_state";
+
+async fn sql(pool: &SqlitePool, statement: String) {
+    let query = sqlx::query(sqlx::AssertSqlSafe(statement));
+    query.execute(pool).await.unwrap();
+}
+
+/// A trigger that makes SQLite refuse the write `when` names.
+fn rejecting(name: &str, when: &str) -> String {
+    format!("CREATE TRIGGER {name} {when} BEGIN SELECT RAISE(ABORT, 'rejected'); END")
+}
+
 /// `payload` without its engine-owned `current_result_id`, after checking
 /// that the task has exactly one stage result and the pointer names it.
 async fn without_only_result_pointer(
@@ -2411,10 +2445,9 @@ stages:
 }
 
 /// A task busy running a shell command has no session to relay into,
-/// so a human message is rejected (409 at the API layer) rather than
-/// silently dropped.
+/// so a message is only kept.
 #[tokio::test]
-async fn sending_a_message_to_a_running_shell_stage_is_rejected() {
+async fn a_message_to_a_running_shell_stage_is_only_recorded() {
     let pool = connect_in_memory().await.unwrap();
     let dir = tempdir();
     let yaml = r#"
@@ -2434,14 +2467,8 @@ stages:
 
     engine.start_task(&task_id, &def, None).await.unwrap();
 
-    let err = engine
-        .send_message_or_resume(&task_id, "are you there?")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, SendMessageOrResumeError::UnsupportedStageKind(stage) if stage == "run"),
-        "got {err:?}"
-    );
+    engine.send_message_or_resume(&task_id, "?").await.unwrap();
+    assert!(engine.has_detached_runner(&task_id), "the command runs on");
 }
 
 /// The whole point of `expected_stage` is to refuse an outcome from a
@@ -2459,14 +2486,7 @@ async fn an_outcome_for_a_stage_the_task_has_left_is_discarded() {
     wait_until_stage(&pool, &task_id, "finished").await;
 
     let err = engine
-        .advance_from_stage(
-            &task_id,
-            &def,
-            "done",
-            Some("run"),
-            Some(json!("late")),
-            false,
-        )
+        .advance_from_stage(&task_id, &def, "done", Some("run"), Some(json!("late")))
         .await
         .unwrap_err();
     assert!(
@@ -3332,40 +3352,6 @@ stages:
         .unwrap();
 }
 
-#[tokio::test]
-async fn send_message_reaches_the_live_session_started_by_create_task() {
-    let pool = connect_in_memory().await.unwrap();
-    let workflows_dir = tempdir();
-    write_chat_workflow(&workflows_dir);
-    let project_id = projects::create(&pool, "demo", None).await.unwrap().id;
-    let engine = engine_with_adapter_and_workflows_dir(
-        pool.clone(),
-        &fixture_binary("fake_claude.py"),
-        &workflows_dir,
-    );
-
-    let task = engine
-        .create_task(&project_id, "chat", "t", "hello", json!({}))
-        .await
-        .unwrap();
-
-    engine
-        .send_message(&task.id, "actually check the other branch too")
-        .await
-        .unwrap();
-
-    // fake_claude.py echoes each line it receives as `echo:<text>` in
-    // an assistant message event — proves the follow-up reached the
-    // same live process this task's create_task call started.
-    let runs = sessions::list_for_task(&pool, &task.id).await.unwrap();
-    wait_until_events_contain(
-        &pool,
-        &runs[0].id,
-        "echo:actually check the other branch too",
-    )
-    .await;
-}
-
 /// `send_message_or_resume` on a task created from a repo workflow
 /// reloads the *recorded* `workflow_path` (issue #88), not a fresh
 /// by-name lookup — proved by writing a different, broken `chat.yaml`
@@ -3441,11 +3427,10 @@ async fn send_message_or_resume_on_a_task_whose_recorded_file_was_deleted_fails_
         .send_message_or_resume(&task.id, "hello?")
         .await
         .unwrap_err();
-    // `send_message_or_resume` loads the task's workflow itself, before
-    // it even knows which stage kind it's dispatching to, so the
-    // missing-file error surfaces at its own top level here — not
-    // wrapped in the `SendMessage(...)` variant `send_message`'s own
-    // (redundant) reload would produce.
+    // `send_message_or_resume` loads the task's workflow before it knows
+    // which stage kind it's dispatching to, so the missing-file error
+    // surfaces at its own top level here, not wrapped in the chat path's
+    // `SendMessage(...)` variant.
     assert!(
         matches!(&err, SendMessageOrResumeError::MissingWorkflowFile(_)),
         "expected a missing-file error, not a silent fallback to the global chat.yaml: {err:?}"
@@ -3493,10 +3478,10 @@ async fn send_message_or_resume_on_a_legacy_task_falls_back_to_a_name_lookup() {
 
 /// Regression test: the `events` table used to only ever hold what the
 /// agent adapter emitted — the human's own side of the conversation
-/// (both the task's initial prompt and every `send_message` relay)
+/// (both the task's initial prompt and every chat relay)
 /// has nowhere to land otherwise. Checks both write sites at once
-/// (`enter_agent_turn`'s initial-input path and `send_message`'s
-/// relay path) and that they interleave in the right order with the
+/// (`enter_agent_turn`'s initial-input path and the chat relay
+/// path) and that they interleave in the right order with the
 /// agent's replies.
 #[tokio::test]
 async fn human_messages_are_recorded_as_events_interleaved_with_replies() {
@@ -3520,7 +3505,10 @@ async fn human_messages_are_recorded_as_events_interleaved_with_replies() {
     let runs = sessions::list_for_task(&pool, &task.id).await.unwrap();
     wait_until_events_contain(&pool, &runs[0].id, "echo:hello").await;
 
-    engine.send_message(&task.id, "again").await.unwrap();
+    engine
+        .send_message_or_resume(&task.id, "again")
+        .await
+        .unwrap();
     wait_until_events_contain(&pool, &runs[0].id, "echo:again").await;
 
     // `wait_until_events_contain` above only guarantees the reply
@@ -3624,84 +3612,98 @@ stages:
     );
 }
 
+/// A chat with nothing to hand a message to only records it, and nothing is
+/// started to take it.
 #[tokio::test]
-async fn send_message_rejects_a_stage_that_can_transition() {
-    let pool = connect_in_memory().await.unwrap();
-    let workflows_dir = tempdir();
-    std::fs::write(
-        workflows_dir.join("has-outcome.yaml"),
-        r#"
-name: has-outcome
-roles:
-  chat:
-    cli: claude
-    model: sonnet
-stages:
-  chatting:
-    kind: agent_turn
-    role: chat
-    on: { done: finished }
-  finished:
-    kind: terminal
-"#,
-    )
-    .unwrap();
-    let project_id = projects::create(&pool, "demo", None).await.unwrap().id;
-    let engine = engine_with_adapter_and_workflows_dir(
-        pool.clone(),
-        &fixture_binary("fake_claude.py"),
-        &workflows_dir,
-    );
-
-    let task = engine
-        .create_task(&project_id, "has-outcome", "t", "hello", json!({}))
-        .await
-        .unwrap();
-
-    let err = engine.send_message(&task.id, "hi again").await.unwrap_err();
-    assert!(matches!(
-        err,
-        SendMessageError::StageNotOpenEnded(stage) if stage == "chatting"
-    ));
-}
-
-#[tokio::test]
-async fn send_message_errors_when_the_open_stage_has_no_session_yet() {
+async fn a_chat_with_no_usable_session_only_records_a_message() {
     let pool = connect_in_memory().await.unwrap();
     let workflows_dir = tempdir();
     write_chat_workflow(&workflows_dir);
     let engine = engine_with_adapter_and_workflows_dir(pool.clone(), "unused", &workflows_dir);
-
-    // workflow_state seeded directly, skipping create_task/start_task
-    // (and therefore skipping the session it would have created) —
-    // simulates a task whose entry stage never actually got entered.
-    let task_id = seed_task(&pool, "chat").await;
-    workflow_state::create(&pool, &task_id, "chatting", "agent_turn", json!({}))
-        .await
-        .unwrap();
-
-    let err = engine.send_message(&task_id, "hello?").await.unwrap_err();
-    assert!(matches!(
-        err,
-        SendMessageError::NoOpenRun(stage) if stage == "chatting"
-    ));
+    // No session; one that never reported a CLI session id; one that ended.
+    for session in [None, Some((None, "idle")), Some((Some("cli-7"), "exited"))] {
+        let task_id = seed_chat_at(&pool, session, "claude").await;
+        let sent = engine.send_message_or_resume(&task_id, "kept").await;
+        let action = sent.map(|sent| sent.action);
+        assert!(
+            matches!(action, Ok(SendAction::Recorded)),
+            "{session:?}: {action:?}"
+        );
+        assert_eq!(operator_texts(&pool, &task_id).await, ["kept"]);
+        let runs = sessions::list_for_task(&pool, &task_id).await.unwrap();
+        assert_eq!(runs.len(), usize::from(session.is_some()), "{session:?}");
+    }
 }
 
+/// A handoff that is tried and fails is an error that carries the record,
+/// which stays.
 #[tokio::test]
-async fn send_message_errors_for_a_nonexistent_task() {
+async fn a_chat_handoff_that_fails_keeps_the_record_and_reports_it() {
     let pool = connect_in_memory().await.unwrap();
     let workflows_dir = tempdir();
+    write_chat_workflow(&workflows_dir);
     let engine = engine_with_adapter_and_workflows_dir(pool.clone(), "unused", &workflows_dir);
+    // The session was recorded on a CLI this daemon doesn't have, which is
+    // found only once the message is being handed over.
+    let task_id = seed_chat_at(&pool, Some((Some("cli-7"), "idle")), "gone-cli").await;
+    let sent = engine.send_message_or_resume(&task_id, "kept").await;
+    let Err(SendMessageOrResumeError::AfterCommit { recorded, source }) = sent else {
+        panic!("the failed handoff must carry the committed record: {sent:?}")
+    };
+    assert!(
+        matches!(
+            *source,
+            SendMessageOrResumeError::SendMessage(SendMessageError::Session(
+                SessionError::UnknownCli(_)
+            ))
+        ),
+        "{source:?}"
+    );
+    assert_eq!(recorded.action, SendAction::Recorded);
+    let kept = operator::history(&state_of(&pool, &task_id).await.payload).unwrap();
+    assert_eq!(
+        kept.iter()
+            .map(|m| (&m.id, m.recorded_at, m.text.as_str()))
+            .collect::<Vec<_>>(),
+        [(&recorded.message_id, recorded.recorded_at, "kept")]
+    );
+    assert_eq!(human_messages(&pool, &task_id).await.len(), 1);
+}
 
-    let err = engine
-        .send_message("no-such-task", "hello?")
+/// A task at `chat.yaml`'s stage, written straight to the database. With
+/// `session`, it has one session of that `(adapter session id, status)`.
+async fn seed_chat_at(
+    pool: &SqlitePool,
+    session: Option<(Option<&str>, &str)>,
+    cli: &str,
+) -> String {
+    let task_id = seed_task(pool, "chat").await;
+    workflow_state::create(pool, &task_id, "chatting", "agent_turn", json!({}))
         .await
-        .unwrap_err();
-    assert!(matches!(err, SendMessageError::NoSuchTask));
+        .unwrap();
+    if let Some((adapter_session_id, status)) = session {
+        let new = sessions::NewSession {
+            task_id: &task_id,
+            stage: "chatting",
+            role: "chat",
+            cli_adapter: cli,
+            model: "sonnet",
+            cleanup: None,
+        };
+        let id = sessions::create(pool, new).await.unwrap().id;
+        sqlx::query("UPDATE sessions SET adapter_session_id = ?, status = ? WHERE id = ?")
+            .bind(adapter_session_id)
+            .bind(status)
+            .bind(&id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    task_id
 }
 
 #[tokio::test]
-async fn send_message_errors_when_workflow_state_references_an_unknown_stage() {
+async fn a_send_errors_when_workflow_state_references_an_unknown_stage() {
     // Reachable given this design's "no caching, always re-read from
     // disk" stance (P1-8 LLD §4.5): the workflow file backing a task
     // could be edited to remove a stage after the task already
@@ -3716,15 +3718,18 @@ async fn send_message_errors_when_workflow_state_references_an_unknown_stage() {
         .await
         .unwrap();
 
-    let err = engine.send_message(&task_id, "hello?").await.unwrap_err();
+    let err = engine
+        .send_message_or_resume(&task_id, "hello?")
+        .await
+        .unwrap_err();
     assert!(matches!(
         err,
-        SendMessageError::UnknownStage(stage) if stage == "ghost-stage"
+        SendMessageOrResumeError::UnknownStage(stage) if stage == "ghost-stage"
     ));
 }
 
 /// `send_message_or_resume` resolves its workflow definition from disk
-/// (like `send_message`/`create_task`), unlike `advance`/`start_task`
+/// (like `create_task`), unlike `advance`/`start_task`
 /// which take an already-loaded `&Arc<WorkflowDefinition>` straight
 /// from the caller — so, unlike this file's other `human_gate_chain_def`
 /// tests, these two need the same YAML actually written to a
@@ -3895,7 +3900,7 @@ stages:
         .await
         .unwrap_err();
     assert!(
-        matches!(err, SendMessageOrResumeError::Advance(_)),
+        matches!(err, SendMessageOrResumeError::AfterCommit { .. }),
         "{err:?}"
     );
 
@@ -4059,9 +4064,8 @@ fn is_benign_resume_race_accepts_exactly_the_excluded_variants() {
 /// Fires several `send_message_or_resume` calls at the same gate
 /// concurrently, the way
 /// `concurrent_advance_calls_on_the_same_task_do_not_lose_updates` does
-/// for `advance`. Only one can win `advance_from_stage`'s per-task
-/// lock and actually move the task out of `gate`; every loser must see
-/// one of the benign races above rather than being marked `stuck`.
+/// for `advance`. One moves the task out of `gate`; every other one is
+/// refused by the gate it then finds, never marking the task `stuck`.
 ///
 /// The destination stage is deliberately another `human_gate`
 /// (`gate2`), not a stage that runs to completion and closes the task.
@@ -4083,6 +4087,7 @@ stages:
     on: { resumed: gate2 }
   gate2:
     kind: human_gate
+    markers: [{ line: /go, then: resumed }]
     on: { resumed: finished }
   finished:
     kind: terminal
@@ -4114,25 +4119,9 @@ stages:
     let (mut ok_count, mut err_count) = (0, 0);
     for handle in handles {
         match handle.await.unwrap() {
-            Ok(()) => ok_count += 1,
-            Err(SendMessageOrResumeError::Advance(err)) => {
-                assert!(
-                    err.is_benign_resume_race(),
-                    "a losing concurrent resume must fail with a benign race, not {err:?}"
-                );
-                err_count += 1;
-            }
-            // Nothing else is expected here: the task is never
-            // cancelled or stuck in this test, so `send_message_or_resume`'s
-            // own status/stage checks have nothing to reject a loser
-            // on before it ever reaches `advance_from_stage` — every
-            // loser's error must be one of the `Advance` races above.
-            // Deliberately not a catch-all: a stray `TaskStuck` here
-            // (the exact bug this test exists to catch) must fail the
-            // test, not get logged and folded into `err_count`.
-            Err(other) => panic!(
-                "a losing concurrent resume must fail as a benign Advance race, not {other:?}"
-            ),
+            Ok(_) => ok_count += 1,
+            Err(SendMessageOrResumeError::ReplyNeedsMarker { .. }) => err_count += 1,
+            Err(other) => panic!("a loser must be refused by gate2's marker, not {other:?}"),
         }
     }
     assert_eq!(ok_count, 1, "exactly one resume should win the race");
@@ -4149,8 +4138,10 @@ stages:
     assert_eq!(state.current_stage, "gate2");
 }
 
+/// At a live standing chat a message is kept once and relayed as typed. It
+/// is relayed only once kept, and only while the task is `open`.
 #[tokio::test]
-async fn send_message_or_resume_routes_an_open_agent_turn_to_send_message() {
+async fn a_send_at_a_standing_chat_is_kept_once_and_relayed_only_once_kept() {
     let pool = connect_in_memory().await.unwrap();
     let workflows_dir = tempdir();
     write_chat_workflow(&workflows_dir);
@@ -4160,28 +4151,69 @@ async fn send_message_or_resume_routes_an_open_agent_turn_to_send_message() {
         &fixture_binary("fake_claude.py"),
         &workflows_dir,
     );
-
     let task = engine
         .create_task(&project_id, "chat", "t", "hello", json!({}))
         .await
         .unwrap();
-
-    engine
-        .send_message_or_resume(&task.id, "actually check the other branch too")
+    let session = sessions::list_for_task(&pool, &task.id)
         .await
-        .unwrap();
+        .unwrap()
+        .remove(0)
+        .id;
+    wait_until_events_contain(&pool, &session, "echo:hello").await;
+    let send = |text| engine.send_message_or_resume(&task.id, text);
 
-    let runs = sessions::list_for_task(&pool, &task.id).await.unwrap();
-    wait_until_events_contain(
-        &pool,
-        &runs[0].id,
-        "echo:actually check the other branch too",
-    )
-    .await;
+    let sent = send("check the other branch").await.unwrap();
+    assert_eq!(sent.action, SendAction::ChatHandoff);
+    wait_until_events_contain(&pool, &session, "echo:check the other branch").await;
+    let once = ["check the other branch"];
+    assert_eq!(operator_texts(&pool, &task.id).await, once, "kept once");
+
+    // Storage refuses the write: an error, with nothing kept. That nothing
+    // was relayed either shows in the replies below, which arrive in order.
+    sql(&pool, rejecting("no_audit", AUDIT_WRITE)).await;
+    let err = send("lost").await.unwrap_err().to_string();
+    assert!(
+        err.contains("rejected") && err.contains("nothing was recorded or sent"),
+        "{err}"
+    );
+    assert_eq!(operator_texts(&pool, &task.id).await, once);
+    sql(&pool, "DROP TRIGGER no_audit".into()).await;
+    // A held or stuck chat is not woken.
+    for status in ["pausing", "paused", "stuck"] {
+        tasks::update_status(&pool, &task.id, status).await.unwrap();
+        let sent = send(status).await.unwrap();
+        assert_eq!(sent.action, SendAction::Recorded, "{status}");
+    }
+    tasks::update_status(&pool, &task.id, "open").await.unwrap();
+    send("last").await.unwrap();
+    wait_until_events_contain(&pool, &session, "echo:last").await;
+
+    let events = events::list_for_session(&pool, &session).await.unwrap();
+    let replies: Vec<&str> = events
+        .iter()
+        .filter(|e| e.event_type == EventType::AssistantMessage)
+        .filter_map(|e| e.payload["text"].as_str())
+        .collect();
+    assert_eq!(
+        replies,
+        ["echo:hello", "echo:check the other branch", "echo:last"],
+        "only the messages that were handed over, each exactly as typed"
+    );
+    let kept = [
+        "check the other branch",
+        "pausing",
+        "paused",
+        "stuck",
+        "last",
+    ];
+    assert_eq!(operator_texts(&pool, &task.id).await, kept);
+    let audited: Vec<Value> = human_messages(&pool, &task.id).await;
+    assert_eq!(audited.len(), kept.len() + 1, "one each, beside the input");
 }
 
 #[tokio::test]
-async fn send_message_or_resume_rejects_an_unsupported_stage_kind() {
+async fn send_message_or_resume_refuses_a_closed_task() {
     let pool = connect_in_memory().await.unwrap();
     let workflows_dir = tempdir();
     write_human_gate_chain_workflow(&workflows_dir);
@@ -4195,10 +4227,7 @@ async fn send_message_or_resume_rejects_an_unsupported_stage_kind() {
         .send_message_or_resume(&task_id, "too late")
         .await
         .unwrap_err();
-    assert!(matches!(
-        err,
-        SendMessageOrResumeError::UnsupportedStageKind(stage) if stage == "done"
-    ));
+    assert!(matches!(err, SendMessageOrResumeError::TaskClosed));
 }
 
 // ---- poll stage kind (P2-2) ------------------------------------------
@@ -8640,7 +8669,7 @@ async fn a_failed_writer_turn_publishes_nothing_and_the_retry_publishes_its_own_
 /// which takes no human message. The task is held at the stage by a writer
 /// that has started and not yet reported.
 #[tokio::test]
-async fn a_message_to_the_running_writer_stage_is_refused_as_a_conflict() {
+async fn a_message_to_the_running_writer_stage_is_only_recorded() {
     let pool = connect_in_memory().await.unwrap();
     let repo = tempdir();
     init_git_repo(&repo).await;
@@ -8678,22 +8707,8 @@ async fn a_message_to_the_running_writer_stage_is_refused_as_a_conflict() {
     .await;
     assert_eq!(state_of(&pool, &task_id).await.current_stage, "describe_pr");
 
-    let err = engine
-        .send_message_or_resume(&task_id, "please mention the retry")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, SendMessageOrResumeError::UnsupportedStageKind(stage) if stage == "describe_pr"),
-        "{err:?}"
-    );
-    assert!(
-        matches!(
-            crate::api::ApiError::from(err),
-            crate::api::ApiError::Conflict(_)
-        ),
-        "the refusal must be a 409"
-    );
-    assert!(human_messages(&pool, &task_id).await.is_empty());
+    engine.send_message_or_resume(&task_id, "?").await.unwrap();
+    assert_eq!(state_of(&pool, &task_id).await.current_stage, "describe_pr");
 
     fs::write(scripts_dir.join("writer-release"), "").unwrap();
     wait_until_stage(&pool, &task_id, "awaiting_human_review").await;
@@ -8885,17 +8900,14 @@ const BLOCKER_ANSWER_TEXT: &str =
     "BLOCKER-ANSWER-LINE-ONE: use serde 1.x.\nBLOCKER-ANSWER-LINE-TWO: that is my decision.";
 
 /// A coder lap that resumes from `blocker` is told why it is back, and its
-/// prompt carries neither its own earlier reports nor the human's answer: it
-/// reads them with `get_context`, from the results the engine recorded.
+/// prompt doesn't carry its own earlier reports: it reads them with
+/// `get_context`.
 fn assert_blocker_resume_prompt(prompt: &str, from_coding: &str, from_revising: Option<&str>) {
     assert!(
         prompt.contains("the `blocker` stage ended with the outcome `resumed`"),
         "{prompt}"
     );
     assert!(prompt.contains("Get your context first"), "{prompt}");
-    for line in BLOCKER_ANSWER_TEXT.lines() {
-        assert!(!prompt.contains(line), "{line}:\n{prompt}");
-    }
     for text in [from_coding].into_iter().chain(from_revising) {
         assert!(!prompt.contains(text), "{text}:\n{prompt}");
     }
@@ -9024,7 +9036,6 @@ async fn a_coder_blocked_in_coding_parks_at_blocker_and_the_answer_reaches_coder
         None,
     );
     let review = saved_prompt(&scripts_dir, "reviewer", 1);
-    assert!(!review.contains("BLOCKER-ANSWER-LINE-ONE"), "{review}");
     assert!(review.contains("Get the context first"), "{review}");
     assert_blocker_answer_recorded(&pool, &task_id).await;
 }
@@ -9107,10 +9118,6 @@ async fn a_coder_blocked_in_revising_keeps_the_review_count_and_gets_both_report
         coded,
         Some(REVISING_BLOCKED_SUMMARY),
     );
-    // Reviewer call 2 used the default approval; it reads the answer with
-    // `get_context` rather than in its prompt.
-    let review = saved_prompt(&scripts_dir, "reviewer", 2);
-    assert!(!review.contains("BLOCKER-ANSWER-LINE-ONE"), "{review}");
     assert_blocker_answer_recorded(&pool, &task_id).await;
     let trail = stage_trail(&pool, &task_id).await;
     assert_eq!(
@@ -9763,10 +9770,10 @@ stages:
     wait_until_path_gone(&path).await;
 }
 
-/// Regression test for the interleaving that made `send_message` take
-/// the per-task lock.
+/// Regression test for the interleaving that made a chat send take the
+/// per-task lock.
 ///
-/// `send_message` resumes a session directly, without going through
+/// A chat send resumes a session directly, without going through
 /// `enter_agent_turn`. While it did that outside the lock, a resume
 /// could be mid-spawn (`SessionSlot::Establishing`) exactly when a
 /// cancel ran: cancel would mark the task `cancelled`, then fail with
@@ -9778,13 +9785,13 @@ stages:
 /// — so this pins the *property* that closes it instead, the way
 /// `session.rs` pins its own ordering bugs by driving internals
 /// directly rather than hoping the scheduler cooperates: while a
-/// task's lock is held, `send_message` must wait for it.
+/// task's lock is held, a send must wait for it.
 ///
 /// That is exactly what makes `Establishing` unreachable from
-/// `cancel_task`, and it fails without the fix — `send_message` sails
+/// `cancel_task`, and it fails without the fix — the send sails
 /// past a held lock and reserves a session slot underneath the cancel.
 #[tokio::test]
-async fn send_message_waits_for_the_per_task_lock_a_cancel_holds() {
+async fn a_chat_send_waits_for_the_per_task_lock_a_cancel_holds() {
     let pool = connect_in_memory().await.unwrap();
     let dir = tempdir();
     let yaml = r#"
@@ -9818,7 +9825,7 @@ stages:
     let sender = {
         let engine = Arc::clone(&engine);
         let task_id = task_id.clone();
-        tokio::spawn(async move { engine.send_message(&task_id, "again").await })
+        tokio::spawn(async move { engine.send_message_or_resume(&task_id, "again").await })
     };
 
     // Negative: only "it did not happen" is asserted next, so a fixed sleep
@@ -9826,7 +9833,7 @@ stages:
     tokio::time::sleep(StdDuration::from_millis(150)).await;
     assert!(
         !sender.is_finished(),
-        "send_message established a session while a cancel held the task lock — \
+        "a send established a session while a cancel held the task lock — \
              the interleaving that strands an unkillable agent"
     );
 
@@ -12659,13 +12666,7 @@ stages:
         .await
         .unwrap_err();
     assert!(
-        matches!(
-            msg_err,
-            SendMessageOrResumeError::TaskStuck {
-                can_retry: false,
-                ..
-            }
-        ),
+        matches!(msg_err, SendMessageOrResumeError::StuckWithoutStage { .. }),
         "{msg_err:?}"
     );
     assert!(
@@ -12756,33 +12757,18 @@ async fn retry_task_on_an_unknown_id_is_no_such_task() {
 }
 
 #[tokio::test]
-async fn send_message_or_resume_on_a_stuck_task_is_task_stuck() {
+async fn send_message_or_resume_on_a_stuck_task_only_records() {
     let pool = connect_in_memory().await.unwrap();
     let dir = tempdir();
     let marker = dir.join("marker"); // never created
     let def = write_marker_shell_workflow(&dir, &marker);
     let task_id = seed_task(&pool, &def.name).await;
-    let engine = engine_with_adapter(pool.clone(), "unused");
+    let engine = engine_with_adapter_and_workflows_dir(pool.clone(), "unused", &dir);
     engine.start_task(&task_id, &def, None).await.unwrap();
     wait_until_task_status(&pool, &task_id, "stuck").await;
 
-    let err = engine
-        .send_message_or_resume(&task_id, "hello")
-        .await
-        .unwrap_err();
-    // This task reached a real stage (`run`) before getting stuck, so
-    // `retry_task` can re-enter it — the hint should say so.
-    assert!(
-        matches!(
-            err,
-            SendMessageOrResumeError::TaskStuck {
-                can_retry: true,
-                ..
-            }
-        ),
-        "{err:?}"
-    );
-    assert!(err.to_string().contains("choco task retry"), "{err}");
+    engine.send_message_or_resume(&task_id, "?").await.unwrap();
+    wait_until_task_status(&pool, &task_id, "stuck").await;
 }
 
 #[tokio::test]

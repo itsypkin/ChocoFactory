@@ -5,9 +5,10 @@ Task: {{ task.title }}
 
 ## Get the context first
 
-Neither the task text, the spec, the previous lead report, the coder's reports nor
-any human's message is in this prompt. Read them with the read-only
-`get_context` tool, before step 1. The valid calls are exactly
+Neither the task text, the spec, the previous lead report nor the coder's reports are in
+this prompt, and no human's message is part of it (operator messages sent with
+`choco task send`, if any, follow it in their own section). Read them with the
+read-only `get_context` tool, before step 1. The valid calls are exactly
 `{"source":"task"}`, `{"source":"stage","stage":"NAME"}` (optionally with
 `"outcome":"VALUE"`) and `{"source":"stage","result_id":"ID"}`. Never pass a
 task id, anchor id, session id or address, and never combine `stage` with

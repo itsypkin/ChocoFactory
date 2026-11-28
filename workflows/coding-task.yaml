@@ -43,7 +43,9 @@ stages:
   # logs, PR comments). Nothing it can't look up is templated into the prompt
   # any more: the reviewer's report, the human's hand-offs, a conflict note and
   # its own earlier reports are read with `get_context` (`coder-revise.md`),
-  # by following the result links from the point where this turn started. The
+  # by following the result links from the point where this turn started.
+  # (Messages sent with `choco task send` are also appended, untemplated, to
+  # every later agent prompt.) The
   # prompt still branches on `{{ arrival.from }}`/`{{ arrival.outcome }}`
   # (#112, the engine's own record of the transition that landed here) to say
   # why the coder is back, but the arrival alone never says which human
@@ -167,7 +169,8 @@ stages:
   # `choco --json task status <id>`. The human answers with
   # `choco task send <id> --text "..."`. The answer goes to `revising` and is
   # also read by the internal reviewer through `get_context` (`reviewer-turn.md`),
-  # where it wins over the task text. `capture: text` keeps it. There is no loop guard, because
+  # where it wins over the task text. Like every `task send`, it is also
+  # appended to every later agent prompt. `capture: text` keeps it. There is no loop guard, because
   # every round here waits on a human, and arriving here resets no loop count.
   # A PR merged by hand in the meantime ends the task as `done`, as at
   # `escalate_to_human`.
