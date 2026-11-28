@@ -368,7 +368,7 @@ What `send` does besides depends on where the task is when the message arrives:
 
 | Where the task is | What `send` does | `action` |
 |---|---|---|
-| at a `human_gate`, and not `stuck` | answers the gate: its marker rules apply, and the answer and the move commit together. On a pausing or paused task the next stage is held until `resume` (`held: true`) | `gate_answer` |
+| at a `human_gate`, and not `stuck` | answers the gate: its marker rules apply, and the answer and the move commit together. On a pausing or paused task a next stage that isn't terminal is held until `resume` (`held: true`); an answer that leads to a terminal stage closes the task at once (`held: false`), and `resume` is then refused | `gate_answer` |
 | at a standing chat stage (like `chat`'s), `open`, with a session that can take it | also relays the message into the live session, or resumes the session with it | `chat_handoff` |
 | anywhere else in an unfinished task: an agent, shell, poll, `open_review` or parallel stage, running or queued; any stage of a `stuck` task; a pausing or paused task off a gate; a chat with no usable session | records it and nothing else: nothing is started, resumed, retried, interrupted or released | `recorded` |
 
@@ -637,8 +637,10 @@ one.
 - **Time.** A poll or watcher keeps the part of its timeout it had left; the
   time spent paused does not count. An agent turn's own timers run only while
   its turn runs.
-- **Replies at a gate** while paused are recorded, but the stage they lead to
-  starts only on `resume`. `choco task send` says so. Any other message to a
+- **Replies at a gate** while pausing or paused are recorded and move the task.
+  A next stage that isn't terminal starts only on `resume`, and
+  `choco task send` says so. A reply that leads to a terminal stage is not held:
+  the task closes at once, and `resume` is then refused. Any other message to a
   pausing or paused task is only [recorded](#standing-operator-context).
 - **Refused with a `409`.** `pause` of a task that is already paused, pausing
   without `--now`, stuck (`retry` or `cancel` it), closed or cancelled.
@@ -709,8 +711,11 @@ queued        7d22e1a8-…  internal_review (2nd in line, server)  add-x
   drains within seconds. A task whose turn was due to start at that moment
   parks `stuck` with a reason naming the file; `choco task retry` it after the
   fix.
-- A waiting task is `open`, not `stuck`: don't `retry`, `cancel` or `send` to
-  it. `cancel` removes its place in line.
+- A waiting task is `open`, not `stuck`: don't `retry` it, and `cancel` it
+  only to drop it, which removes its place in line. `choco task send` to it is
+  accepted and [only recorded](#standing-operator-context): its place in line
+  is unchanged, and the waiting turn gets the message when it starts. A
+  parallel branch of the task that is already running doesn't see it.
 - `choco task retry` of a stuck task whose stage must wait says so: `It is
   queued, 2nd in line.`
 - The timeline records `turn_queued`, `turn_dequeued` (with how long it waited)
@@ -970,7 +975,8 @@ Actions apply to the selected task (the open one, in the detail view):
   trimmed) and reports what the daemon did, naming the task by its short id
   (the first 8 characters): `recorded for later turns of <id>; its state is
   unchanged`, `gate answer for <id> recorded` (with `; the next stage is held
-  until resume` on a held task) or `recorded and handed to the chat of <id>`.
+  until resume` when `held` is `true`) or
+  `recorded and handed to the chat of <id>`.
   An empty or whitespace-only file sends nothing and says so. The daemon decides
   which tasks take a message: its refusal is shown verbatim as `send failed: …`
   (also for a daemon that is down), and `send timed out: …` means the daemon may

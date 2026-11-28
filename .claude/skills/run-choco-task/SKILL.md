@@ -506,8 +506,9 @@ instruction, or needs cancelling. In short:
 - `pausing` or `paused` → you (or someone) held the task:
   `choco task resume <id>` continues it. `retry` is refused on it, and the
   message names `resume`. A `send` is accepted: at a gate it is the answer, and
-  the stage it leads to starts on resume; anywhere else, a chat included, it is
-  only recorded. `resume` itself
+  a next stage that isn't terminal starts on resume (an answer that leads to a
+  terminal stage closes the task at once, and `resume` is then refused);
+  anywhere else, a chat included, it is only recorded. `resume` itself
   can refuse: at an agent or group stage with nothing to start or wait for it
   marks the task `stuck`, and `retry` then continues it. See
   [reference/recover.md](reference/recover.md#pausing-a-task).

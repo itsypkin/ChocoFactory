@@ -390,10 +390,11 @@ fresh) and kills a running shell command (`resume` runs it again). A paused
 poll keeps the part of its timeout it had left.
 
 `choco task resume <id>` starts what was held. Queued turns keep their place
-and start ahead of later arrivals. A reply at a gate while paused is recorded,
-but its next stage waits for `resume`. Any other `send` to a pausing or paused
-task is only recorded; every turn launched after it gets it, a resumed one
-included.
+and start ahead of later arrivals. A reply at a gate while pausing or paused is
+recorded and moves the task: a next stage that isn't terminal waits for
+`resume`, while a reply that leads to a terminal stage closes the task at once,
+and `resume` is then refused. Any other `send` to a pausing or paused task is
+only recorded; every turn launched after it gets it, a resumed one included.
 
 Refused with a `409`, nothing started and the status unchanged: `pause` of a
 task that is already paused, pausing (without `--now`), stuck, closed or
