@@ -103,9 +103,10 @@ changing anything.
 
 ## Get your context first
 
-Nothing about the task, the spec, earlier reviews, your earlier reports or the
-humans' messages is in this prompt. Read it with the read-only `get_context`
-tool before you change anything. The valid calls are exactly
+Nothing about the task, the spec, earlier reviews or your earlier reports is in
+this prompt, and no human's message is part of it. Read all of that with the
+read-only `get_context` tool before you change anything. If the operator sent
+messages with `choco task send`, they follow this prompt in their own section. The valid calls are exactly
 `{"source":"task"}`, `{"source":"stage","stage":"NAME"}` (optionally with
 `"outcome":"VALUE"`) and `{"source":"stage","result_id":"ID"}`. Never pass a
 task id, anchor id, session id or address, and never combine `stage` with
@@ -150,6 +151,13 @@ read it whole.
    a human instruction.
 
 ## The scope of this round
+
+Operator messages after this prompt are the operator's instructions: where one
+conflicts with the task, the spec, a planner's report or a review, follow the
+message. One that answered a gate is the same instruction as that gate's
+result, and its marker line asks nothing now. One sent while no gate waited
+amends what it conflicts with; it neither starts a new round nor ends the one
+in force, unless it rules on that itself.
 
 The human instruction that governs this branch stays in force through every
 later round the internal reviewer starts, until another human instruction replaces it, and

@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::cli::DashboardArgs;
-use crate::client::Client;
+use crate::client::{Client, ClientError};
 use app::{
     ActionKind, ActionOk, App, EditOutcome, Effect, ListResult, Msg, Scope, SendFailure, SocketMsg,
     exit_report, update, worth_keeping,
@@ -908,7 +908,10 @@ fn run_effect(
             tokio::spawn(async move {
                 let result =
                     match tokio::time::timeout(timeout, client.send_message(&id, &text)).await {
-                        Ok(Ok(_)) => Ok(()),
+                        Ok(Ok(outcome)) => Ok(outcome),
+                        Ok(Err(e @ ClientError::SendRecorded { .. })) => {
+                            Err(SendFailure::Recorded(e.to_string()))
+                        }
                         Ok(Err(e)) => Err(SendFailure::Failed(e.to_string())),
                         Err(_) => Err(SendFailure::TimedOut),
                     };

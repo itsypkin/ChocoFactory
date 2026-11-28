@@ -14,7 +14,7 @@ human-scriptable and agent-callable, and `--json` is the half you pipe into
 `jq` or parse from an agent. Under `--json`, stdout carries JSON or nothing:
 one JSON value per command (`task status --until` and `--live` print one JSON
 object per line instead). Two groups of commands have no result to report:
-`task send` and `task cancel` print nothing at all, on stdout or stderr;
+`task cancel` prints nothing at all, on stdout or stderr;
 `server start|stop|restart` and `update` without `--check` print nothing on
 stdout, and their usual messages go to stderr, word for word. Exit codes are
 unchanged. `choco update --check --json` prints
@@ -337,25 +337,92 @@ Cost and tokens are kept for good. A *lap* is the nth time the task entered a
 stage; a retry stays in its lap. `choco task list --json` carries each task's
 total as `usage_total`.
 
-Send a message to a task. What a task accepts depends on its stage: a
-standing agent stage such as `chat`'s takes a message into the live session
-(the agent's reply is recorded as an event), and a `human_gate` (or
-`escalate_to_human`) takes a message that resumes it.
-A `coding-task` accepts a message only at its human gates; at its other agent
-stages (`coding`, `internal_review`, `describe_pr`, `revising`) the daemon answers `409`.
-At a gate that has markers, such as `awaiting_human_review`, the text must
-carry exactly one of them on a line of its own.
+Send a message to a task. Every message an unfinished task accepts is kept as
+[standing operator context](#standing-operator-context); what else happens
+depends on where the task is. At a gate that has markers, such as
+`awaiting_human_review`, the text must carry exactly one of them on a line of
+its own.
 
-Once the task reaches `awaiting_human_review`, a message with a marker is
-recorded as an event and moves the task on (here `/approve` moves it to done).
-The daemon accepts it asynchronously, so the effect shows up in the task's
-events, not in this response:
+Once the task reaches `awaiting_human_review`, a message with a marker answers
+the gate and moves the task on (here `/approve` moves it to done):
 
 ```
 $ choco task send bb93ada3 --text $'Looks good.\n/approve'
-Message accepted for task bb93ada3-2910-4b94-911d-f6e8aab426dd. The reply is recorded as an event
-— see `choco task events bb93ada3-2910-4b94-911d-f6e8aab426dd`.
+Gate answer recorded and retained as context for subsequent turns. See `choco task status
+bb93ada3-2910-4b94-911d-f6e8aab426dd` for where it went.
 ```
+
+## Standing operator context
+
+`choco task send <id> --text "…"` is accepted by every unfinished task
+(`open`, `pausing`, `paused` or `stuck`), whatever its stage. A closed or
+cancelled task refuses it with a `409`. Each accepted message is kept, word for
+word and in the order accepted, and **every agent turn launched afterwards gets
+the whole list after its prompt**: coder, reviewer, planner, writer and a
+parallel group's branches, including a queued turn when it starts and a turn
+that is retried or resumed, also after a daemon restart. Nothing already
+recorded is rewritten: not the task's prompt, not a planner's report, not an
+applied stage result.
+
+What `send` does besides depends on where the task is when the message arrives:
+
+| Where the task is | What `send` does | `action` |
+|---|---|---|
+| at a `human_gate`, and not `stuck` | answers the gate: its marker rules apply, and the answer and the move commit together. On a pausing or paused task the next stage is held until `resume` (`held: true`) | `gate_answer` |
+| at a standing chat stage (like `chat`'s), `open`, with a session that can take it | also relays the message into the live session, or resumes the session with it | `chat_handoff` |
+| anywhere else in an unfinished task: an agent, shell, poll, `open_review` or parallel stage, running or queued; any stage of a `stuck` task; a pausing or paused task off a gate; a chat with no usable session | records it and nothing else: nothing is started, resumed, retried, interrupted or released | `recorded` |
+
+- **An agent turn already running doesn't see a new message.** It has the list
+  as it was when it launched. A chat relay is the exception.
+- **A message schedules nothing.** If the workflow runs no further agent turn,
+  no agent reads it; a message after the last coding turn doesn't add one.
+- **A gate can win a race.** If the task reaches a gate just before your
+  message does, the message is that gate's answer, under its marker rules.
+- **No answer is a receipt.** Nothing shows that a model received, read or
+  followed a message, `chat_handoff` included: it says the relay or resume
+  call succeeded.
+- **The agents are told** that these messages amend conflicting requirements of
+  the spec, a planner's report or a review; that a later message wins only
+  where two conflict, so other requirements and accepted costs stay; and that
+  an old verdict marker asks nothing of a later gate. That is a rule in their
+  prompt, which a model can get wrong; the daemon doesn't enforce it. A custom
+  or ejected workflow gets the same messages and rules, but its own prompts are
+  not rewritten: change any that say otherwise.
+- **The list only grows.** Every later launch carries all of it, a resumed
+  session included, which costs tokens. It is in
+  `choco --json task status <id> | jq '.workflow_state.payload.operator_messages'`,
+  as `{id, recorded_at, text}`; `id` is that of the message's `human_message`
+  event. The task's own prompt, and messages sent to an older daemon, aren't
+  in it.
+
+**Results and failures.** `--json` prints what the daemon did:
+`{"action":"recorded","message_id":"…","recorded_at":"…","held":false}`
+(`held` is `true` only for a gate answer whose next stage is held;
+`recorded_at` orders nothing and proves no delivery). Some failures come after
+the message was kept: a chat relay or resume that fails, or a next stage that
+can't start after a gate answer (the task is then `stuck`; `retry` re-enters
+that stage without asking for the answer again). `send` then exits 1 and says
+the message was recorded and what failed; the HTTP response is not a `2xx` and
+carries `error` and `recorded`. Sending again keeps a second copy: it repairs
+no delivery. If the answer is lost (a timeout, a dropped connection), look at
+the list before sending again.
+
+### Correcting a wrong instruction
+
+A ready planner report, or an earlier message of yours, is never edited. Add a
+correction instead of cancelling the task:
+
+```bash
+choco task pause <id> --now                         # stops a turn working from the wrong instruction
+choco task status <id> --until paused --timeout 5m  # exit 0: paused. 3, 4 or 6: stuck, cancelled or closed
+choco task send <id> --text "…"
+choco task resume <id>
+```
+
+Without `--now` the running turn finishes without the correction, and only
+later turns get it. Before sending, check the stage in
+`choco task status <id>`: at a human gate the message is the gate's answer. A
+`stuck` task needs no pause: send, then `choco task retry <id>`.
 
 Stop a task that has gone wrong. This kills its agent process — and
 anything that process started, like a test run or a dev server — marks the
@@ -472,8 +539,10 @@ Or give up on it the same way as any other task:
 $ choco task cancel bb93ada3
 ```
 
-A stuck task accepts no messages (`choco task send` is a `409`, the same
-shape as sending to a cancelled task) until a retry reopens it.
+A message sent to a stuck task is only
+[recorded](#standing-operator-context): it answers no gate, even one the task
+is stuck at, and the turns a retry starts get it. A task that got stuck before
+its first stage has nowhere to keep one, so `send` is a `409` there.
 
 Read the conversation (this sample is from a `chat` task):
 
@@ -569,12 +638,12 @@ one.
   time spent paused does not count. An agent turn's own timers run only while
   its turn runs.
 - **Replies at a gate** while paused are recorded, but the stage they lead to
-  starts only on `resume`. `choco task send` says so.
+  starts only on `resume`. `choco task send` says so. Any other message to a
+  pausing or paused task is only [recorded](#standing-operator-context).
 - **Refused with a `409`.** `pause` of a task that is already paused, pausing
   without `--now`, stuck (`retry` or `cancel` it), closed or cancelled.
-  `resume` of an open, stuck, closed or cancelled task. `retry` and `send`
-  (to a chat) on a pausing or paused task both point to `choco task resume
-  <id>`. Nothing starts and the status does not change. The one exception:
+  `resume` of an open, stuck, closed or cancelled task. `retry` on a pausing
+  or paused task points to `choco task resume <id>`. Nothing starts and the status does not change. The one exception:
   `resume` of a paused task at an agent or group stage, with nothing to
   start and nothing running or queued, marks the task `stuck` with the
   reason and refuses with a `409` that names `retry`. A paused task at a
@@ -660,9 +729,9 @@ $ choco --json task status <id> | jq -r '.workflow_state.current_stage'
 internal_review
 ```
 
-`task send` returns 202 with no body, so under `--json` it prints nothing
-at all rather than a message that would break a pipe; `task cancel` does the
-same. `server start|stop|restart` and `update` (without `--check`) print
+`task send` prints what it did as [a JSON object](#standing-operator-context).
+`task cancel` returns 202 with no body, so under `--json` it prints nothing
+at all rather than a message that would break a pipe. `server start|stop|restart` and `update` (without `--check`) print
 nothing on stdout but still send their messages to stderr.
 `task status --until/--live` prints one JSON object per line.
 
@@ -898,19 +967,24 @@ Actions apply to the selected task (the open one, in the detail view):
   fallback, and with neither set `s` says so on the bottom line and points to
   `choco task send <id>`. The value runs through `/bin/sh -c`, so arguments
   work (`VISUAL="code -w"`). Saving text sends it (trailing whitespace
-  trimmed) and reports `sent to <short id>` (the first 8 characters); an empty or whitespace-only file sends
-  nothing and says so. The daemon decides which tasks take a message: its
-  refusal is shown verbatim as `send failed: …` (also for a daemon that is
-  down), and `send timed out: …` means the daemon may still have taken it. If
-  the editor exits non-zero or is ended by a signal, nothing is sent. Whenever
-  the text is not sent the file is kept. The bottom line shows the cause
+  trimmed) and reports what the daemon did, naming the task by its short id
+  (the first 8 characters): `recorded for later turns of <id>; its state is
+  unchanged`, `gate answer for <id> recorded` (with `; the next stage is held
+  until resume` on a held task) or `recorded and handed to the chat of <id>`.
+  An empty or whitespace-only file sends nothing and says so. The daemon decides
+  which tasks take a message: its refusal is shown verbatim as `send failed: …`
+  (also for a daemon that is down), and `send timed out: …` means the daemon may
+  have recorded it. A failure after the message was recorded shows the
+  daemon's account instead (`message … was recorded …`). If the editor exits
+  non-zero or is ended by a signal, nothing is sent. Whenever the send doesn't
+  succeed, the file is kept, a recorded one included. The bottom line shows the cause
   first and, when the line is too narrow, shortens the path to
   `; kept: …/<file name>`; at about 100 columns or more it shows
   `; your text is in <path>`. A cause that is cut on screen (a long daemon
   refusal, the editor's exit status) is never lost: quitting prints, on stderr,
   one line per kept file with its full path and a second line with the full
-  cause (`why it was not sent: …`), and one line for each send that had no
-  answer yet. The file is removed once the daemon accepts the text or when it
+  cause (`why it was kept: …`), and one line for each send that had no
+  answer yet. The file is removed once the send succeeds or when it
   holds nothing.
 - `o` opens the review's URL with `open` (macOS) or `xdg-open`. In the status
   view it uses the task's loaded details, and only until they load the list's

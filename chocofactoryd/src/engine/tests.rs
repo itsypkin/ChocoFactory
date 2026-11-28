@@ -1901,6 +1901,40 @@ async fn stage_results(pool: &SqlitePool, task_id: &str) -> Vec<chocofactory_cor
         .collect()
 }
 
+/// The operator list kept on a task, as texts in order.
+async fn operator_texts(pool: &SqlitePool, task_id: &str) -> Vec<String> {
+    let kept = operator::history(&state_of(pool, task_id).await.payload).unwrap();
+    kept.into_iter().map(|message| message.text).collect()
+}
+
+/// What the process behind `session_id` was given, as `echo_turn` repeated it.
+async fn launched_input(pool: &SqlitePool, session_id: &str) -> String {
+    crate::test_support::wait_until("the echoed launch input", || async {
+        let events = events::list_for_session(pool, session_id).await.unwrap();
+        let mut texts = events.iter().filter_map(|e| e.payload["text"].as_str());
+        let echo =
+            texts.find_map(|t| serde_json::from_str::<Value>(t.strip_prefix("turn text: ")?).ok());
+        let echo =
+            echo.and_then(|line| Some(line["message"]["content"][0]["text"].as_str()?.to_string()));
+        echo.ok_or("no echo yet".to_string())
+    })
+    .await
+}
+
+const RESULT_WRITE: &str = "BEFORE INSERT ON events WHEN NEW.event_type = 'stage_result'";
+const AUDIT_WRITE: &str = "BEFORE INSERT ON events WHEN NEW.event_type = 'human_message'";
+const STATE_WRITE: &str = "BEFORE UPDATE OF payload ON workflow_state";
+
+async fn sql(pool: &SqlitePool, statement: String) {
+    let query = sqlx::query(sqlx::AssertSqlSafe(statement));
+    query.execute(pool).await.unwrap();
+}
+
+/// A trigger that makes SQLite refuse the write `when` names.
+fn rejecting(name: &str, when: &str) -> String {
+    format!("CREATE TRIGGER {name} {when} BEGIN SELECT RAISE(ABORT, 'rejected'); END")
+}
+
 /// `payload` without its engine-owned `current_result_id`, after checking
 /// that the task has exactly one stage result and the pointer names it.
 async fn without_only_result_pointer(
@@ -2411,10 +2445,9 @@ stages:
 }
 
 /// A task busy running a shell command has no session to relay into,
-/// so a human message is rejected (409 at the API layer) rather than
-/// silently dropped.
+/// so a message is only kept.
 #[tokio::test]
-async fn sending_a_message_to_a_running_shell_stage_is_rejected() {
+async fn a_message_to_a_running_shell_stage_is_only_recorded() {
     let pool = connect_in_memory().await.unwrap();
     let dir = tempdir();
     let yaml = r#"
@@ -2434,14 +2467,8 @@ stages:
 
     engine.start_task(&task_id, &def, None).await.unwrap();
 
-    let err = engine
-        .send_message_or_resume(&task_id, "are you there?")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, SendMessageOrResumeError::UnsupportedStageKind(stage) if stage == "run"),
-        "got {err:?}"
-    );
+    engine.send_message_or_resume(&task_id, "?").await.unwrap();
+    assert!(engine.has_detached_runner(&task_id), "the command runs on");
 }
 
 /// The whole point of `expected_stage` is to refuse an outcome from a
@@ -2459,14 +2486,7 @@ async fn an_outcome_for_a_stage_the_task_has_left_is_discarded() {
     wait_until_stage(&pool, &task_id, "finished").await;
 
     let err = engine
-        .advance_from_stage(
-            &task_id,
-            &def,
-            "done",
-            Some("run"),
-            Some(json!("late")),
-            false,
-        )
+        .advance_from_stage(&task_id, &def, "done", Some("run"), Some(json!("late")))
         .await
         .unwrap_err();
     assert!(
@@ -3895,7 +3915,7 @@ stages:
         .await
         .unwrap_err();
     assert!(
-        matches!(err, SendMessageOrResumeError::Advance(_)),
+        matches!(err, SendMessageOrResumeError::AfterCommit { .. }),
         "{err:?}"
     );
 
@@ -4059,9 +4079,8 @@ fn is_benign_resume_race_accepts_exactly_the_excluded_variants() {
 /// Fires several `send_message_or_resume` calls at the same gate
 /// concurrently, the way
 /// `concurrent_advance_calls_on_the_same_task_do_not_lose_updates` does
-/// for `advance`. Only one can win `advance_from_stage`'s per-task
-/// lock and actually move the task out of `gate`; every loser must see
-/// one of the benign races above rather than being marked `stuck`.
+/// for `advance`. One moves the task out of `gate`; every other one is
+/// refused by the gate it then finds, never marking the task `stuck`.
 ///
 /// The destination stage is deliberately another `human_gate`
 /// (`gate2`), not a stage that runs to completion and closes the task.
@@ -4083,6 +4102,7 @@ stages:
     on: { resumed: gate2 }
   gate2:
     kind: human_gate
+    markers: [{ line: /go, then: resumed }]
     on: { resumed: finished }
   finished:
     kind: terminal
@@ -4114,25 +4134,9 @@ stages:
     let (mut ok_count, mut err_count) = (0, 0);
     for handle in handles {
         match handle.await.unwrap() {
-            Ok(()) => ok_count += 1,
-            Err(SendMessageOrResumeError::Advance(err)) => {
-                assert!(
-                    err.is_benign_resume_race(),
-                    "a losing concurrent resume must fail with a benign race, not {err:?}"
-                );
-                err_count += 1;
-            }
-            // Nothing else is expected here: the task is never
-            // cancelled or stuck in this test, so `send_message_or_resume`'s
-            // own status/stage checks have nothing to reject a loser
-            // on before it ever reaches `advance_from_stage` — every
-            // loser's error must be one of the `Advance` races above.
-            // Deliberately not a catch-all: a stray `TaskStuck` here
-            // (the exact bug this test exists to catch) must fail the
-            // test, not get logged and folded into `err_count`.
-            Err(other) => panic!(
-                "a losing concurrent resume must fail as a benign Advance race, not {other:?}"
-            ),
+            Ok(_) => ok_count += 1,
+            Err(SendMessageOrResumeError::ReplyNeedsMarker { .. }) => err_count += 1,
+            Err(other) => panic!("a loser must be refused by gate2's marker, not {other:?}"),
         }
     }
     assert_eq!(ok_count, 1, "exactly one resume should win the race");
@@ -4181,7 +4185,7 @@ async fn send_message_or_resume_routes_an_open_agent_turn_to_send_message() {
 }
 
 #[tokio::test]
-async fn send_message_or_resume_rejects_an_unsupported_stage_kind() {
+async fn send_message_or_resume_refuses_a_closed_task() {
     let pool = connect_in_memory().await.unwrap();
     let workflows_dir = tempdir();
     write_human_gate_chain_workflow(&workflows_dir);
@@ -4195,10 +4199,7 @@ async fn send_message_or_resume_rejects_an_unsupported_stage_kind() {
         .send_message_or_resume(&task_id, "too late")
         .await
         .unwrap_err();
-    assert!(matches!(
-        err,
-        SendMessageOrResumeError::UnsupportedStageKind(stage) if stage == "done"
-    ));
+    assert!(matches!(err, SendMessageOrResumeError::TaskClosed));
 }
 
 // ---- poll stage kind (P2-2) ------------------------------------------
@@ -8640,7 +8641,7 @@ async fn a_failed_writer_turn_publishes_nothing_and_the_retry_publishes_its_own_
 /// which takes no human message. The task is held at the stage by a writer
 /// that has started and not yet reported.
 #[tokio::test]
-async fn a_message_to_the_running_writer_stage_is_refused_as_a_conflict() {
+async fn a_message_to_the_running_writer_stage_is_only_recorded() {
     let pool = connect_in_memory().await.unwrap();
     let repo = tempdir();
     init_git_repo(&repo).await;
@@ -8678,22 +8679,8 @@ async fn a_message_to_the_running_writer_stage_is_refused_as_a_conflict() {
     .await;
     assert_eq!(state_of(&pool, &task_id).await.current_stage, "describe_pr");
 
-    let err = engine
-        .send_message_or_resume(&task_id, "please mention the retry")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, SendMessageOrResumeError::UnsupportedStageKind(stage) if stage == "describe_pr"),
-        "{err:?}"
-    );
-    assert!(
-        matches!(
-            crate::api::ApiError::from(err),
-            crate::api::ApiError::Conflict(_)
-        ),
-        "the refusal must be a 409"
-    );
-    assert!(human_messages(&pool, &task_id).await.is_empty());
+    engine.send_message_or_resume(&task_id, "?").await.unwrap();
+    assert_eq!(state_of(&pool, &task_id).await.current_stage, "describe_pr");
 
     fs::write(scripts_dir.join("writer-release"), "").unwrap();
     wait_until_stage(&pool, &task_id, "awaiting_human_review").await;
@@ -8885,17 +8872,14 @@ const BLOCKER_ANSWER_TEXT: &str =
     "BLOCKER-ANSWER-LINE-ONE: use serde 1.x.\nBLOCKER-ANSWER-LINE-TWO: that is my decision.";
 
 /// A coder lap that resumes from `blocker` is told why it is back, and its
-/// prompt carries neither its own earlier reports nor the human's answer: it
-/// reads them with `get_context`, from the results the engine recorded.
+/// prompt doesn't carry its own earlier reports: it reads them with
+/// `get_context`.
 fn assert_blocker_resume_prompt(prompt: &str, from_coding: &str, from_revising: Option<&str>) {
     assert!(
         prompt.contains("the `blocker` stage ended with the outcome `resumed`"),
         "{prompt}"
     );
     assert!(prompt.contains("Get your context first"), "{prompt}");
-    for line in BLOCKER_ANSWER_TEXT.lines() {
-        assert!(!prompt.contains(line), "{line}:\n{prompt}");
-    }
     for text in [from_coding].into_iter().chain(from_revising) {
         assert!(!prompt.contains(text), "{text}:\n{prompt}");
     }
@@ -9024,7 +9008,6 @@ async fn a_coder_blocked_in_coding_parks_at_blocker_and_the_answer_reaches_coder
         None,
     );
     let review = saved_prompt(&scripts_dir, "reviewer", 1);
-    assert!(!review.contains("BLOCKER-ANSWER-LINE-ONE"), "{review}");
     assert!(review.contains("Get the context first"), "{review}");
     assert_blocker_answer_recorded(&pool, &task_id).await;
 }
@@ -9107,10 +9090,6 @@ async fn a_coder_blocked_in_revising_keeps_the_review_count_and_gets_both_report
         coded,
         Some(REVISING_BLOCKED_SUMMARY),
     );
-    // Reviewer call 2 used the default approval; it reads the answer with
-    // `get_context` rather than in its prompt.
-    let review = saved_prompt(&scripts_dir, "reviewer", 2);
-    assert!(!review.contains("BLOCKER-ANSWER-LINE-ONE"), "{review}");
     assert_blocker_answer_recorded(&pool, &task_id).await;
     let trail = stage_trail(&pool, &task_id).await;
     assert_eq!(
@@ -12659,13 +12638,7 @@ stages:
         .await
         .unwrap_err();
     assert!(
-        matches!(
-            msg_err,
-            SendMessageOrResumeError::TaskStuck {
-                can_retry: false,
-                ..
-            }
-        ),
+        matches!(msg_err, SendMessageOrResumeError::StuckWithoutStage { .. }),
         "{msg_err:?}"
     );
     assert!(
@@ -12756,33 +12729,18 @@ async fn retry_task_on_an_unknown_id_is_no_such_task() {
 }
 
 #[tokio::test]
-async fn send_message_or_resume_on_a_stuck_task_is_task_stuck() {
+async fn send_message_or_resume_on_a_stuck_task_only_records() {
     let pool = connect_in_memory().await.unwrap();
     let dir = tempdir();
     let marker = dir.join("marker"); // never created
     let def = write_marker_shell_workflow(&dir, &marker);
     let task_id = seed_task(&pool, &def.name).await;
-    let engine = engine_with_adapter(pool.clone(), "unused");
+    let engine = engine_with_adapter_and_workflows_dir(pool.clone(), "unused", &dir);
     engine.start_task(&task_id, &def, None).await.unwrap();
     wait_until_task_status(&pool, &task_id, "stuck").await;
 
-    let err = engine
-        .send_message_or_resume(&task_id, "hello")
-        .await
-        .unwrap_err();
-    // This task reached a real stage (`run`) before getting stuck, so
-    // `retry_task` can re-enter it — the hint should say so.
-    assert!(
-        matches!(
-            err,
-            SendMessageOrResumeError::TaskStuck {
-                can_retry: true,
-                ..
-            }
-        ),
-        "{err:?}"
-    );
-    assert!(err.to_string().contains("choco task retry"), "{err}");
+    engine.send_message_or_resume(&task_id, "?").await.unwrap();
+    wait_until_task_status(&pool, &task_id, "stuck").await;
 }
 
 #[tokio::test]

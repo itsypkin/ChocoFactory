@@ -9,9 +9,9 @@ use std::process::ExitStatus;
 use std::time::Duration;
 
 use chocofactory_core::models::{
-    Event, PauseOutcome, Project, RetryOutcome, ReviewRef, TASK_STATUS_CANCELLED,
-    TASK_STATUS_CLOSED, TASK_STATUS_OPEN, TASK_STATUS_PAUSED, TASK_STATUS_PAUSING,
-    TASK_STATUS_STUCK, TaskSummary,
+    Event, PauseOutcome, Project, RetryOutcome, ReviewRef, SendAction, SendOutcome,
+    TASK_STATUS_CANCELLED, TASK_STATUS_CLOSED, TASK_STATUS_OPEN, TASK_STATUS_PAUSED,
+    TASK_STATUS_PAUSING, TASK_STATUS_STUCK, TaskSummary,
 };
 use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -94,10 +94,14 @@ impl StatusLine {
     }
 }
 
-/// Why a message did not reach the daemon.
+/// Why a send didn't come back as a success.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendFailure {
+    /// Refused, or no usable answer.
     Failed(String),
+    /// The daemon recorded the message, and what came next failed. The text
+    /// says both.
+    Recorded(String),
     TimedOut,
 }
 
@@ -148,17 +152,17 @@ pub(crate) fn exit_report(app: &App) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for (id, path) in &app.kept_messages {
         lines.push(format!(
-            "unsent message for task {}: {}",
+            "kept message for task {}: {}",
             short(id),
             path.display()
         ));
         for (_, cause) in app.kept_causes.iter().filter(|(p, _)| p == path) {
-            lines.push(format!("  why it was not sent: {cause}"));
+            lines.push(format!("  why it was kept: {cause}"));
         }
     }
     lines.extend(app.unanswered_sends.iter().map(|(id, path)| {
         format!(
-            "message for task {} got no answer before exit (it may have been delivered): {}",
+            "message for task {} got no answer before exit (it may have been recorded): {}",
             short(id),
             path.display()
         )
@@ -320,7 +324,7 @@ pub enum Msg {
     Sent {
         id: String,
         path: PathBuf,
-        result: Result<(), SendFailure>,
+        result: Result<SendOutcome, SendFailure>,
     },
     /// A message file could not be removed.
     RemoveFailed {
@@ -813,9 +817,9 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
         Msg::Sent { id, path, result } => {
             app.unanswered_sends.retain(|(_, p)| *p != path);
             match result {
-                Ok(()) => {
+                Ok(outcome) => {
                     let short: String = id.chars().take(8).collect();
-                    app.set_status(format!("sent to {short}"), Level::Info);
+                    app.set_status(send_status(&short, &outcome), Level::Info);
                     app.fetching = true;
                     vec![
                         Effect::RemoveFile { path },
@@ -827,8 +831,9 @@ pub fn update(app: &mut App, msg: Msg) -> Vec<Effect> {
                 Err(failure) => {
                     let text = match failure {
                         SendFailure::Failed(e) => format!("send failed: {e}"),
-                        SendFailure::TimedOut => "send timed out: the daemon may still have \
-                             taken it (check the task's events)"
+                        SendFailure::Recorded(e) => e,
+                        SendFailure::TimedOut => "send timed out: the daemon may have recorded \
+                             it (check the task's events before sending again)"
                             .to_string(),
                     };
                     keep(app, id, path, text);
@@ -937,6 +942,20 @@ fn compose(app: &mut App) -> Vec<Effect> {
         return Vec::new();
     }
     vec![Effect::Compose { id }]
+}
+
+/// The status line for an accepted send: what the daemon says it did.
+pub(crate) fn send_status(short: &str, outcome: &SendOutcome) -> String {
+    match outcome.action {
+        SendAction::Recorded => {
+            format!("recorded for later turns of {short}; its state is unchanged")
+        }
+        SendAction::GateAnswer if outcome.held => {
+            format!("gate answer for {short} recorded; the next stage is held until resume")
+        }
+        SendAction::GateAnswer => format!("gate answer for {short} recorded"),
+        SendAction::ChatHandoff => format!("recorded and handed to the chat of {short}"),
+    }
 }
 
 /// Records a kept message file and shows its path after `text`.

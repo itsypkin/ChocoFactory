@@ -14,7 +14,7 @@ mod watch;
 use std::process::ExitCode;
 
 use chocofactory_core::models::{
-    PauseOutcome, Project, ResumeOutcome, RetryMode, RetryOutcome, Task,
+    PauseOutcome, Project, ResumeOutcome, RetryMode, RetryOutcome, SendOutcome, Task,
 };
 use clap::Parser;
 use cli::{Cli, Command, ProjectCmd, RoleOverrideArgs, TaskCmd};
@@ -293,6 +293,9 @@ enum Output {
     /// A 202-with-no-body call. Human mode still confirms it landed;
     /// `--json` stays silent so nothing has to parse a courtesy message.
     Accepted(String),
+    /// `task send`'s `202`: what the daemon did with the message. The task id
+    /// rides along only for the human rendering.
+    Sent(String, SendOutcome),
     /// `task retry`'s own `202`, which does carry a body: whether the stage
     /// resumed its interrupted session or started a fresh one (#92). The
     /// task id rides along only so the human rendering can point at
@@ -315,6 +318,7 @@ impl Output {
             Output::Events(e) => serde_json::to_string(e),
             Output::InitWorkflows(r) => serde_json::to_string(r),
             Output::Accepted(_) => return None,
+            Output::Sent(_, r) => serde_json::to_string(r),
             Output::Retried(_, r) => serde_json::to_string(r),
             Output::Paused(_, r) => serde_json::to_string(r),
             Output::Resumed(_, r) => serde_json::to_string(r),
@@ -332,6 +336,7 @@ impl Output {
             Output::Events(e) => render::events(e),
             Output::InitWorkflows(r) => render::init_workflows(r),
             Output::Accepted(msg) => msg.clone(),
+            Output::Sent(id, r) => render::sent(id, r),
             Output::Retried(id, r) => render::retried(id, r),
             Output::Paused(id, r) => render::paused(id, r),
             Output::Resumed(id, r) => render::resumed(id, r),
@@ -441,28 +446,8 @@ async fn run(client: &Client, command: Command) -> Result<Output, ClientError> {
             Ok(Output::TaskDetail(client.get_task(&id).await?))
         }
         Command::Task(TaskCmd::Send { id, text }) => {
-            client.send_message(&id, &text).await?;
-            // A reply at a gate of a paused task is recorded, but the stage
-            // it leads to starts only on resume (#295). The status is read
-            // after the reply; a failed read just gives the ordinary line.
-            let held = match client.get_task(&id).await {
-                Ok(detail) => detail
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .filter(|status| matches!(*status, "pausing" | "paused"))
-                    .map(str::to_owned),
-                Err(_) => None,
-            };
-            if let Some(status) = held {
-                return Ok(Output::Accepted(format!(
-                    "Reply recorded; the task is {status}, so the next stage starts when you run \
-                     `choco task resume {id}`."
-                )));
-            }
-            Ok(Output::Accepted(format!(
-                "Message accepted for task {id}. The reply is recorded as an \
-                 event — see `choco task events {id}`."
-            )))
+            let outcome = client.send_message(&id, &text).await?;
+            Ok(Output::Sent(id, outcome))
         }
         Command::Task(TaskCmd::Cancel { id, keep }) => {
             client.cancel_task(&id, keep).await?;

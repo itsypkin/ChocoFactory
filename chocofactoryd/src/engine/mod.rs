@@ -33,8 +33,8 @@ use std::time::Duration;
 
 use chocofactory_core::context_tool::ContextBinding;
 use chocofactory_core::models::{
-    EventType, InFlight, Project, RetryMode, RetryOutcome, Session, SessionCleanup,
-    SessionEndReason, SessionStatus, Task,
+    EventType, InFlight, Project, RetryMode, RetryOutcome, SendAction, SendOutcome, Session,
+    SessionCleanup, SessionEndReason, SessionStatus, Task, WorkflowState,
 };
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
@@ -53,12 +53,14 @@ use crate::session::{SessionError, SessionKind, SessionManager};
 use crate::shell;
 use crate::template;
 use crate::workflow_def::{
-    Capture, ShellCommand, StageDef, StageKind, Watch, WorkflowDefError, WorkflowDefinition,
+    Capture, RoleDef, ShellCommand, StageDef, StageKind, Watch, WorkflowDefError,
+    WorkflowDefinition,
 };
 use crate::worktree::{self, WorktreeError};
 
 mod departure;
 mod gate;
+mod operator;
 mod parallel;
 mod pause;
 mod render;
@@ -120,6 +122,16 @@ type DetachedRunners =
     HashMap<String, HashMap<u64, (runners::DetachedKind, Option<JoinHandle<()>>)>>;
 
 /// `1st`, `2nd`, `3rd`, `4th`: a place in line, for messages.
+/// A departure that committed.
+struct Departed {
+    next_stage: String,
+    /// The operator message committed with it, for a gate reply.
+    message: Option<operator::OperatorMessage>,
+    /// How starting the destination went. An `Err` leaves the departure
+    /// committed.
+    entered: Result<(), EngineError>,
+}
+
 fn ordinal_suffix(n: u32) -> String {
     let suffix = match (n % 100, n % 10) {
         (11..=13, _) => "th",
@@ -151,9 +163,10 @@ pub struct WorkflowEngine {
     session_manager: Arc<SessionManager>,
     /// Serializes `advance()` calls per task (§ review on PR #35): without
     /// this, two callers racing to advance the same task's `workflow_state`
-    /// (e.g. the turn-completion watcher and `send_message_or_resume`'s
-    /// `human_gate` relay) could both read the same row and then both
-    /// write, silently clobbering one call's `loop_counters`.
+    /// (e.g. the turn-completion watcher and a gate reply) could both read
+    /// the same row and then both write, silently clobbering one call's
+    /// `loop_counters`. `send_message_or_resume` holds it too, so messages
+    /// are appended to the payload one at a time.
     task_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// The directory of built-in workflows (#129): the daemon's regenerated
     /// private copy of the workflows embedded in its binary
@@ -254,6 +267,10 @@ pub enum EngineError {
     /// A launch could not be given its `get_context` binding (#369).
     ContextBinding(String),
     NoSuchTask,
+    /// `workflow_state.payload` has no readable list of operator messages: the
+    /// list is present but damaged, or the payload isn't an object. Nothing was
+    /// written, and the stored history is left as it was.
+    OperatorHistory(String),
     UnknownStage(String),
     UnknownOutcome {
         stage: String,
@@ -354,6 +371,11 @@ impl fmt::Display for EngineError {
                 write!(f, "could not bind the turn's task-context tool: {why}")
             }
             EngineError::NoSuchTask => write!(f, "no such task"),
+            EngineError::OperatorHistory(why) => write!(
+                f,
+                "the task's stored operator messages are unreadable ({why}); the stored history \
+                 was left as it is"
+            ),
             EngineError::GroupStateMissing { stage } => write!(
                 f,
                 "parallel stage '{stage}' was entered without its branch state in the workflow \
@@ -439,7 +461,7 @@ impl EngineError {
     /// failed `advance_from_stage` call must *not* treat as a wedge —
     /// another caller already resumed or cancelled the task concurrently,
     /// not a stage that failed to start. Used by
-    /// `send_message_or_resume`'s `HumanGate` arm (issue #61) to decide
+    /// `reply_to_gate_locked` (issue #61) to decide
     /// when *not* to call `mark_stuck`, and by `api/error.rs`'s
     /// `SendMessageOrResumeError` → `ApiError` mapping to decide when the
     /// same error is a 409 rather than a 500 — a single production
@@ -798,18 +820,16 @@ pub enum SendMessageError {
     },
     /// The task's current stage isn't a standing-open `agent_turn` (empty
     /// `on:`) — it's either a different kind, or an `agent_turn` that
-    /// *can* transition. Callers that don't already know the stage kind
-    /// should go through `send_message_or_resume` instead, which picks
-    /// between this and `advance`'s `human_gate` relay — see P1-8 LLD
-    /// §4.3 for why this is a hard boundary, not a Phase-1 gap.
+    /// *can* transition. Only the chat primitive, `send_message`, reports
+    /// this; `send_message_or_resume` answers a gate or records the message
+    /// instead — see P1-8 LLD §4.3 for why the primitive's boundary is hard.
     StageNotOpenEnded(String),
     /// The stage is open-ended, but no `session` has ever been recorded
     /// for it (e.g. `create_task`'s `start_task` failed before spawning
     /// one).
     NoOpenRun(String),
-    /// The task was cancelled (#69). Detected under the per-task lock, so
-    /// unlike `send_message_or_resume`'s own earlier check this one cannot
-    /// be raced by a concurrent `cancel_task`.
+    /// The task was cancelled (#69). Detected under the per-task lock, so it
+    /// cannot be raced by a concurrent `cancel_task`.
     TaskCancelled,
     /// The task is `stuck` (X-4, issue #61) — detected under the per-task
     /// lock, the same way `TaskCancelled` is. Carries the task's own `id`
@@ -824,8 +844,10 @@ pub enum SendMessageError {
         reason: String,
         can_retry: bool,
     },
-    /// The task is `pausing` or `paused` (#295): a chat accepts no message
-    /// until `choco task resume`. Carries the task's id and status.
+    /// The task is `pausing` or `paused` (#295): its chat takes no live
+    /// message until `choco task resume`. `send_message_or_resume` never
+    /// reaches this: it records the message instead. Carries the task's id
+    /// and status.
     TaskPaused {
         task_id: String,
         status: String,
@@ -842,6 +864,9 @@ pub enum SendMessageError {
     GlobalConfig(GlobalConfigError),
     Session(SessionError),
     Db(sqlx::Error),
+    /// The message could not be committed as operator context, so it was not
+    /// relayed.
+    NotRecorded(Box<EngineError>),
     /// The message could not be relayed because the session's `get_context`
     /// binding could not be built (#369): the task's recorded result pointer
     /// is damaged, or the binding itself is unusable. Nothing was sent.
@@ -893,8 +918,8 @@ impl fmt::Display for SendMessageError {
             }
             SendMessageError::TaskPaused { task_id, status } => write!(
                 f,
-                "task is {status}, so it accepts no messages; run 'choco task resume {task_id}' \
-                 first. Nothing was sent."
+                "task is {status}, so its chat takes no live message until 'choco task resume \
+                 {task_id}'. Nothing was sent."
             ),
             SendMessageError::Resolve(err) => write!(f, "{err}"),
             SendMessageError::WorkflowDef(err) => write!(f, "{err}"),
@@ -911,6 +936,9 @@ impl fmt::Display for SendMessageError {
             SendMessageError::GlobalConfig(err) => write!(f, "{err}"),
             SendMessageError::Session(err) => write!(f, "{err}"),
             SendMessageError::Db(err) => write!(f, "{err}"),
+            SendMessageError::NotRecorded(err) => {
+                write!(f, "{err}; nothing was recorded or sent")
+            }
             SendMessageError::ContextBinding(why) => {
                 write!(f, "could not bind the session's task-context tool: {why}")
             }
@@ -944,30 +972,25 @@ impl From<LoadTaskWorkflowError> for SendMessageError {
     }
 }
 
-/// Errors from [`WorkflowEngine::send_message_or_resume`] — the dispatch
-/// this stage's own doc comments (and `SendMessageError::StageNotOpenEnded`'s)
-/// call out as "issue #9's job": relay a human message into whichever of
-/// `send_message`/`advance` the task's current stage actually needs.
+/// Errors from [`WorkflowEngine::send_message_or_resume`]. Every one but
+/// [`Self::AfterCommit`] means nothing was recorded.
 #[derive(Debug)]
 pub enum SendMessageOrResumeError {
     NoSuchTask,
     NoWorkflowState,
     UnknownStage(String),
-    /// The current stage is neither a standing-open `agent_turn` nor a
-    /// `human_gate` — e.g. `shell`/`poll`/`terminal`, or an `agent_turn`
-    /// that can itself transition (not yet a case this dispatch handles).
-    UnsupportedStageKind(String),
-    /// The task was cancelled (#69), so it accepts no further messages or
-    /// resume signals regardless of what stage it stopped in.
+    /// The task was cancelled (#69), so it accepts no further messages.
     TaskCancelled,
-    /// The task is `stuck` (X-4, issue #61), so it accepts no further
-    /// messages or resume signals until `retry_task` reopens it. Carries
-    /// the task's `id`, `stuck_reason`, and `can_retry`, same as
-    /// `SendMessageError::TaskStuck`.
-    TaskStuck {
+    /// The task is closed, so it accepts no further messages.
+    TaskClosed,
+    /// `tasks.status` holds a value this daemon doesn't know, so it can't tell
+    /// whether the task is unfinished.
+    UnknownTaskStatus(String),
+    /// A `stuck` task that never reached a stage (X-4, issue #61) has no
+    /// `workflow_state` to keep a message in, and can only be cancelled.
+    StuckWithoutStage {
         task_id: String,
         reason: String,
-        can_retry: bool,
     },
     /// The gate reads its verdict from the reply (#175) and the reply has no
     /// marker line. Nothing was recorded or changed. `markers` are the gate's
@@ -1002,8 +1025,30 @@ pub enum SendMessageOrResumeError {
     /// The task's built-in workflow is not part of this daemon version.
     BuiltinWorkflowGone(String),
     Db(sqlx::Error),
+    /// The message could not be committed as operator context for a reason
+    /// other than the database refusing the write.
+    NotRecorded(EngineError),
     SendMessage(SendMessageError),
     Advance(EngineError),
+    /// The message committed, as `recorded` says, and what had to happen next
+    /// failed.
+    AfterCommit {
+        recorded: Box<SendOutcome>,
+        source: Box<SendMessageOrResumeError>,
+    },
+    /// A gate reply failed, and so did marking the task `stuck` afterwards.
+    RescueFailed(Box<SendMessageOrResumeError>),
+}
+
+impl SendMessageOrResumeError {
+    /// A failure of the transaction that keeps a message as context.
+    fn not_recorded(err: EngineError) -> Self {
+        match err {
+            EngineError::Db(err) => SendMessageOrResumeError::Db(err),
+            EngineError::NoWorkflowState => SendMessageOrResumeError::NoWorkflowState,
+            other => SendMessageOrResumeError::NotRecorded(other),
+        }
+    }
 }
 
 impl fmt::Display for SendMessageOrResumeError {
@@ -1016,30 +1061,21 @@ impl fmt::Display for SendMessageOrResumeError {
             SendMessageOrResumeError::UnknownStage(stage) => {
                 write!(f, "workflow_state references unknown stage '{stage}'")
             }
-            SendMessageOrResumeError::UnsupportedStageKind(stage) => write!(
-                f,
-                "stage '{stage}' cannot accept a message or resume signal here"
-            ),
             SendMessageOrResumeError::TaskCancelled => {
                 write!(f, "task was cancelled and accepts no further messages")
             }
-            SendMessageOrResumeError::TaskStuck {
-                task_id,
-                reason,
-                can_retry,
-            } => {
-                if *can_retry {
-                    write!(
-                        f,
-                        "task is stuck: {reason}; run 'choco task retry {task_id}'"
-                    )
-                } else {
-                    write!(
-                        f,
-                        "task is stuck: {reason}; run 'choco task cancel {task_id}'"
-                    )
-                }
+            SendMessageOrResumeError::TaskClosed => {
+                write!(f, "task is closed and accepts no further messages")
             }
+            SendMessageOrResumeError::UnknownTaskStatus(status) => write!(
+                f,
+                "task has an unknown status '{status}', so nothing was recorded"
+            ),
+            SendMessageOrResumeError::StuckWithoutStage { task_id, reason } => write!(
+                f,
+                "task is stuck: {reason}; it never reached a stage, so nothing can be recorded; \
+                 run 'choco task cancel {task_id}'"
+            ),
             SendMessageOrResumeError::ReplyNeedsMarker { stage, markers } => write!(
                 f,
                 "stage '{stage}' reads its verdict from your reply: put {} alone on its own \
@@ -1091,8 +1127,17 @@ impl fmt::Display for SendMessageOrResumeError {
                 "the built-in workflow '{name}' is not part of this version of chocofactoryd"
             ),
             SendMessageOrResumeError::Db(err) => write!(f, "{err}"),
+            SendMessageOrResumeError::NotRecorded(err) => {
+                write!(f, "{err}; nothing was recorded")
+            }
             SendMessageOrResumeError::SendMessage(err) => write!(f, "{err}"),
             SendMessageOrResumeError::Advance(err) => write!(f, "{err}"),
+            SendMessageOrResumeError::AfterCommit { source, .. } => write!(f, "{source}"),
+            SendMessageOrResumeError::RescueFailed(source) => write!(
+                f,
+                "{source}; the task also could not be marked stuck, so it may show as open with \
+                 nothing running (see the daemon log)"
+            ),
         }
     }
 }
@@ -1968,13 +2013,13 @@ impl WorkflowEngine {
         Ok(task)
     }
 
-    /// Feeds a follow-up human message into `task_id`'s current stage,
-    /// which must be a standing-open `agent_turn` (empty `on:` — never
-    /// advances, so there's no risk of the stage changing out from under
-    /// this lookup, P1-8 LLD §4.3). Anything else — a different kind, or
-    /// an `agent_turn` that *can* transition — is rejected rather than
-    /// silently racing a concurrent `advance()`; callers that don't already
-    /// know the stage kind should go through `send_message_or_resume`.
+    /// The chat primitive: feeds a follow-up human message into `task_id`'s
+    /// current stage, which must be a standing-open `agent_turn` (empty `on:`)
+    /// with a session. Anything else — a different kind, an `agent_turn` that
+    /// *can* transition, a cancelled, stuck or held task — is rejected. The
+    /// message is kept as operator context before it is relayed, as on every
+    /// path. `choco task send` goes through `send_message_or_resume`, which
+    /// accepts a message wherever the task is unfinished.
     pub async fn send_message(
         self: &Arc<Self>,
         task_id: &str,
@@ -1995,12 +2040,9 @@ impl WorkflowEngine {
         // kill. Holding the lock here makes that interleaving impossible
         // rather than merely unlikely.
         //
-        // Not re-entrant with `send_message_or_resume`: that function
-        // doesn't hold the lock when it delegates here (its `human_gate`
-        // branch takes the other path, into `advance_from_stage`), and
-        // nothing in this function calls `advance`. `tokio::sync::Mutex`
-        // is not reentrant, so that separation is load-bearing — see this
-        // module's header.
+        // `send_message_or_resume` takes this lock itself and shares
+        // `relay_chat_locked` with this function rather than calling it:
+        // `tokio::sync::Mutex` is not reentrant — see this module's header.
         let lock = self.lock_for_task(task_id).await;
         let result = {
             let _guard = lock.lock().await;
@@ -2022,20 +2064,11 @@ impl WorkflowEngine {
             .await?
             .ok_or(SendMessageError::NoSuchTask)?;
 
-        // Re-checked here, under the lock, and not only in
-        // `send_message_or_resume` (#69). That caller reads `status`
-        // before taking any lock and then does real work — resolving a
-        // workflow path, loading and parsing its YAML — so a cancel can
-        // easily land in between. The window is not theoretical: for a
-        // chat task whose turn has finished, the run is `idle`, so
-        // `cancel_task` finds nothing to kill and returns having only
-        // written the status. Without this check the send would then
-        // resume a *fresh* subprocess from the persisted `adapter_session_id` —
-        // spawning an agent for a task the operator already cancelled,
-        // and one that no retry could kill, since every later cancel is a
-        // 409. The `human_gate` branch is safe only because
-        // `advance_from_stage` re-checks under this same lock; this is
-        // the matching check for the branch that resumes a session.
+        // Read under the lock (#69): for a chat task whose turn has
+        // finished, the run is `idle`, so `cancel_task` finds nothing to kill
+        // and only writes the status. A send that missed that write would
+        // resume a fresh subprocess for a cancelled task, one no later cancel
+        // could kill.
         if task.status == TASK_STATUS_CANCELLED {
             return Err(SendMessageError::TaskCancelled);
         }
@@ -2081,7 +2114,7 @@ impl WorkflowEngine {
         let state = workflow_state::get(&self.pool, task_id)
             .await?
             .ok_or(SendMessageError::NoWorkflowState)?;
-        let current_stage = state.current_stage;
+        let current_stage = state.current_stage.clone();
 
         let stage_def = definition
             .stages
@@ -2112,12 +2145,34 @@ impl WorkflowEngine {
             .await?
             .ok_or_else(|| SendMessageError::NoOpenRun(current_stage.clone()))?;
 
+        let (_, relayed) = self
+            .relay_chat_locked(&task, &definition, &state, role, role_def, &session, text)
+            .await?;
+        relayed.map_err(SendMessageError::Session)
+    }
+
+    /// The one chat path, under the task lock the caller holds: everything
+    /// that can fail before a handoff, then the message committed as operator
+    /// context, then the handoff. An outer `Err` recorded nothing and relayed
+    /// nothing. The inner result is the handoff's, with the record already
+    /// committed whatever it says.
+    #[allow(clippy::too_many_arguments)]
+    async fn relay_chat_locked(
+        self: &Arc<Self>,
+        task: &Task,
+        definition: &WorkflowDefinition,
+        state: &WorkflowState,
+        role: &str,
+        role_def: &RoleDef,
+        session: &Session,
+        text: &str,
+    ) -> Result<(SendOutcome, Result<(), SessionError>), SendMessageError> {
         let global = self
             .load_global_config()
             .map_err(SendMessageError::GlobalConfig)?;
-        let cwd = working_dir(&task, &definition)?;
-        // `stage_def.on` is checked empty just above (`StageNotOpenEnded`),
-        // so this stage has no edges to route on — no outcomes to report.
+        let cwd = working_dir(task, definition)?;
+        // Both callers reach this only for a stage whose `on:` is empty, so it
+        // has no edges to route on and no outcomes to report.
         let resolved = role_config::resolve(
             role,
             role_def,
@@ -2137,133 +2192,221 @@ impl WorkflowEngine {
         let preceding = chocofactory_core::context::current_result_id(&state.payload)
             .map_err(|err| SendMessageError::ContextBinding(err.to_string()))?;
         resolved.role_config.context = self
-            .launch_context(task_id, &session.id, preceding.as_deref())
+            .launch_context(&task.id, &session.id, preceding.as_deref())
             .map_err(SendMessageError::ContextBinding)?;
 
-        // Recorded *before* handing off to the live session, not after —
-        // once handed off, the session's own drain task can react and
-        // append its reply's events at any point, on any thread. Recording
-        // first guarantees this event's `(created_at, id)` always sorts
-        // before anything that reply could produce, regardless of
-        // scheduling; recording after would leave the two racing, with no
-        // ordering guarantee under a real multi-threaded runtime (a
-        // sequential-looking "send_message" test can hide this, since a
-        // single-threaded test runtime happens not to schedule the drain
-        // task until this task yields). Best-effort like `drain_session`'s
-        // own event-append calls: a transient DB failure here shouldn't
-        // block the relay that follows.
-        if let Err(err) = events::append(
-            &self.pool,
-            &session.id,
-            EventType::HumanMessage,
-            json!({ "text": text }),
-        )
-        .await
-        {
-            tracing::error!(session_id = %session.id, %err, "failed to record human message event");
-        }
-
-        self.session_manager
-            .send_message(&session.id, text, &resolved.role_config)
+        // Committed *before* the handoff, for two reasons. A message that
+        // could not be kept is never relayed. And once handed off, the
+        // session's drain task can append its reply at any moment, so this is
+        // what makes the human's event sort ahead of the reply.
+        let (message, payload) = self
+            .retain_locked(
+                state,
+                &operator::Message {
+                    text,
+                    session_id: Some(&session.id),
+                    outcome: None,
+                    note: None,
+                },
+            )
             .await
-            .map_err(SendMessageError::Session)
+            .map_err(|err| SendMessageError::NotRecorded(Box::new(err)))?;
+        // A process that has to be re-established is given the whole history
+        // after the live text; a live one is given the text as sent. Which
+        // applies is the session manager's decision.
+        let history = operator::history(&payload)
+            .map_err(|err| SendMessageError::NotRecorded(Box::new(err)))?;
+        let resume_input = operator::with_context(text, &history);
+
+        let relayed = self
+            .session_manager
+            .relay_message(&session.id, text, &resume_input, &resolved.role_config)
+            .await;
+        Ok((
+            SendOutcome {
+                action: SendAction::ChatHandoff,
+                message_id: message.id,
+                recorded_at: message.recorded_at,
+                held: false,
+            },
+            relayed,
+        ))
     }
 
-    /// Dispatches a human message against `task_id`'s current stage to
-    /// whichever of `send_message`/`advance_from_stage` it actually needs
-    /// (P1-9): a standing-open `agent_turn` relays `text` straight into its
-    /// live session via `send_message`; a `human_gate` has no session to
-    /// relay into at all — the human's `text` is the resume signal itself,
-    /// so this transitions it directly (§59), threading `text` through as
-    /// the gate's capture (if it declared `capture: text`) the same way a
-    /// `shell`/`poll` stage's output is threaded through today. Any other
-    /// stage kind (a mid-transition `agent_turn`, `shell`, `poll`,
-    /// `terminal`) is rejected rather than guessing.
+    /// Commits `message` as operator context and changes nothing else about
+    /// the task: its `human_message` event and the list land together. `state`
+    /// must have been read under the task lock the caller still holds.
+    /// Returns the entry and the payload as committed.
+    async fn retain_locked(
+        &self,
+        state: &WorkflowState,
+        message: &operator::Message<'_>,
+    ) -> Result<(operator::OperatorMessage, Value), EngineError> {
+        let mut payload = state.payload.clone();
+        let mut tx = self.pool.begin().await?;
+        let entry = operator::write_message(&mut tx, &state.task_id, message, &mut payload).await?;
+        if !workflow_state::set_payload_in(&mut tx, &state.task_id, &payload).await? {
+            return Err(EngineError::NoWorkflowState);
+        }
+        tx.commit().await?;
+        self.events_notify.notify_waiters();
+        Ok((entry, payload))
+    }
+
+    /// Takes a message from the operator (`choco task send`): every one that
+    /// is accepted is kept, once, as standing context for later agent
+    /// launches. What else happens depends on where the task is, decided under
+    /// the task lock:
     ///
-    /// This re-loads `task`/`workflow_state`/the workflow definition itself
-    /// before delegating to a primitive that re-loads them again —
-    /// redundant, but consistent with `send_message`'s own "not cached,
-    /// freshly loaded on every call" stance (P1-8 LLD §4.5), and cheap for
-    /// a single-user local daemon.
+    /// - at a `human_gate` of a task that isn't `stuck`, the message is the
+    ///   gate's answer, and the answer and the departure commit together;
+    /// - at a standing-open `agent_turn` (chat) of an `open` task with a
+    ///   session that can take it, the message is also relayed into it;
+    /// - anywhere else in an unfinished task it is only recorded: nothing is
+    ///   started, resumed, retried, released or interrupted.
+    ///
+    /// A closed or cancelled task refuses it.
     pub async fn send_message_or_resume(
         self: &Arc<Self>,
         task_id: &str,
         text: &str,
-    ) -> Result<(), SendMessageOrResumeError> {
+    ) -> Result<SendOutcome, SendMessageOrResumeError> {
+        let lock = self.lock_for_task(task_id).await;
+        let result = {
+            let _guard = lock.lock().await;
+            self.accept_send_locked(task_id, text).await
+        };
+        self.evict_task_lock_if_unshared(task_id, &lock).await;
+        result
+    }
+
+    /// The body of [`Self::send_message_or_resume`]. The caller holds the
+    /// task's lock, and every fact is read here, under it: the status, the
+    /// stage and the payload the message is appended to.
+    async fn accept_send_locked(
+        self: &Arc<Self>,
+        task_id: &str,
+        text: &str,
+    ) -> Result<SendOutcome, SendMessageOrResumeError> {
         let task = tasks::get(&self.pool, task_id)
             .await?
             .ok_or(SendMessageOrResumeError::NoSuchTask)?;
-
-        // A cancelled task accepts nothing further (#69). Without this the
-        // dispatch below would still match on *stage kind* — which cancel
-        // deliberately leaves untouched — and a task parked in a
-        // standing-open `agent_turn` would take the message, find no live
-        // session (cancel killed it), and resume a fresh subprocess from
-        // the persisted `adapter_session_id`: restarting the very process the
-        // operator just stopped. `tasks.status` is the only thing that
-        // distinguishes that task from a healthy one here.
-        if task.status == TASK_STATUS_CANCELLED {
-            return Err(SendMessageOrResumeError::TaskCancelled);
+        match task.status.as_str() {
+            TASK_STATUS_CANCELLED => return Err(SendMessageOrResumeError::TaskCancelled),
+            TASK_STATUS_CLOSED => return Err(SendMessageOrResumeError::TaskClosed),
+            TASK_STATUS_OPEN | TASK_STATUS_PAUSING | TASK_STATUS_PAUSED | TASK_STATUS_STUCK => {}
+            other => {
+                return Err(SendMessageOrResumeError::UnknownTaskStatus(
+                    other.to_string(),
+                ));
+            }
         }
-        // Same reasoning, for the same reason (X-4, issue #61): a stuck
-        // task's stage has already given up, so there's no live session or
-        // waiting `human_gate` to resume — only `choco task retry` moves it
-        // again, unless it never reached a stage at all (see
-        // `TaskStuck::can_retry`).
-        if task.status == TASK_STATUS_STUCK {
-            // Best-effort, same as `send_message_locked`'s identical check:
-            // a transient DB failure here must not turn an honest 409 into
-            // a 500 over a hint that's purely cosmetic.
-            let can_retry = match workflow_state::get(&self.pool, task_id).await {
-                Ok(state) => state.is_some(),
-                Err(err) => {
-                    tracing::error!(
-                        task_id, %err,
-                        "failed to check for a workflow_state row while reporting a stuck \
-                         task; assuming it can be retried"
-                    );
-                    true
+
+        let Some(state) = workflow_state::get(&self.pool, task_id).await? else {
+            return Err(if task.status == TASK_STATUS_STUCK {
+                SendMessageOrResumeError::StuckWithoutStage {
+                    task_id: task.id.clone(),
+                    reason: task.stuck_reason.clone().unwrap_or_default(),
                 }
-            };
-            return Err(SendMessageOrResumeError::TaskStuck {
-                task_id: task.id.clone(),
-                reason: task.stuck_reason.clone().unwrap_or_default(),
-                can_retry,
+            } else {
+                SendMessageOrResumeError::NoWorkflowState
             });
-        }
-
+        };
+        // An unreadable list refuses the send before anything else happens.
+        operator::history(&state.payload).map_err(SendMessageOrResumeError::NotRecorded)?;
         let definition = Arc::new(self.load_task_workflow(&task).await?);
-
-        let state = workflow_state::get(&self.pool, task_id)
-            .await?
-            .ok_or(SendMessageOrResumeError::NoWorkflowState)?;
-        let current_stage = state.current_stage.clone();
-
         let stage_def = definition
             .stages
-            .get(&current_stage)
-            .ok_or_else(|| SendMessageOrResumeError::UnknownStage(current_stage.clone()))?;
+            .get(&state.current_stage)
+            .ok_or_else(|| SendMessageOrResumeError::UnknownStage(state.current_stage.clone()))?;
 
         match &stage_def.kind {
-            StageKind::HumanGate { .. } => {
-                self.reply_to_gate(task_id, &definition, &current_stage, text, &state.payload)
+            // A stuck gate is not waiting for an answer until `retry`.
+            StageKind::HumanGate { .. } if task.status != TASK_STATUS_STUCK => {
+                self.reply_to_gate_locked(&task, &definition, &state, text)
                     .await
             }
-            StageKind::AgentTurn { .. } if stage_def.on.is_empty() => self
-                .send_message(task_id, text)
-                .await
-                .map_err(SendMessageOrResumeError::SendMessage),
-            // A held task's stage is not mid-transition: name the way out
-            // rather than the generic stage-kind refusal (#295).
-            _ if is_pause_status(&task.status) => Err(SendMessageOrResumeError::SendMessage(
-                SendMessageError::TaskPaused {
-                    task_id: task.id.clone(),
-                    status: task.status.clone(),
-                },
-            )),
-            _ => Err(SendMessageOrResumeError::UnsupportedStageKind(
-                current_stage,
-            )),
+            // A held or stuck chat is not woken.
+            StageKind::AgentTurn { role, .. }
+                if stage_def.on.is_empty() && task.status == TASK_STATUS_OPEN =>
+            {
+                self.chat_send_locked(&task, &definition, &state, role, text)
+                    .await
+            }
+            // Includes a task still `open` at its terminal stage because
+            // closing it failed: there is no work there to start.
+            StageKind::HumanGate { .. }
+            | StageKind::AgentTurn { .. }
+            | StageKind::Shell { .. }
+            | StageKind::Poll { .. }
+            | StageKind::Terminal
+            | StageKind::Parallel { .. } => self.record_context_locked(&state, text).await,
+        }
+    }
+
+    /// A message that is only kept.
+    async fn record_context_locked(
+        &self,
+        state: &WorkflowState,
+        text: &str,
+    ) -> Result<SendOutcome, SendMessageOrResumeError> {
+        let message = operator::Message {
+            text,
+            session_id: None,
+            outcome: None,
+            note: None,
+        };
+        let (entry, _) = self
+            .retain_locked(state, &message)
+            .await
+            .map_err(SendMessageOrResumeError::not_recorded)?;
+        Ok(SendOutcome {
+            action: SendAction::Recorded,
+            message_id: entry.id,
+            recorded_at: entry.recorded_at,
+            held: false,
+        })
+    }
+
+    /// A message at an `open` task's standing chat stage: relayed when there
+    /// is a session to take it, and only recorded when there is none — which
+    /// is known before anything is handed off. A handoff that is tried and
+    /// fails is an error that carries the record.
+    async fn chat_send_locked(
+        self: &Arc<Self>,
+        task: &Task,
+        definition: &WorkflowDefinition,
+        state: &WorkflowState,
+        role: &str,
+        text: &str,
+    ) -> Result<SendOutcome, SendMessageOrResumeError> {
+        let stage = &state.current_stage;
+        let session = sessions::get_current_for_stage(&self.pool, &task.id, stage).await?;
+        let session = match session {
+            Some(session) if self.session_manager.can_receive(&session).await => session,
+            _ => return self.record_context_locked(state, text).await,
+        };
+        let role_def = definition.roles.get(role).ok_or_else(|| {
+            SendMessageOrResumeError::SendMessage(SendMessageError::UnknownRole {
+                stage: stage.clone(),
+                role: role.to_string(),
+            })
+        })?;
+        let (sent, relayed) = self
+            .relay_chat_locked(task, definition, state, role, role_def, &session, text)
+            .await
+            .map_err(SendMessageOrResumeError::SendMessage)?;
+        match relayed {
+            Ok(()) => Ok(sent),
+            Err(err) => Err(SendMessageOrResumeError::AfterCommit {
+                recorded: Box::new(SendOutcome {
+                    action: SendAction::Recorded,
+                    ..sent
+                }),
+                source: Box::new(SendMessageOrResumeError::SendMessage(
+                    SendMessageError::Session(err),
+                )),
+            }),
         }
     }
 
@@ -3417,9 +3560,10 @@ impl WorkflowEngine {
     /// The `expected_stage`/`capture`-less form of `advance_from_stage`, for
     /// a caller with nothing to guard or thread through. Every in-process
     /// caller that has either — the `shell`/`poll`/`agent_turn` completion
-    /// watchers spawned by `enter_stage`, and `send_message_or_resume`'s
-    /// `human_gate` relay (#59) — calls `advance_from_stage` directly
-    /// instead, so this simpler form is currently exercised only by tests;
+    /// watchers spawned by `enter_stage` — calls `advance_from_stage`
+    /// directly, and a gate reply (#59), which already holds the task lock,
+    /// calls `advance_locked`. So this simpler form is currently exercised
+    /// only by tests;
     /// kept `pub` as the natural entry point for a caller that genuinely
     /// has no stage to guard against and nothing to capture.
     pub async fn advance(
@@ -3428,7 +3572,7 @@ impl WorkflowEngine {
         definition: &Arc<WorkflowDefinition>,
         outcome: &str,
     ) -> Result<(), EngineError> {
-        self.advance_from_stage(task_id, definition, outcome, None, None, false)
+        self.advance_from_stage(task_id, definition, outcome, None, None)
             .await
     }
 
@@ -3466,141 +3610,14 @@ impl WorkflowEngine {
         outcome: &str,
         expected_stage: Option<&str>,
         capture: Option<Value>,
-        // `true` only on the reply path (`reply_to_gate`): stops the task's
-        // detached runners — the gate's watcher — as the very last step
-        // before the state write. A runner must never pass `true`: aborting
-        // awaits every runner of the task, itself included.
-        stop_watcher: bool,
     ) -> Result<(), EngineError> {
         let lock = self.lock_for_task(task_id).await;
         let _guard = lock.lock().await;
 
-        // Set once the departure's transaction (stage result plus state) has
-        // committed the transition.
-        let committed = std::sync::atomic::AtomicBool::new(false);
-
-        // The stage entered on success, so the caller below can tell
-        // whether it just became terminal without a second query.
-        let result: Result<String, EngineError> = async {
-            // The authoritative cancel guard (#69). Every detached
-            // runner in this file — the turn watcher, the shell runner,
-            // the poll runner — funnels its outcome through here, so
-            // one check inside the per-task lock stops all of them
-            // rather than each having to remember to look.
-            //
-            // Placed inside the lock for the same reason
-            // `expected_stage` is, and the reason it can't just be read
-            // in `cancel_task` and cached: `cancel_task` takes this same
-            // lock and writes `tasks.status` under it, so a read here
-            // either sees that write or is ordered entirely before it.
-            // Outside the lock, a turn finishing at the same instant as
-            // a cancel could read `open`, then advance a task the
-            // operator had already stopped.
-            if let Some(task) = tasks::get(&self.pool, task_id).await?
-                && task.status == TASK_STATUS_CANCELLED
-            {
-                return Err(EngineError::TaskCancelled(task_id.to_string()));
-            }
-
-            let state = workflow_state::get(&self.pool, task_id)
-                .await?
-                .ok_or(EngineError::NoWorkflowState)?;
-            let from_stage = state.current_stage.clone();
-
-            // Checked inside the lock, against the same read the
-            // transition below is computed from — outside it, the
-            // answer could go stale before it was used.
-            if let Some(expected) = expected_stage
-                && from_stage != expected
-            {
-                return Err(EngineError::StageMovedOn {
-                    expected: expected.to_string(),
-                    actual: from_stage,
-                });
-            }
-
-            // What the task is leaving, taken before `compute_transition`
-            // consumes the state and merges the capture: the result pointer
-            // it will chain to, and the capture exactly as supplied.
-            let previous_result_id = departure::previous_result_id(&state)?;
-            let supplied_capture = capture.clone();
-            let (next_stage, transition) =
-                self.compute_transition(definition, state, outcome, capture)?;
-            let source_kind = definition
-                .stages
-                .get(&from_stage)
-                .ok_or_else(|| EngineError::UnknownStage(from_stage.clone()))?
-                .kind
-                .name();
-
-            // The reply path stops the gate's watcher here: under the
-            // task lock, after every check that can refuse the
-            // transition, and immediately before the write. Nothing
-            // fallible may sit between this and the departure's
-            // transaction — a refusal after the abort would leave the task
-            // open at the gate with nothing watching it. If the
-            // transaction itself fails, the caller marks the task stuck at
-            // the gate and `retry` starts a new watcher.
-            if stop_watcher {
-                self.abort_detached_runners(task_id).await;
-            }
-
-            // The returned row is the authority on what was actually
-            // committed, and it's what the next stage renders its
-            // templates against (P2-3). It is written together with the
-            // stage result recording this departure: a `None` from the
-            // update (the row vanished between this function's read and
-            // its write — impossible while the lock is held) fails the
-            // whole transaction, so the task never transitions against
-            // state nothing persisted, nor records a result for a move
-            // that did not happen.
-            let updated = self
-                .commit_stage_departure(
-                    task_id,
-                    departure::Departure {
-                        source_stage: &from_stage,
-                        source_kind,
-                        outcome,
-                        capture: supplied_capture,
-                        previous_result_id,
-                    },
-                    transition,
-                )
-                .await?;
-            committed.store(true, std::sync::atomic::Ordering::Relaxed);
-
-            // `enter_stage` records the transition itself (X-3), so the
-            // trail this used to push onto `workflow_state.stage_history`
-            // now lives in the events timeline with a timestamp and the
-            // outcome that caused it.
-            self.enter_stage(
-                task_id,
-                definition,
-                &next_stage,
-                None,
-                Some(outcome),
-                &updated.payload,
-                None,
-            )
-            .await?;
-            Ok(next_stage)
-        }
-        .await;
-        // A reply that fails before the state write for any reason other
-        // than a benign race leaves its caller to mark the task stuck at
-        // the gate. "Stuck" must mean nothing is running for that gate, so
-        // stop the watcher here, still under the task lock: a watcher that
-        // outlived the stuck mark could advance a stuck task, and a retry
-        // would then start a second one. Benign races (`StageMovedOn`,
-        // `UnknownOutcome`, cancelled) leave the task as it was, watcher
-        // included.
-        if stop_watcher
-            && !committed.load(std::sync::atomic::Ordering::Relaxed)
-            && let Err(err) = &result
-            && !err.is_benign_resume_race()
-        {
-            self.abort_detached_runners(task_id).await;
-        }
+        let result = self
+            .advance_locked(task_id, definition, outcome, expected_stage, capture, None)
+            .await
+            .and_then(|departed| departed.entered.map(|()| departed.next_stage));
         // Same rationale as `start_task`'s eviction above: every error
         // branch here either precedes any write (nothing to protect) or
         // follows the departure's transaction already having durably
@@ -3620,6 +3637,129 @@ impl WorkflowEngine {
             self.evict_task_lock_if_unshared(task_id, &lock).await;
         }
         result.map(|_| ())
+    }
+
+    /// The body of [`Self::advance_from_stage`], for a caller that already
+    /// holds the task's lock. An `Err` means nothing was committed. An `Ok`
+    /// means the departure committed; [`Departed::entered`] then says whether
+    /// the destination started.
+    async fn advance_locked(
+        self: &Arc<Self>,
+        task_id: &str,
+        definition: &Arc<WorkflowDefinition>,
+        outcome: &str,
+        expected_stage: Option<&str>,
+        capture: Option<Value>,
+        // `Some` only on the reply path (`reply_to_gate_locked`): the answer
+        // commits with the departure, and once it has, the gate's watcher is
+        // stopped before the destination starts. A runner must never pass one:
+        // stopping awaits every runner of the task, itself included.
+        reply: Option<&operator::Message<'_>>,
+    ) -> Result<Departed, EngineError> {
+        // The authoritative cancel guard (#69). Every detached
+        // runner in this file — the turn watcher, the shell runner,
+        // the poll runner — funnels its outcome through here, so
+        // one check inside the per-task lock stops all of them
+        // rather than each having to remember to look.
+        //
+        // Placed inside the lock for the same reason
+        // `expected_stage` is, and the reason it can't just be read
+        // in `cancel_task` and cached: `cancel_task` takes this same
+        // lock and writes `tasks.status` under it, so a read here
+        // either sees that write or is ordered entirely before it.
+        // Outside the lock, a turn finishing at the same instant as
+        // a cancel could read `open`, then advance a task the
+        // operator had already stopped.
+        if let Some(task) = tasks::get(&self.pool, task_id).await?
+            && task.status == TASK_STATUS_CANCELLED
+        {
+            return Err(EngineError::TaskCancelled(task_id.to_string()));
+        }
+
+        let state = workflow_state::get(&self.pool, task_id)
+            .await?
+            .ok_or(EngineError::NoWorkflowState)?;
+        let from_stage = state.current_stage.clone();
+
+        // Checked inside the lock, against the same read the
+        // transition below is computed from — outside it, the
+        // answer could go stale before it was used.
+        if let Some(expected) = expected_stage
+            && from_stage != expected
+        {
+            return Err(EngineError::StageMovedOn {
+                expected: expected.to_string(),
+                actual: from_stage,
+            });
+        }
+
+        // What the task is leaving, taken before `compute_transition`
+        // consumes the state and merges the capture: the result pointer
+        // it will chain to, and the capture exactly as supplied.
+        let previous_result_id = departure::previous_result_id(&state)?;
+        let supplied_capture = capture.clone();
+        let (next_stage, transition) =
+            self.compute_transition(definition, state, outcome, capture)?;
+        let source_kind = definition
+            .stages
+            .get(&from_stage)
+            .ok_or_else(|| EngineError::UnknownStage(from_stage.clone()))?
+            .kind
+            .name();
+
+        // The returned row is the authority on what was actually
+        // committed, and it's what the next stage renders its
+        // templates against (P2-3). It is written together with the
+        // stage result recording this departure: a `None` from the
+        // update (the row vanished between this function's read and
+        // its write — impossible while the lock is held) fails the
+        // whole transaction, so the task never transitions against
+        // state nothing persisted, nor records a result for a move
+        // that did not happen.
+        let (updated, message) = self
+            .commit_answered_departure(
+                task_id,
+                departure::Departure {
+                    source_stage: &from_stage,
+                    source_kind,
+                    outcome,
+                    capture: supplied_capture,
+                    previous_result_id,
+                },
+                transition,
+                reply,
+            )
+            .await?;
+
+        // Only now that the answer is durable: stopping the watcher any
+        // earlier would leave an unwatched gate behind a transaction that
+        // failed or was dropped. Still under the task lock, and before the
+        // destination starts, so on a gate that loops to itself the old
+        // watcher can't answer the new entry.
+        if reply.is_some() {
+            self.abort_detached_runners(task_id).await;
+        }
+
+        // `enter_stage` records the transition itself (X-3), so the
+        // trail this used to push onto `workflow_state.stage_history`
+        // now lives in the events timeline with a timestamp and the
+        // outcome that caused it.
+        let entered = self
+            .enter_stage(
+                task_id,
+                definition,
+                &next_stage,
+                None,
+                Some(outcome),
+                &updated.payload,
+                None,
+            )
+            .await;
+        Ok(Departed {
+            next_stage,
+            message,
+            entered,
+        })
     }
 
     /// The pure half of a transition: from `state`'s current stage, applies
@@ -3897,8 +4037,8 @@ impl WorkflowEngine {
             StageKind::AgentTurn { .. } => self.enter_agent_turn(entry).await,
             StageKind::Shell { .. } => self.enter_shell(entry).await,
             StageKind::Poll { .. } => self.enter_poll(entry).await,
-            // Pauses the task for a person. Whatever relays the next human
-            // message advances this stage — see `reply_to_gate`, which also
+            // Pauses the task for a person. The next accepted message
+            // advances this stage — see `reply_to_gate_locked`, which also
             // threads the message through as this stage's capture (#59) —
             // and a gate with a `watch:` also starts that watcher (#175).
             StageKind::HumanGate { .. } => self.enter_gate(entry).await,

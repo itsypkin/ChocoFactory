@@ -58,8 +58,9 @@ stages:
 
   # The human answers with `choco task send <id> --text "..."`. The answer
   # goes back to `spec_check`, which folds it into the spec, rather than
-  # straight to the coder, so the coder and the reviewer only ever work from
-  # one text. There is no loop guard, because every round here waits on a
+  # straight to the coder, so the coder and the reviewer work from one spec.
+  # (Like every `task send`, the answer is also appended, as sent, to every
+  # later agent prompt.) There is no loop guard, because every round here waits on a
   # human.
   spec_questions:
     kind: human_gate

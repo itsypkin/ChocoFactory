@@ -514,10 +514,8 @@ async fn a_gate_reply_while_paused_is_recorded_and_the_next_stage_is_held() {
     let a = create_flow(&q, GATE_FLOW, "pgate.yaml", "gate").await;
     let outcome = q.engine.pause_task(&a.id, false).await.unwrap();
     assert_eq!(outcome.status, "paused");
-    q.engine
-        .send_message_or_resume(&a.id, "go ahead")
-        .await
-        .unwrap();
+    let sent = q.engine.send_message_or_resume(&a.id, "go ahead").await;
+    assert!(sent.unwrap().held, "the next stage is held");
     assert_eq!(q.status(&a.id).await, "paused");
     assert_eq!(
         current_stage(&q, &a.id).await,
@@ -542,10 +540,8 @@ async fn a_gate_reply_that_reaches_the_terminal_stage_closes_a_paused_task() {
     let q = Q::new(None).await;
     let a = create_flow(&q, GATE_END_FLOW, "pgateend.yaml", "gate").await;
     q.engine.pause_task(&a.id, false).await.unwrap();
-    q.engine
-        .send_message_or_resume(&a.id, "done")
-        .await
-        .unwrap();
+    let sent = q.engine.send_message_or_resume(&a.id, "done").await;
+    assert!(!sent.unwrap().held, "a terminal destination holds nothing");
     q.wait_status(&a.id, "closed").await;
     assert!(task_of(&q, &a.id).await.paused_at.is_none());
 }
@@ -1673,20 +1669,11 @@ async fn a_pause_now_that_cannot_read_the_stage_reports_it_in_stop_failures() {
 }
 
 #[tokio::test]
-async fn send_at_a_single_shot_stage_of_a_paused_task_names_resume() {
+async fn send_at_a_single_shot_stage_of_a_paused_task_only_records() {
     let q = Q::new(None).await;
     for status in ["pausing", "paused"] {
         let t = task_in(&q, status).await;
-        let err = q
-            .engine
-            .send_message_or_resume(&t.id, "hello")
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains(&format!("choco task resume {}", t.id)),
-            "{err}"
-        );
+        q.engine.send_message_or_resume(&t.id, "?").await.unwrap();
         assert_eq!(q.status(&t.id).await, status);
     }
 }

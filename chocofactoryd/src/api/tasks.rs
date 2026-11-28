@@ -9,8 +9,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chocofactory_core::context::ContextResponse;
 use chocofactory_core::models::{
-    Event, PauseOutcome, REVIEW_STAGE_KEY, ResumeOutcome, RetryMode, RetryOutcome, ReviewRef, Task,
-    TaskSummary, WorkflowState, review_ref,
+    Event, PauseOutcome, REVIEW_STAGE_KEY, ResumeOutcome, RetryMode, RetryOutcome, ReviewRef,
+    SendOutcome, Task, TaskSummary, WorkflowState, review_ref,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -528,17 +528,21 @@ pub struct SendMessageRequest {
     pub text: String,
 }
 
-/// Relays a human message into `id`'s current stage — an open `agent_turn`
-/// or a `human_gate`'s resume — via `WorkflowEngine::send_message_or_resume`
-/// (P1-9). The actual reply, if any, arrives over `/tasks/:id/events`
-/// (paginated) or `/tasks/:id/events/live` (WS), not in this response.
+/// Takes an operator's message for `id` via
+/// `WorkflowEngine::send_message_or_resume` (P1-9). An unfinished task keeps
+/// every accepted message as operator context; at a `human_gate` it also
+/// answers the gate, and at a standing chat stage it is also relayed. The
+/// `202` body ([`SendOutcome`]) says which of those happened. A failure after the message committed carries the same shape under
+/// `recorded`, beside `error`. A chat's reply, if any, arrives over
+/// `/tasks/:id/events` (paginated) or `/tasks/:id/events/live` (WS), not in
+/// this response.
 pub async fn send_message(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<SendMessageRequest>,
-) -> Result<StatusCode, ApiError> {
-    state.engine.send_message_or_resume(&id, &body.text).await?;
-    Ok(StatusCode::ACCEPTED)
+) -> Result<(StatusCode, Json<SendOutcome>), ApiError> {
+    let sent = state.engine.send_message_or_resume(&id, &body.text).await?;
+    Ok((StatusCode::ACCEPTED, Json(sent)))
 }
 
 /// The optional body of `POST …/cancel` (#102). Absent, `{}` and `{"keep":
@@ -2125,7 +2129,7 @@ stages:
     }
 
     #[tokio::test]
-    async fn sending_to_a_paused_chat_is_409_and_names_resume() {
+    async fn sending_to_a_paused_chat_only_records() {
         let server = TestServer::start().await;
         let id = chat_task(&server).await;
         let response = server.post_empty(&format!("/tasks/{id}/pause")).await;
@@ -2133,13 +2137,8 @@ stages:
         let sent = server
             .post(&format!("/tasks/{id}/messages"), json!({ "text": "hi" }))
             .await;
-        assert_eq!(sent.status(), 409);
-        assert!(
-            sent.json()["error"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("choco task resume {id}"))
-        );
+        assert_eq!(sent.status(), 202);
+        assert_eq!(sent.json()["action"], "recorded");
         let detail: Value = server.get(&format!("/tasks/{id}")).await.json();
         assert_eq!(detail["status"], "paused");
         server.post_empty(&format!("/tasks/{id}/resume")).await;
@@ -2361,7 +2360,7 @@ stages:
     }
 
     #[tokio::test]
-    async fn sending_a_message_to_a_stuck_task_is_409() {
+    async fn sending_a_message_to_a_stuck_task_only_records() {
         let server = TestServer::start().await;
         let task_id = chat_task(&server).await;
         crate::db::tasks::mark_stuck(server.pool(), &task_id, "stage 'chatting': it broke")
@@ -2374,7 +2373,8 @@ stages:
                 json!({ "text": "hello?" }),
             )
             .await;
-        assert_eq!(response.status(), 409);
+        assert_eq!(response.status(), 202);
+        assert_eq!(response.json()["action"], "recorded");
     }
 
     // ---- workflow_file_status (issue #88) ----

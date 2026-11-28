@@ -2825,7 +2825,7 @@ async fn in_flight_lists_a_group_only_while_a_branch_is_running() {
 
 // 11
 #[tokio::test]
-async fn messages_to_a_group_are_refused_and_record_nothing() {
+async fn a_message_to_a_group_is_only_recorded() {
     let g = both_running().await;
     let counts = |g: &Group| {
         let g_pool = g.pool.clone();
@@ -2848,16 +2848,10 @@ async fn messages_to_a_group_are_refused_and_record_nothing() {
         matches!(&err, SendMessageError::StageNotOpenEnded(s) if s == "panel"),
         "{err:?}"
     );
-    let err = g
-        .engine
-        .send_message_or_resume(&g.task_id, "hi")
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, SendMessageOrResumeError::UnsupportedStageKind(s) if s == "panel"),
-        "{err:?}"
-    );
-    assert_eq!(counts(&g).await, before);
+    assert_eq!(counts(&g).await, before, "the chat primitive refuses");
+    let sent = g.engine.send_message_or_resume(&g.task_id, "hi").await;
+    sent.unwrap();
+    assert_eq!(counts(&g).await, (before.0 + 1, before.1));
 }
 
 // 12

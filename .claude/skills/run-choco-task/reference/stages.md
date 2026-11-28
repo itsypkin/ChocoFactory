@@ -17,14 +17,16 @@ Read this while watching a task, when its behaviour surprises you.
   anything inside `.git` (refs, config, hooks). It also runs when the turn
   crashes or ends without reporting.
 - **spec_questions** (`coding-task-planned` only). Waits, with no time
-  limit, for `choco task send`. The answer goes back to `spec_check`,
-  never straight to the coder.
+  limit, for `choco task send`. The answer sends the task back to
+  `spec_check`, not on to `coding`. Like every message, it is also appended to
+  each later agent turn's prompt.
 - **coding / revising.** The coder's turn is complete when
   it has called `report_outcome` and its run then ends cleanly, and the
   process exits and is cleaned up; the call alone does not complete it, and
-  neither does stopping output. The initial coder turn's prompt
+  neither does stopping output. The initial coder turn's rendered prompt
   carries only the title and the closing issues, with no arrival; a revision
-  turn's carries the title, the closing issues and the arrival. The task text (or the planner's report) and, on `revising`, the
+  turn's carries the title, the closing issues and the arrival. As in every
+  agent turn, any operator messages follow it. The task text (or the planner's report) and, on `revising`, the
   reviewer's report, your hand-offs and its own earlier reports are read with
   `get_context`, by following the result links from where the turn started.
   When it can't read what it essentially needs, it reports `blocked` naming

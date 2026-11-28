@@ -484,16 +484,30 @@ line in a comment.
 ## 5. Recover
 
 Read [reference/recover.md](reference/recover.md) when a task is `stuck`,
-parked at `escalate_to_human`, ignoring your review items, or needs
-cancelling. In short:
+parked at `escalate_to_human`, ignoring your review items, working from a wrong
+instruction, or needs cancelling. In short:
+
+- `choco task send <id> --text "..."` works on every unfinished task. The
+  message is kept, and every agent turn launched later gets all of them after
+  its prompt. At a human gate (task not `stuck`) it is the gate's answer, so
+  markers apply; at an open task's chat stage it is also relayed; anywhere else
+  it is only recorded: it starts nothing, a running turn doesn't see it, and it
+  adds no coding lap. Success is no proof a model read it.
+- A wrong instruction (in the planner's report or your own text) → don't cancel
+  and recreate the task: `choco task pause <id> --now`,
+  `choco task status <id> --until paused --timeout 5m`, check the stage, `send`
+  the correction, `choco task resume <id>`; see
+  [reference/recover.md](reference/recover.md#correcting-a-wrong-instruction).
 
 - A task showing `Queued` is waiting for an agent slot, not stuck: don't
-  `retry`, `cancel` or `send` to it; see
+  `retry` or `cancel` it (a `send` is only recorded, and the turn gets it when
+  it starts); see
   [reference/recover.md](reference/recover.md#queued-is-not-stuck).
 - `pausing` or `paused` → you (or someone) held the task:
-  `choco task resume <id>` continues it. `retry` and a `send` to a chat are
-  refused on it, and the message names `resume`; a reply at a gate is accepted
-  and recorded, and the stage it leads to starts on resume. `resume` itself
+  `choco task resume <id>` continues it. `retry` is refused on it, and the
+  message names `resume`. A `send` is accepted: at a gate it is the answer, and
+  the stage it leads to starts on resume; anywhere else, a chat included, it is
+  only recorded. `resume` itself
   can refuse: at an agent or group stage with nothing to start or wait for it
   marks the task `stuck`, and `retry` then continues it. See
   [reference/recover.md](reference/recover.md#pausing-a-task).

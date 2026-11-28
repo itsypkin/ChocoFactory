@@ -15,7 +15,9 @@ Don't use `ScheduleWakeup` or `sleep` to wait.
 
 How to write it:
 
-1. You have four inputs: the spec, the coder's work report, the internal
+1. Operator messages, if any were sent, follow your turn prompt: they amend the
+   spec wherever the two conflict, and they are not evidence that anything was
+   done or checked. Besides them you have four inputs: the spec, the coder's work report, the internal
    reviewer's report, and the branch's commits and diff against its base. You
    turn them into the description. You shorten and arrange what they say, and
    you never add to it: you don't assume, you don't round a claim up

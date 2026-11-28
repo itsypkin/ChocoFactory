@@ -6,6 +6,7 @@
 - `escalate_to_human`: watch again or send a note
 - `blocker`: answer or cancel
 - Getting your review items done when the coder ignores them
+- Correcting a wrong instruction
 - Pausing a task
 - Cancelling a task
 - Stray processes
@@ -14,9 +15,9 @@
 
 A task whose `choco task status` shows a `Queued` line (or `· queued N` in
 `choco task list`) is waiting for an agent slot because the cap is reached.
-It is `open`. Don't `retry` it (refused: the task is not stuck), don't `send`
-to it (refused: the stage is not open-ended), and don't `cancel` it unless you
-want to drop it: cancelling removes its place in line. It starts when a turn
+It is `open`. Don't `retry` it (refused: the task is not stuck) and don't
+`cancel` it unless you want to drop it (a `send` is accepted but only recorded;
+the turn gets it when it starts): cancelling removes its place in line. It starts when a turn
 ends. Read `choco server status` for the pool's running and queued counts; to
 let it start sooner, raise `max_agents` in `config.yaml` or the project's
 `--max-agents` (it applies within seconds, without a restart).
@@ -268,17 +269,17 @@ reviewer is shown it too and treats it as your decision, so where it conflicts
 with the spec the answer wins.
 
 - The coder and the reviewer read the answer with `get_context`, as the result
-  that left `blocker`, by following the links from where their turn started.
-  It is not pasted into their prompts, and each answer is its own recorded
-  result (subject to event retention). Make it self-contained: say what to do
-  and what to leave alone.
+  that left `blocker`, by following the links from where their turn started;
+  each answer is its own recorded result (subject to event retention). Like
+  every message, it is also appended as sent to the prompt of each later agent
+  turn. Make it self-contained: say what to do and what to leave alone.
 - If the answer doesn't settle it, the coder reports `blocked` again and the
   task waits here again. No loop count is used up by a block or an answer.
 
 ## A failed or parked `describe_pr`
 
-The writer turn is read-only and takes no message, so `choco task send` is
-refused there. If it ended without a report or failed, the task is `stuck` at
+The writer turn is read-only and already running, so a `choco task send` there
+is only recorded: that turn doesn't see it, and a later one does. If it ended without a report or failed, the task is `stuck` at
 `describe_pr` and nothing was published: `choco task retry <id>` runs it again.
 If choco detected that the writer changed the worktree, the task is `stuck`
 with a reason naming the change, and choco did not undo it. Before retrying,
@@ -296,8 +297,7 @@ accepted and published without implementation review. A write to an ignored
 path, to `.git`, or outside the worktree is not detected.
 
 Wrong or incomplete description prose is corrected by hand on the PR, not with
-`/request-changes`, which costs a coder lap and a review lap and never reaches
-the writer.
+`/request-changes`, which costs a coder lap and a review lap.
 
 ## Getting your review items done when the coder ignores them
 
@@ -335,6 +335,39 @@ The other options cost more:
   then send the note. No command moves a task from `awaiting_human_review` to
   `escalate_to_human`, so this is the last resort.
 
+## Correcting a wrong instruction
+
+Use this when a task is working from an instruction you now know is wrong: a
+line in the ready planner report, in your `--prompt` or in an earlier message.
+None of them is edited. A message amends them for every agent turn launched
+after it, so you don't cancel and recreate the task.
+
+```bash
+choco task pause <id> --now
+choco task status <id> --until paused --timeout 5m
+```
+
+The wait ends with exit 0 once it is paused, 3, 4 or 6 if it ended stuck,
+cancelled or closed, and 5 on the timeout; it doesn't wait forever. `--now`
+stops the turn that is working from the wrong text, and `resume` continues its
+session where the CLI can, with your correction after the resume prompt.
+Without `--now` that turn finishes first, without the correction.
+
+Then read the stage in `choco task status <id>`. At a human gate a `send` is
+the gate's answer, with that gate's markers. Anywhere else it is only recorded:
+
+```bash
+choco task send <id> --text "The report says to use X. Use Y instead; the rest stands."
+choco task resume <id>
+```
+
+Say what to replace and what stays. The agents are told that a later message
+wins only where two conflict; that is their prompt's rule, which a model can
+get wrong, so check the result. Nothing shows that a model read the message,
+and a message adds no lap: if the workflow runs no further coding turn, none
+happens. A `stuck` task needs no pause: send, then `choco task retry <id>`.
+Every later turn carries all your messages, which costs tokens.
+
 ## Pausing a task
 
 `choco task pause <id>` holds a running task without losing anything, to free
@@ -358,12 +391,14 @@ poll keeps the part of its timeout it had left.
 
 `choco task resume <id>` starts what was held. Queued turns keep their place
 and start ahead of later arrivals. A reply at a gate while paused is recorded,
-but its next stage waits for `resume`.
+but its next stage waits for `resume`. Any other `send` to a pausing or paused
+task is only recorded; every turn launched after it gets it, a resumed one
+included.
 
 Refused with a `409`, nothing started and the status unchanged: `pause` of a
 task that is already paused, pausing (without `--now`), stuck, closed or
-cancelled; `resume` of an open, stuck, closed or cancelled task; `retry` and
-`send` to a chat on a pausing or paused task (both name `choco task resume`).
+cancelled; `resume` of an open, stuck, closed or cancelled task; `retry` on a
+pausing or paused task (it names `choco task resume`).
 One `resume` refusal does change the status: at an agent or group stage with
 nothing to start and nothing running or queued, it marks the task `stuck`
 and the `409` reads `stage '<stage>' cannot resume: …; retry continues it

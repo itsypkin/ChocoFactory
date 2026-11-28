@@ -478,7 +478,7 @@ async fn task_create_accepts_a_custom_workflow_name() {
 }
 
 #[tokio::test]
-async fn task_send_confirms_in_human_mode_and_stays_silent_under_json() {
+async fn task_send_confirms_in_human_mode() {
     let daemon = Daemon::spawn(TempHome::new()).await;
     let project = run_choco_json(&daemon.base_url, &["project", "create", "demo"])
         .await
@@ -510,21 +510,10 @@ async fn task_send_confirms_in_human_mode_and_stays_silent_under_json() {
     .await;
     assert_eq!(send.code, Some(0), "stderr: {}", send.stderr);
     assert!(
-        send.stdout.contains("accepted"),
+        send.stdout.contains("handed to the chat session"),
         "human mode should confirm the send landed: {:?}",
         send.stdout
     );
-
-    // The endpoint answers 202 with no body, so there is nothing for a
-    // script to parse — `--json` emits nothing rather than a courtesy
-    // message that would break `| jq`.
-    let send = run_choco_json(
-        &daemon.base_url,
-        &["task", "send", &task_id, "--text", "once more"],
-    )
-    .await;
-    assert_eq!(send.code, Some(0), "stderr: {}", send.stderr);
-    assert_eq!(send.stdout, "");
 }
 
 #[tokio::test]
@@ -3503,18 +3492,14 @@ async fn project_init_workflows_prints_the_daemons_answer_as_strict_json() {
 /// nothing at all: not on stdout and not on stderr. (Server actions and
 /// `update` are different: they move their messages to stderr.)
 #[tokio::test]
-async fn task_send_and_cancel_print_nothing_anywhere_under_json() {
+async fn task_cancel_prints_nothing_anywhere_under_json() {
     let home = TempHome::new();
     let wf = home.write_workflow("gatewf", GATE_WF);
     let daemon = Daemon::spawn(home).await;
     let base = daemon.base_url.clone();
     let ids = make_twin_tasks(&base, wf.to_str().unwrap(), 3).await;
 
-    let cases: [(&str, Vec<&str>); 3] = [
-        (
-            "task send",
-            vec!["--json", "task", "send", &ids[0], "--text", "go"],
-        ),
+    let cases: [(&str, Vec<&str>); 2] = [
         ("task cancel", vec!["--json", "task", "cancel", &ids[1]]),
         (
             "task cancel --keep",
@@ -3536,6 +3521,12 @@ async fn task_send_and_cancel_print_nothing_anywhere_under_json() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+/// A send result as the daemon answers it.
+fn fx_sent() -> serde_json::Value {
+    serde_json::json!({"action": "recorded", "message_id": "m-1",
+        "recorded_at": "2026-01-01T10:00:00Z", "held": false})
 }
 
 // ---- Short task ids (#378) ----
@@ -3854,7 +3845,8 @@ fn fx_dispatch(
             let verb = if verb.is_empty() { "config" } else { verb };
             guard.effects.push((task.id.clone(), verb.to_string()));
             match verb {
-                "messages" | "cancel" => fx_response(202, None),
+                "messages" => fx_response(202, Some(&fx_sent())),
+                "cancel" => fx_response(202, None),
                 "retry" => fx_response(
                     202,
                     Some(&serde_json::json!({
@@ -4366,16 +4358,12 @@ async fn task_prefix_routes_all_commands() {
                 "--text",
                 "line one\nline two /approve",
             ],
-            requests: vec![
-                (
-                    "POST",
-                    t("/messages"),
-                    r#"{"text":"line one\nline two /approve"}"#,
-                ),
-                // `send` reads the task afterwards to report where it is.
-                ("GET", t(""), ""),
-            ],
-            stdout: None,
+            requests: vec![(
+                "POST",
+                t("/messages"),
+                r#"{"text":"line one\nline two /approve"}"#,
+            )],
+            stdout: Some(fx_sent()),
             effect: Some("messages"),
         },
         Route {

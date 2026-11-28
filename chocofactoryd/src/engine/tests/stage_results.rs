@@ -58,7 +58,7 @@ pub(super) async fn gate_flow_from(yaml: &str, pool: SqlitePool, dir: TempDir) -
 }
 
 impl GateFlow {
-    pub(super) async fn reply(&self, text: &str) -> Result<(), SendMessageOrResumeError> {
+    pub(super) async fn reply(&self, text: &str) -> Result<SendOutcome, SendMessageOrResumeError> {
         self.engine
             .send_message_or_resume(&self.task_id, text)
             .await
@@ -189,6 +189,9 @@ async fn a_refused_or_discarded_outcome_records_nothing() {
         matches!(err, SendMessageOrResumeError::ReplyNeedsMarker { .. }),
         "{err:?}"
     );
+    // The accepted reply was kept whole, markers included; this one not at all.
+    assert_eq!(operator_texts(&f.pool, &f.task_id).await, ["note\n/again"]);
+    assert_eq!(human_messages(&f.pool, &f.task_id).await.len(), 1);
     // An outcome the stage has no edge for.
     let err = f
         .engine
@@ -205,7 +208,6 @@ async fn a_refused_or_discarded_outcome_records_nothing() {
             "again",
             Some("escalated"),
             Some(json!("late")),
-            false,
         )
         .await
         .unwrap_err();
@@ -214,7 +216,7 @@ async fn a_refused_or_discarded_outcome_records_nothing() {
     f.engine.cancel_task(&f.task_id, false).await.unwrap();
     let err = f
         .engine
-        .advance_from_stage(&f.task_id, &f.def, "again", Some("gate"), None, false)
+        .advance_from_stage(&f.task_id, &f.def, "again", Some("gate"), None)
         .await
         .unwrap_err();
     assert!(matches!(err, EngineError::TaskCancelled(_)), "{err:?}");
@@ -897,10 +899,10 @@ async fn a_destination_that_fails_to_start_keeps_the_one_committed_result_throug
         .send_message_or_resume(&task_id, "please redo\n/changes")
         .await
         .unwrap_err();
-    assert!(
-        matches!(err, SendMessageOrResumeError::Advance(_)),
-        "{err:?}"
-    );
+    let SendMessageOrResumeError::AfterCommit { recorded, .. } = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(recorded.action, SendAction::GateAnswer);
 
     let committed = stage_results(&pool, &task_id).await;
     assert_eq!(committed.len(), 2, "{committed:?}");
@@ -930,6 +932,12 @@ async fn a_destination_that_fails_to_start_keeps_the_one_committed_result_throug
         .collect();
     assert_eq!(review_departures.len(), 1);
     assert_eq!(review_departures[0].id, committed[1].id);
+    let kept = operator::history(&state_of(&pool, &task_id).await.payload).unwrap();
+    assert_eq!([&kept[0].id], [&recorded.message_id]);
+    assert_eq!(
+        (kept.len(), human_messages(&pool, &task_id).await.len()),
+        (1, 1)
+    );
     // The next departure (draft finishing again) chains to it.
     assert_eq!(
         result_of(&after[2]).previous_result_id.as_deref(),
@@ -970,7 +978,7 @@ async fn held_loop() -> HeldLoop {
 
 impl HeldLoop {
     /// Everything a departure could have changed, as another process sees it.
-    async fn seen_by_another_process(&self) -> (WorkflowState, Vec<Event>, usize) {
+    async fn seen_by_another_process(&self) -> (WorkflowState, Vec<Event>, usize, Vec<Value>) {
         let observer = self.barrier.observer().await;
         let seen = (
             state_of(&observer, &self.task_id).await,
@@ -978,6 +986,7 @@ impl HeldLoop {
             runs_for_stage(&observer, &self.task_id, "draft")
                 .await
                 .len(),
+            human_messages(&observer, &self.task_id).await,
         );
         observer.close().await;
         seen
@@ -1031,6 +1040,7 @@ async fn a_departure_whose_commit_fails_leaves_the_old_state_and_starts_nothing(
         results[1].payload["previous_result_id"],
         json!(before.1[0].id)
     );
+    assert_eq!(operator_texts(&f.pool, &f.task_id).await.len(), 1);
 }
 
 #[tokio::test]
@@ -1075,6 +1085,52 @@ async fn a_departure_cancelled_inside_its_transaction_leaves_nothing_and_can_be_
             .count(),
         1
     );
+    assert_eq!(operator_texts(&f.pool, &f.task_id).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_send_that_fails_a_write_or_is_dropped_before_its_commit_keeps_no_half() {
+    let f = held_loop().await;
+    let send = || {
+        f.engine
+            .send_message_or_resume(&f.task_id, "redo\n/changes")
+    };
+    let before = f.seen_by_another_process().await;
+    // At the open gate: an answer. Then on the stuck task: context only.
+    for (stuck, writes) in [
+        (false, vec![AUDIT_WRITE, STATE_WRITE, RESULT_WRITE]),
+        (true, vec![AUDIT_WRITE, STATE_WRITE]),
+    ] {
+        for (n, write) in writes.into_iter().enumerate() {
+            // Never reuse a name: another pooled connection may still see it.
+            let name = format!("no_{stuck}_{n}");
+            if stuck {
+                tasks::mark_stuck(&f.pool, &f.task_id, "x").await.unwrap();
+            }
+            sql(&f.pool, rejecting(&name, write)).await;
+            send().await.unwrap_err();
+            assert_eq!(f.seen_by_another_process().await, before, "{write}");
+            sql(&f.pool, format!("DROP TRIGGER {name}")).await;
+            if !stuck {
+                let retried = f.engine.retry_task(&f.task_id, RetryMode::Auto).await;
+                retried.unwrap();
+            }
+        }
+    }
+    crate::test_support::fail_commit_of(&f.pool, "human_message").await;
+    send().await.unwrap_err();
+    assert_eq!(f.seen_by_another_process().await, before, "COMMIT");
+    crate::test_support::stop_failing_commits(&f.pool).await;
+    f.barrier.arm_on(&f.pool, "human_message").await;
+    tokio::select! {
+        sent = send() => panic!("not held: {sent:?}"),
+        () = f.barrier.reached() => {}
+    }
+    f.barrier.release(&f.pool).await;
+    assert_eq!(f.seen_by_another_process().await, before, "dropped");
+    // The lock and the connection are free again.
+    send().await.unwrap();
+    assert_eq!(operator_texts(&f.pool, &f.task_id).await.len(), 1);
 }
 
 /// A task that reaches a terminal stage keeps its one result even when

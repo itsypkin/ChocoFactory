@@ -5,7 +5,7 @@
 
 use chocofactory_core::models::{
     Event, EventType, PauseOutcome, Project, QueuedTurn, ResumeOutcome, RetryOutcome, ReviewRef,
-    Task, TaskSummary,
+    SendAction, SendOutcome, Task, TaskSummary,
 };
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -328,6 +328,35 @@ fn queued_line(turn: &Value) -> String {
         .map(|at| format!(", since {}", at.with_timezone(&Utc).format("%H:%M UTC")))
         .unwrap_or_default();
     format!("{head}, {position} in line for {waits_for}{since}")
+}
+
+/// The human line for `task send`: what the daemon says it did, and nothing
+/// it can't know. No line claims a model received or read the message.
+pub fn sent(task_id: &str, outcome: &SendOutcome) -> String {
+    match outcome.action {
+        SendAction::Recorded => {
+            "Message recorded for subsequent turns; task state unchanged.".to_string()
+        }
+        SendAction::GateAnswer => {
+            let mut text =
+                "Gate answer recorded and retained as context for subsequent turns.".to_string();
+            if outcome.held {
+                text.push_str(&format!(
+                    " The task is paused, so the next stage is held: it starts when you run \
+                     `choco task resume {task_id}`."
+                ));
+            } else {
+                text.push_str(&format!(
+                    " See `choco task status {task_id}` for where it went."
+                ));
+            }
+            text
+        }
+        SendAction::ChatHandoff => format!(
+            "Message recorded and handed to the chat session. That is no receipt from the model; \
+             see `choco task events {task_id}` for any reply."
+        ),
+    }
 }
 
 /// Says which of the two things `task retry` did (#92). Named in the first

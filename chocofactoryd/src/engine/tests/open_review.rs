@@ -853,7 +853,6 @@ stages:
             "done",
             Some("publish"),
             Some(valid_late_capture()),
-            false,
         )
         .await;
     assert!(

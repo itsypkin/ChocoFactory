@@ -1088,7 +1088,12 @@ async fn fake_server(state: Fake) -> String {
             .push((id, body["text"].as_str().unwrap_or_default().to_string()));
         s.events.lock().unwrap().push("post");
         match &s.reply {
-            Reply::Accept => StatusCode::ACCEPTED.into_response(),
+            Reply::Accept => (
+                StatusCode::ACCEPTED,
+                axum::Json(json!({"action": "gate_answer",
+                "message_id": "m", "recorded_at": "2026-01-01T10:00:00Z", "held": false})),
+            )
+                .into_response(),
             Reply::Refuse(text) => {
                 (StatusCode::CONFLICT, axum::Json(json!({ "error": text }))).into_response()
             }
@@ -5936,8 +5941,8 @@ fn exit_report_lists_kept_and_unanswered_files() {
     assert_eq!(
         super::app::exit_report(&app),
         vec![
-            "unsent message for task aaaa1111: /tmp/one.md".to_string(),
-            "message for task bbbb2222 got no answer before exit (it may have been delivered): /tmp/two.md"
+            "kept message for task aaaa1111: /tmp/one.md".to_string(),
+            "message for task bbbb2222 got no answer before exit (it may have been recorded): /tmp/two.md"
                 .to_string(),
         ]
     );
@@ -6428,7 +6433,7 @@ fn files_in(dir: &std::path::Path) -> Vec<PathBuf> {
 #[tokio::test]
 async fn the_terminal_is_handed_over_and_restored_on_every_way_back() {
     let cases = [
-        ("ok", Scenario::new("text", Wait::Screen("sent to"))),
+        ("ok", Scenario::new("text", Wait::Screen("gate answer for"))),
         (
             "ws",
             Scenario::new("empty", Wait::Screen("the message was empty")),
@@ -6509,7 +6514,7 @@ async fn a_failed_send_keeps_the_text_and_says_where() {
     let path = o.path();
     assert!(
         o.screen.contains(
-            "send timed out: the daemon may still have taken it (check the task's events)"
+            "send timed out: the daemon may have recorded it (check the task's events before sending again)"
         ),
         "{}",
         o.screen
@@ -6523,7 +6528,7 @@ async fn a_failed_send_keeps_the_text_and_says_where() {
 
 #[tokio::test]
 async fn a_sent_message_removes_its_file_and_refreshes() {
-    // `Msg::Sent` draws "sent to <id>" and only then spawns the refresh, so
+    // `Msg::Sent` draws the send's result and only then spawns the refresh, so
     // wait for the refresh itself: a `list` after the first `post`. The
     // poll interval is set past the scenario's timeout so that `list` can
     // only be that refresh, not a periodic poll.
@@ -6550,7 +6555,7 @@ async fn a_sent_message_removes_its_file_and_refreshes() {
 
 #[tokio::test]
 async fn ctrl_c_while_the_editor_runs_does_not_stop_the_dashboard() {
-    let mut sc = Scenario::new("ctrlc", Wait::Screen("sent to aaaa1111"));
+    let mut sc = Scenario::new("ctrlc", Wait::Screen("gate answer for aaaa1111 recorded"));
     sc.extra = std::process::id().to_string();
     let o = scenario("ctrlc", sc).await;
     o.result.clone().unwrap();
@@ -6828,7 +6833,11 @@ async fn quitting_with_a_send_in_flight_keeps_its_file_and_lists_it() {
 #[tokio::test]
 async fn a_terminal_that_ignores_the_cursor_query_is_still_taken_back() {
     // `scenario` draws to a backend whose cursor query always fails.
-    let o = scenario("nocursor", Scenario::new("text", Wait::Screen("sent to"))).await;
+    let o = scenario(
+        "nocursor",
+        Scenario::new("text", Wait::Screen("gate answer for")),
+    )
+    .await;
     o.result.clone().unwrap();
     assert_eq!(o.posts().len(), 1);
 }

@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use crate::proc_table::{self, Identity, OwnershipInput, ProcEntry, ProcReader};
 use crate::shell::GroupKill;
 
-use chocofactory_core::models::{EventType, SessionCleanup, SessionEndReason, SessionStatus};
+use chocofactory_core::models::{
+    EventType, Session, SessionCleanup, SessionEndReason, SessionStatus,
+};
 use chrono::Utc;
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -570,14 +572,37 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Sends a message to `session_id`. If the run has a live subprocess
-    /// in memory, forwards straight to its stdin. Otherwise resumes a
-    /// fresh process from the persisted `adapter_session_id` (§4.1 step 3) and
-    /// flips the run back to `active`.
+    /// Whether [`Self::relay_message`] has anything to hand a message to: a
+    /// slot in memory, or a recorded session that can still be resumed.
+    pub async fn can_receive(&self, session: &Session) -> bool {
+        if self.sessions.lock().await.contains_key(&session.id) {
+            return true;
+        }
+        session.adapter_session_id.is_some() && session.status != SessionStatus::Exited
+    }
+
+    /// [`Self::relay_message`] with the same input whether the process is live
+    /// or has to be resumed.
     pub async fn send_message(
         self: &Arc<Self>,
         session_id: &str,
         text: &str,
+        cfg: &RoleConfig,
+    ) -> Result<(), SessionError> {
+        self.relay_message(session_id, text, text, cfg).await
+    }
+
+    /// Sends a message to `session_id`. If the run has a live subprocess
+    /// in memory, forwards `live_text` straight to its stdin. Otherwise resumes
+    /// a fresh process from the persisted `adapter_session_id` (§4.1 step 3)
+    /// with `resume_input`, and flips the run back to `active`. Which of the
+    /// two applies is decided here, so a process the idle reaper closes a
+    /// moment earlier still gets the resume input.
+    pub async fn relay_message(
+        self: &Arc<Self>,
+        session_id: &str,
+        live_text: &str,
+        resume_input: &str,
         cfg: &RoleConfig,
     ) -> Result<(), SessionError> {
         {
@@ -587,7 +612,7 @@ impl SessionManager {
                     *session.signals.last_activity.lock().await = session.signals.clock.now();
                     session
                         .cmd_tx
-                        .send(Command::Send(text.to_string()))
+                        .send(Command::Send(live_text.to_string()))
                         .map_err(|_| SessionError::UnknownSession)?;
                     return Ok(());
                 }
@@ -631,7 +656,7 @@ impl SessionManager {
         // process and corrupt this map (§ review on PR #28).
         self.reserve(session_id).await?;
 
-        let handle = match adapter.resume(&adapter_session_id, text, cfg) {
+        let handle = match adapter.resume(&adapter_session_id, resume_input, cfg) {
             Ok(handle) => handle,
             Err(err) => {
                 self.sessions.lock().await.remove(session_id);
@@ -655,9 +680,9 @@ impl SessionManager {
         }
         tracing::info!(session_id, "session resumed");
         // Only reachable for an open-ended stage: `send_message_or_resume`
-        // routes a single-shot `agent_turn` elsewhere before this can ever
-        // be called (`engine.rs`'s `stage_def.on.is_empty()` check), so a
-        // resumed session is always standing-open (chat-shaped).
+        // only records a message sent at a single-shot `agent_turn`
+        // (the `stage_def.on.is_empty()` check), so a resumed session is
+        // always standing-open (chat-shaped).
         self.spawn_drain(session_id.to_string(), handle, SessionKind::Standing)
             .await;
         Ok(())

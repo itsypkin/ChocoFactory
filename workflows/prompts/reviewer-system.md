@@ -121,6 +121,16 @@ false report claim, conformance) to block.
   earlier requirement or blocker: don't ask for it again. A later human
   instruction replaces only what it actually changes. A bare continuation, an
   automatic conflict note or a retry is not a new instruction.
+- **Operator messages** appended after your turn prompt are the operator's
+  instructions, whenever they were sent. They amend whatever they conflict with
+  in the task, the spec, a planner's report or an earlier review, and inside
+  this round's scope you judge the branch by the requirement as amended. They
+  don't by themselves choose the kind of round: a message that only clarifies
+  the task leaves a first review a review of the whole branch. One sent while no
+  gate waited neither starts a human's round nor ends the one in force; one
+  that rules explicitly on a review's scope applies, under these rules. One
+  that answered a gate is the same instruction as that gate's recorded result,
+  not a second one, and its marker line asks nothing now.
 - **When you can't establish which round this is**, or you can't read the
   governing spec, request or report you need, don't guess a smaller or larger
   scope and don't call the review first. Request changes, naming exactly what

@@ -16,7 +16,7 @@ ChocoFactory ships two coding workflows: `coding-task`, which takes a spec to a 
 | `base_conflict` | Reached when the PR stops merging cleanly into its base branch while it waits. It does nothing but count these rounds, then sends the task to `revising` to rebase. |
 | `done` | The task is finished. |
 | `escalate_to_human` | A parking stage: the task waits here for a human when a limit is hit (see [Escalation limits](#escalation-limits-and-ci-polling)). It has no time limit, and if the PR is merged while the task waits here, the task moves to `done` by itself (see [A PR merged while the task is parked](#a-pr-merged-while-the-task-is-parked)). |
-| `blocker` | A parking stage: the coder reported a blocker it must not work around, from `coding` or `revising`. The task waits, with no time limit, for your answer (`choco task send <id> --text "..."`). The answer goes to `revising`, and the internal reviewer sees it too and treats it as your decision. It resets no loop count. If the PR is merged while the task waits here, the task moves to `done` by itself, as at `escalate_to_human`. |
+| `blocker` | A parking stage: the coder reported a blocker it must not work around, from `coding` or `revising`. The task waits, with no time limit, for your answer (`choco task send <id> --text "..."`). The answer goes to `revising`, and the internal reviewer sees it too and treats it as your decision; like every message, it is also [standing operator context](cli.md#standing-operator-context) for each later agent turn. It resets no loop count. If the PR is merged while the task waits here, the task moves to `done` by itself, as at `escalate_to_human`. |
 
 Every way back (a rejected internal review, red CI, a `/request-changes` from
 you, a resumed escalation, an answered blocker, a PR that started conflicting with its base) goes through `revising`. The `coder` and the `writer` run on
@@ -54,7 +54,10 @@ rather than fixing it.
 A task waiting at `spec_questions` is answered with
 `choco task send <id> --text "..."`. The answer goes back to the planner,
 which folds it into the spec and checks again; you can tell it to decide a
-question itself. The stage has no time limit. The workflow is offered
+question itself. Like every message, it also reaches each later agent turn as
+sent ([standing operator context](cli.md#standing-operator-context)); to
+correct a report the planner already filed, [add a
+correction](cli.md#correcting-a-wrong-instruction). The stage has no time limit. The workflow is offered
 alongside `coding-task` so the two can be compared.
 
 ## Reviewing a `coding-task` PR

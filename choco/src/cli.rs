@@ -85,8 +85,8 @@ pub struct Cli {
 
     /// Print machine-readable output instead of a human-readable summary:
     /// one JSON value per command, or one JSON object per line for
-    /// `task status --until/--live`. `task send` and `task cancel` print
-    /// nothing at all; `server start|stop|restart` and `update` (without
+    /// `task status --until/--live`. `task cancel` prints nothing at all;
+    /// `server start|stop|restart` and `update` (without
     /// `--check`) print nothing on stdout, and their messages go to stderr.
     /// `update --check` prints `{"current","latest","update_available"}`. `choco` is meant to
     /// be both human-scriptable and agent-callable (design Q12) — this is
@@ -326,7 +326,17 @@ pub enum TaskCmd {
         #[arg(long, value_parser = parse_duration_arg, requires = "watching")]
         timeout: Option<DurationArg>,
     },
-    /// Send a message into a task's active session (or resume a human_gate).
+    /// Send an unfinished task a message: it is kept as standing context that
+    /// every later agent turn is launched with.
+    ///
+    /// At a human gate (unless the task is stuck) it is also the gate's
+    /// answer, so the gate's verdict markers apply. At the chat stage of an
+    /// open task it is also relayed into the chat session, when there is one
+    /// that can take it. Anywhere else — an agent, shell, poll or parallel
+    /// stage, a queued turn, a pausing, paused or stuck task — it is only
+    /// recorded: nothing is started, resumed, retried or interrupted, and a
+    /// turn already running doesn't see it. A closed or cancelled task
+    /// refuses it. No answer is proof a model read the message.
     Send {
         /// Task id: the full id, or a unique prefix of at least 8 characters
         /// (case-sensitive; an ambiguous prefix lists its matches and does nothing).
