@@ -663,7 +663,7 @@ impl WorkflowEngine {
         // (session_meta, the reply) at any point, on any thread, so
         // recording first is what guarantees this event always sorts
         // ahead of anything the session produces, regardless of
-        // scheduling (see `send_message`'s identical reasoning). Only
+        // scheduling (see `relay_chat_locked`'s identical reasoning). Only
         // when `prompt` came from human-typed `input`, not a
         // `prompt_file` — a template-rendered system prompt (a
         // coder/reviewer turn's own instructions, say) isn't something a

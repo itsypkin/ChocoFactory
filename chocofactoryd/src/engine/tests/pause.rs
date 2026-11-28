@@ -573,20 +573,12 @@ async fn task_in(q: &Q, status: &str) -> Task {
 }
 
 #[tokio::test]
-async fn send_and_retry_are_refused_on_a_pausing_or_paused_task_and_name_resume() {
+async fn a_pausing_or_paused_task_records_a_send_and_refuses_retry_naming_resume() {
     let q = Q::new(None).await;
     for status in ["pausing", "paused"] {
         let t = task_in(&q, status).await;
-        let err = q.engine.send_message(&t.id, "hello").await.unwrap_err();
-        assert!(
-            matches!(&err, SendMessageError::TaskPaused { status: s, .. } if s == status),
-            "{err:?}"
-        );
-        assert!(
-            err.to_string()
-                .contains(&format!("choco task resume {}", t.id)),
-            "{err}"
-        );
+        let sent = q.engine.send_message_or_resume(&t.id, "hello").await;
+        assert_eq!(sent.unwrap().action, SendAction::Recorded, "{status}");
         let err = q
             .engine
             .retry_task(&t.id, RetryMode::Auto)

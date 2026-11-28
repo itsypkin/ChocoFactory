@@ -2843,12 +2843,6 @@ async fn a_message_to_a_group_is_only_recorded() {
         }
     };
     let before = counts(&g).await;
-    let err = g.engine.send_message(&g.task_id, "hi").await.unwrap_err();
-    assert!(
-        matches!(&err, SendMessageError::StageNotOpenEnded(s) if s == "panel"),
-        "{err:?}"
-    );
-    assert_eq!(counts(&g).await, before, "the chat primitive refuses");
     let sent = g.engine.send_message_or_resume(&g.task_id, "hi").await;
     sent.unwrap();
     assert_eq!(counts(&g).await, (before.0 + 1, before.1));

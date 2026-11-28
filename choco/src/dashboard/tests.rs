@@ -11,7 +11,9 @@ use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use chocofactory_core::models::{Project, RetryOutcome, ReviewRef, Task, TaskSummary, UsageTotal};
+use chocofactory_core::models::{
+    Project, RetryOutcome, ReviewRef, SendAction, SendOutcome, Task, TaskSummary, UsageTotal,
+};
 use chocofactory_test_support::{LOAD_ALLOWANCE, wait_until, wait_until_blocking};
 use chrono::{DateTime, TimeZone, Utc};
 use ratatui::Terminal;
@@ -1003,6 +1005,8 @@ enum Reply {
     #[default]
     Accept,
     Refuse(String),
+    /// Fails with this body.
+    Fail(Value),
     Hang,
 }
 
@@ -1097,6 +1101,7 @@ async fn fake_server(state: Fake) -> String {
             Reply::Refuse(text) => {
                 (StatusCode::CONFLICT, axum::Json(json!({ "error": text }))).into_response()
             }
+            Reply::Fail(body) => (StatusCode::CONFLICT, axum::Json(body.clone())).into_response(),
             Reply::Hang => std::future::pending().await,
         }
     }
@@ -6524,6 +6529,65 @@ async fn a_failed_send_keeps_the_text_and_says_where() {
             .contains(&format!("; your text is in {}", path.display()))
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), " x \n");
+}
+
+/// Through the real client: a send that failed after the daemon recorded it
+/// says it was recorded, keeps the text, and is not called a failed send.
+#[tokio::test]
+async fn a_send_recorded_before_it_failed_is_reported_as_recorded() {
+    let mut sc = Scenario::new("text", Wait::Screen("your text is in"));
+    sc.reply = Reply::Fail(json!({"error": "gone", "recorded": {"action": "recorded",
+        "message_id": "m-9", "recorded_at": "2026-01-01T10:00:00Z", "held": false}}));
+    let o = scenario("recorded-failure", sc).await;
+    for words in ["message m-9 was recorded", "the chat handoff failed: gone"] {
+        assert!(o.screen.contains(words), "{}", o.screen);
+    }
+    assert!(!o.screen.contains("send failed"), "{}", o.screen);
+    assert_eq!(std::fs::read_to_string(o.path()).unwrap(), " x \n");
+    assert_eq!(o.app.kept_messages.len(), 1);
+}
+
+#[test]
+fn an_accepted_sends_status_says_what_the_daemon_did() {
+    for (action, held, says) in [
+        (
+            SendAction::Recorded,
+            false,
+            "recorded for later turns of aaaa1111; its state is unchanged",
+        ),
+        (
+            SendAction::GateAnswer,
+            true,
+            "gate answer for aaaa1111 recorded; the next stage is held until resume",
+        ),
+        (
+            SendAction::GateAnswer,
+            false,
+            "gate answer for aaaa1111 recorded",
+        ),
+        (
+            SendAction::ChatHandoff,
+            false,
+            "recorded and handed to the chat of aaaa1111",
+        ),
+    ] {
+        let mut app = two_tasks();
+        let outcome = SendOutcome {
+            action,
+            message_id: "m-1".into(),
+            recorded_at: Utc::now(),
+            held,
+        };
+        update(
+            &mut app,
+            Msg::Sent {
+                id: "aaaa1111-0".into(),
+                path: "/tmp/one.md".into(),
+                result: Ok(outcome),
+            },
+        );
+        assert_eq!(app.status.as_ref().unwrap().text, says);
+    }
 }
 
 #[tokio::test]

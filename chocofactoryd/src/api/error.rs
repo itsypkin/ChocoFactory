@@ -166,22 +166,12 @@ impl From<SendMessageOrResumeError> for ApiError {
             SendMessageOrResumeError::Advance(engine_err) if engine_err.is_benign_resume_race() => {
                 ApiError::Conflict(err.to_string())
             }
-            // Same conflict reached through the `agent_turn` branch, where
-            // `send_message` re-checks the status under the per-task lock.
-            SendMessageOrResumeError::SendMessage(
-                SendMessageError::TaskCancelled
-                | SendMessageError::TaskStuck { .. }
-                | SendMessageError::TaskPaused { .. },
-            ) => ApiError::Conflict(err.to_string()),
             // This task's recorded workflow file (issue #88) is gone — a
             // conflict with the task's own state (someone deleted the file
             // out from under it), not a request the caller could have made
             // differently and not a server fault.
             SendMessageOrResumeError::MissingWorkflowFile(_)
             | SendMessageOrResumeError::BuiltinWorkflowGone(_)
-            | SendMessageOrResumeError::SendMessage(
-                SendMessageError::MissingWorkflowFile(_) | SendMessageError::BuiltinWorkflowGone(_),
-            )
             // The session was recorded on a CLI this daemon no longer has.
             | SendMessageOrResumeError::SendMessage(SendMessageError::Session(
                 SessionError::UnknownCli(_) | SessionError::RoleRejected(_),

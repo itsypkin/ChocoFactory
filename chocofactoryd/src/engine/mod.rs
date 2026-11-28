@@ -121,7 +121,6 @@ struct StageEntry<'a> {
 type DetachedRunners =
     HashMap<String, HashMap<u64, (runners::DetachedKind, Option<JoinHandle<()>>)>>;
 
-/// `1st`, `2nd`, `3rd`, `4th`: a place in line, for messages.
 /// A departure that committed.
 struct Departed {
     next_stage: String,
@@ -132,6 +131,7 @@ struct Departed {
     entered: Result<(), EngineError>,
 }
 
+/// `1st`, `2nd`, `3rd`, `4th`: a place in line, for messages.
 fn ordinal_suffix(n: u32) -> String {
     let suffix = match (n % 100, n % 10) {
         (11..=13, _) => "th",
@@ -809,61 +809,17 @@ impl From<sqlx::Error> for CreateTaskError {
     }
 }
 
+/// What can go wrong at a standing chat stage, between a message being
+/// accepted there and the session taking it.
 #[derive(Debug)]
 pub enum SendMessageError {
-    NoSuchTask,
-    NoWorkflowState,
-    UnknownStage(String),
     UnknownRole {
         stage: String,
         role: String,
     },
-    /// The task's current stage isn't a standing-open `agent_turn` (empty
-    /// `on:`) — it's either a different kind, or an `agent_turn` that
-    /// *can* transition. Only the chat primitive, `send_message`, reports
-    /// this; `send_message_or_resume` answers a gate or records the message
-    /// instead — see P1-8 LLD §4.3 for why the primitive's boundary is hard.
-    StageNotOpenEnded(String),
-    /// The stage is open-ended, but no `session` has ever been recorded
-    /// for it (e.g. `create_task`'s `start_task` failed before spawning
-    /// one).
-    NoOpenRun(String),
-    /// The task was cancelled (#69). Detected under the per-task lock, so it
-    /// cannot be raced by a concurrent `cancel_task`.
-    TaskCancelled,
-    /// The task is `stuck` (X-4, issue #61) — detected under the per-task
-    /// lock, the same way `TaskCancelled` is. Carries the task's own `id`
-    /// (so the hint below can name it), its `stuck_reason`, and
-    /// `can_retry` — whether the task even has a `workflow_state` row for
-    /// `retry_task` to re-enter. A task marked stuck before one was ever
-    /// created (`create_task`'s `start_task` failing before
-    /// `workflow_state::create` runs) can only ever be cancelled; pointing
-    /// its operator at `task retry` would just trade one 409 for another.
-    TaskStuck {
-        task_id: String,
-        reason: String,
-        can_retry: bool,
-    },
-    /// The task is `pausing` or `paused` (#295): its chat takes no live
-    /// message until `choco task resume`. `send_message_or_resume` never
-    /// reaches this: it records the message instead. Carries the task's id
-    /// and status.
-    TaskPaused {
-        task_id: String,
-        status: String,
-    },
-    Resolve(ResolveError),
-    WorkflowDef(WorkflowDefError),
-    /// This task's recorded `workflow_path` (issue #88) names a file that no
-    /// longer exists. Deliberately not a fallback to a fresh name lookup —
-    /// see `LoadTaskWorkflowError::MissingFile`.
-    MissingWorkflowFile(PathBuf),
-    /// The task's built-in workflow is not part of this daemon version.
-    BuiltinWorkflowGone(String),
     RoleConfig(RoleConfigError),
     GlobalConfig(GlobalConfigError),
     Session(SessionError),
-    Db(sqlx::Error),
     /// The message could not be committed as operator context, so it was not
     /// relayed.
     NotRecorded(Box<EngineError>),
@@ -880,62 +836,13 @@ pub enum SendMessageError {
 impl fmt::Display for SendMessageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SendMessageError::NoSuchTask => write!(f, "no such task"),
-            SendMessageError::NoWorkflowState => write!(f, "task has no workflow_state row"),
-            SendMessageError::UnknownStage(stage) => {
-                write!(f, "workflow_state references unknown stage '{stage}'")
-            }
             SendMessageError::UnknownRole { stage, role } => write!(
                 f,
                 "stage '{stage}' is an agent_turn with unknown role '{role}'"
             ),
-            SendMessageError::StageNotOpenEnded(stage) => write!(
-                f,
-                "stage '{stage}' can transition to another stage, so it cannot accept a relayed message here"
-            ),
-            SendMessageError::NoOpenRun(stage) => {
-                write!(f, "stage '{stage}' has no session recorded for it yet")
-            }
-            SendMessageError::TaskCancelled => {
-                write!(f, "task was cancelled and accepts no further messages")
-            }
-            SendMessageError::TaskStuck {
-                task_id,
-                reason,
-                can_retry,
-            } => {
-                if *can_retry {
-                    write!(
-                        f,
-                        "task is stuck: {reason}; run 'choco task retry {task_id}'"
-                    )
-                } else {
-                    write!(
-                        f,
-                        "task is stuck: {reason}; run 'choco task cancel {task_id}'"
-                    )
-                }
-            }
-            SendMessageError::TaskPaused { task_id, status } => write!(
-                f,
-                "task is {status}, so its chat takes no live message until 'choco task resume \
-                 {task_id}'. Nothing was sent."
-            ),
-            SendMessageError::Resolve(err) => write!(f, "{err}"),
-            SendMessageError::WorkflowDef(err) => write!(f, "{err}"),
-            SendMessageError::MissingWorkflowFile(path) => write!(
-                f,
-                "this task's recorded workflow file is missing: {}",
-                path.display()
-            ),
-            SendMessageError::BuiltinWorkflowGone(name) => write!(
-                f,
-                "the built-in workflow '{name}' is not part of this version of chocofactoryd"
-            ),
             SendMessageError::RoleConfig(err) => write!(f, "{err}"),
             SendMessageError::GlobalConfig(err) => write!(f, "{err}"),
             SendMessageError::Session(err) => write!(f, "{err}"),
-            SendMessageError::Db(err) => write!(f, "{err}"),
             SendMessageError::NotRecorded(err) => {
                 write!(f, "{err}; nothing was recorded or sent")
             }
@@ -949,26 +856,9 @@ impl fmt::Display for SendMessageError {
 
 impl std::error::Error for SendMessageError {}
 
-impl From<sqlx::Error> for SendMessageError {
-    fn from(err: sqlx::Error) -> Self {
-        SendMessageError::Db(err)
-    }
-}
-
 impl From<WorkingDirError> for SendMessageError {
     fn from(err: WorkingDirError) -> Self {
         SendMessageError::Worktree(err)
-    }
-}
-
-impl From<LoadTaskWorkflowError> for SendMessageError {
-    fn from(err: LoadTaskWorkflowError) -> Self {
-        match err {
-            LoadTaskWorkflowError::Resolve(err) => SendMessageError::Resolve(err),
-            LoadTaskWorkflowError::WorkflowDef(err) => SendMessageError::WorkflowDef(err),
-            LoadTaskWorkflowError::MissingFile(path) => SendMessageError::MissingWorkflowFile(path),
-            LoadTaskWorkflowError::BuiltinGone(name) => SendMessageError::BuiltinWorkflowGone(name),
-        }
     }
 }
 
@@ -1369,8 +1259,8 @@ impl From<sqlx::Error> for RetryTaskError {
 }
 
 /// Errors from [`WorkflowEngine::load_task_workflow`] (issue #88) — every
-/// place an *existing* task's workflow is reloaded (`send_message_locked`,
-/// `send_message_or_resume`, `retry_task_locked`) shares this, rather than
+/// place an *existing* task's workflow is reloaded (`send_message_or_resume`,
+/// `retry_task_locked`) shares this, rather than
 /// each re-resolving `task.workflow_def` by name the way `create_task` does.
 #[derive(Debug)]
 pub enum LoadTaskWorkflowError {
@@ -1569,8 +1459,8 @@ impl WorkflowEngine {
 
     /// Loads the workflow definition an *existing* task runs (issue #88) —
     /// the single place every reload of an already-created task's workflow
-    /// goes through (`send_message_locked`, `send_message_or_resume`,
-    /// `retry_task_locked`), so none of them re-resolve `task.workflow_def`
+    /// goes through (`send_message_or_resume`, `retry_task_locked`), so none
+    /// of them re-resolve `task.workflow_def`
     /// by name the way `create_task` does.
     ///
     /// `task.workflow_path` is *the* authority once it's set: this loads
@@ -2013,149 +1903,11 @@ impl WorkflowEngine {
         Ok(task)
     }
 
-    /// The chat primitive: feeds a follow-up human message into `task_id`'s
-    /// current stage, which must be a standing-open `agent_turn` (empty `on:`)
-    /// with a session. Anything else — a different kind, an `agent_turn` that
-    /// *can* transition, a cancelled, stuck or held task — is rejected. The
-    /// message is kept as operator context before it is relayed, as on every
-    /// path. `choco task send` goes through `send_message_or_resume`, which
-    /// accepts a message wherever the task is unfinished.
-    pub async fn send_message(
-        self: &Arc<Self>,
-        task_id: &str,
-        text: &str,
-    ) -> Result<(), SendMessageError> {
-        // Takes the same per-task lock `start_task`/`advance` use, so that
-        // *every* path which can establish an agent session for a task
-        // holds it (#69). This one is the odd one out historically: the
-        // others reach `SessionManager` through `enter_agent_turn` inside
-        // the lock, while this resumes a session directly without it.
-        //
-        // That mattered once `cancel_task` existed. Cancel holds this lock
-        // and then asks `SessionManager` to kill the task's run; if a
-        // resume could be mid-spawn at that moment, cancel would see
-        // `Establishing`, fail *after* having already marked the task
-        // cancelled, and leave a live agent attached to a task whose
-        // status now makes every retry a 409 — an agent nothing could ever
-        // kill. Holding the lock here makes that interleaving impossible
-        // rather than merely unlikely.
-        //
-        // `send_message_or_resume` takes this lock itself and shares
-        // `relay_chat_locked` with this function rather than calling it:
-        // `tokio::sync::Mutex` is not reentrant — see this module's header.
-        let lock = self.lock_for_task(task_id).await;
-        let result = {
-            let _guard = lock.lock().await;
-            self.send_message_locked(task_id, text).await
-        };
-        self.evict_task_lock_if_unshared(task_id, &lock).await;
-        result
-    }
-
-    /// The body of [`Self::send_message`], run under that function's
-    /// per-task lock. Split out so the guard's scope is a single
-    /// statement rather than the whole function.
-    async fn send_message_locked(
-        self: &Arc<Self>,
-        task_id: &str,
-        text: &str,
-    ) -> Result<(), SendMessageError> {
-        let task = tasks::get(&self.pool, task_id)
-            .await?
-            .ok_or(SendMessageError::NoSuchTask)?;
-
-        // Read under the lock (#69): for a chat task whose turn has
-        // finished, the run is `idle`, so `cancel_task` finds nothing to kill
-        // and only writes the status. A send that missed that write would
-        // resume a fresh subprocess for a cancelled task, one no later cancel
-        // could kill.
-        if task.status == TASK_STATUS_CANCELLED {
-            return Err(SendMessageError::TaskCancelled);
-        }
-        // Same reasoning as the cancelled check above, for the same reason
-        // (X-4, issue #61): a stuck task has no live session worth resuming
-        // a message into, and `choco task retry` is how it's expected to
-        // move again — unless it never reached a stage at all, in which
-        // case only `choco task cancel` can (see `TaskStuck::can_retry`).
-        if task.status == TASK_STATUS_STUCK {
-            // Best-effort, like the identical check in `create_task`: this
-            // only decides which hint the error carries, so a transient DB
-            // failure here must not turn an honest 409 into a 500 — the
-            // task genuinely is stuck either way. Defaults to `true` (the
-            // common case) rather than failing closed.
-            let can_retry = match workflow_state::get(&self.pool, task_id).await {
-                Ok(state) => state.is_some(),
-                Err(err) => {
-                    tracing::error!(
-                        task_id, %err,
-                        "failed to check for a workflow_state row while reporting a stuck \
-                         task; assuming it can be retried"
-                    );
-                    true
-                }
-            };
-            return Err(SendMessageError::TaskStuck {
-                task_id: task.id.clone(),
-                reason: task.stuck_reason.clone().unwrap_or_default(),
-                can_retry,
-            });
-        }
-
-        // A held chat takes no message until it is resumed (#295).
-        if is_pause_status(&task.status) {
-            return Err(SendMessageError::TaskPaused {
-                task_id: task.id.clone(),
-                status: task.status.clone(),
-            });
-        }
-
-        let definition = self.load_task_workflow(&task).await?;
-
-        let state = workflow_state::get(&self.pool, task_id)
-            .await?
-            .ok_or(SendMessageError::NoWorkflowState)?;
-        let current_stage = state.current_stage.clone();
-
-        let stage_def = definition
-            .stages
-            .get(&current_stage)
-            .ok_or_else(|| SendMessageError::UnknownStage(current_stage.clone()))?;
-
-        let StageKind::AgentTurn { role, .. } = &stage_def.kind else {
-            return Err(SendMessageError::StageNotOpenEnded(current_stage));
-        };
-        if !stage_def.on.is_empty() {
-            return Err(SendMessageError::StageNotOpenEnded(current_stage));
-        }
-
-        // Same defensive check as `enter_agent_turn`'s: the loader rejects
-        // an agent_turn stage with an unknown role, but `roles`/`stages`
-        // are `pub` fields with no private-construction guard, so a
-        // definition built by hand could still reach here unvalidated
-        // (§ review on PR #35).
-        let role_def = definition
-            .roles
-            .get(role)
-            .ok_or_else(|| SendMessageError::UnknownRole {
-                stage: current_stage.clone(),
-                role: role.clone(),
-            })?;
-
-        let session = sessions::get_current_for_stage(&self.pool, task_id, &current_stage)
-            .await?
-            .ok_or_else(|| SendMessageError::NoOpenRun(current_stage.clone()))?;
-
-        let (_, relayed) = self
-            .relay_chat_locked(&task, &definition, &state, role, role_def, &session, text)
-            .await?;
-        relayed.map_err(SendMessageError::Session)
-    }
-
-    /// The one chat path, under the task lock the caller holds: everything
-    /// that can fail before a handoff, then the message committed as operator
-    /// context, then the handoff. An outer `Err` recorded nothing and relayed
-    /// nothing. The inner result is the handoff's, with the record already
-    /// committed whatever it says.
+    /// A relay into a standing chat session, under the task lock the caller
+    /// holds: everything that can fail before a handoff, then the message
+    /// committed as operator context, then the handoff. An outer `Err`
+    /// recorded nothing and relayed nothing. The inner result is the
+    /// handoff's, with the record already committed whatever it says.
     #[allow(clippy::too_many_arguments)]
     async fn relay_chat_locked(
         self: &Arc<Self>,
@@ -2171,8 +1923,8 @@ impl WorkflowEngine {
             .load_global_config()
             .map_err(SendMessageError::GlobalConfig)?;
         let cwd = working_dir(task, definition)?;
-        // Both callers reach this only for a stage whose `on:` is empty, so it
-        // has no edges to route on and no outcomes to report.
+        // Reached only for a stage whose `on:` is empty, so it has no edges to
+        // route on and no outcomes to report.
         let resolved = role_config::resolve(
             role,
             role_def,
@@ -2269,6 +2021,14 @@ impl WorkflowEngine {
     ///   started, resumed, retried, released or interrupted.
     ///
     /// A closed or cancelled task refuses it.
+    ///
+    /// The lock is the one `start_task` and `advance` use, so *every* path
+    /// that can establish an agent session for a task holds it (#69). A
+    /// relay here can resume a session. `cancel_task` holds the lock and
+    /// then asks `SessionManager` to kill the task's run; a resume that was
+    /// mid-spawn at that moment would leave cancel seeing `Establishing`,
+    /// failing *after* it had marked the task cancelled, and leaving a live
+    /// agent that no later cancel could reach.
     pub async fn send_message_or_resume(
         self: &Arc<Self>,
         task_id: &str,
@@ -2427,7 +2187,7 @@ impl WorkflowEngine {
     ///    a retry starts clean.
     /// 2. `tasks.status` is written **second**, still inside the per-task
     ///    lock. Every guard that makes cancel stick — `advance_from_stage`,
-    ///    `send_message`, `run_watch` — reads that column, so it has
+    ///    `send_message_or_resume`, `run_watch` — reads that column, so it has
     ///    to land before this function releases the lock. Taking the same
     ///    lock `advance` takes means an in-flight transition either
     ///    completes entirely before this write or observes it; it cannot
@@ -2551,11 +2311,11 @@ impl WorkflowEngine {
             // neither see nor kill. It is unreachable from here, and
             // deliberately so: every path that establishes a session for a
             // task (`start_task`, `advance` → `enter_agent_turn`, and
-            // `send_message`) holds the same per-task lock this function
-            // holds, so no spawn for this task can be in flight right now.
+            // `send_message_or_resume`) holds the same per-task lock this
+            // function holds, so no spawn for this task can be in flight
+            // right now.
             //
-            // `send_message` only started taking that lock as part of this
-            // change, and this is why. Without it the interleaving was: a
+            // A send that resumed a session outside that lock would allow: a
             // resume reserves the slot, cancel marks the task `cancelled`
             // and then fails here — leaving a live agent attached to a task
             // whose status makes every retry a 409, so nothing could ever
@@ -4055,7 +3815,7 @@ impl WorkflowEngine {
 /// A task's working directory for its agent subprocess: `task.config.cwd`
 /// if set, else the daemon's own current directory, else (only if that
 /// fails too) an empty path. Shared by `enter_agent_turn` and
-/// `send_message` — both need the same task-wide (not per-role) value
+/// a chat relay — both need the same task-wide (not per-role) value
 /// alongside `role_config::resolve`'s per-role fields.
 fn task_cwd(task: &Task) -> PathBuf {
     task.config
@@ -4084,7 +3844,7 @@ fn task_repo(task: &Task) -> Option<PathBuf> {
 /// path and a project name before `worktree::ensure`/`worktree::
 /// worktree_path` can run. Both `EngineError` and `SendMessageError` wrap
 /// this the same way they already wrap `RoleConfigError`/`GlobalConfigError`,
-/// since both entry points (`start_task`, and `send_message`) hit the same
+/// since both entry points (`start_task`, and a chat relay) hit the same
 /// failure modes.
 #[derive(Debug)]
 pub enum WorkingDirError {

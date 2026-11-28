@@ -881,3 +881,51 @@ async fn a_rewind_cancelled_inside_its_transaction_leaves_the_gate_and_its_watch
         p.engine.abort_detached_runners(&p.task_id).await;
     }
 }
+
+#[tokio::test]
+async fn a_gate_answer_stops_the_watcher_only_once_it_has_committed() {
+    let (p, barrier) = reach_held(Source::ReviewGate).await;
+    let watching = |when: &str| {
+        assert_eq!(runner_slots(&p.engine, &p.task_id), 1, "{when}");
+        assert!(live_process_group(p.gate_pid).is_some(), "{when}");
+    };
+    let send = || p.engine.send_message_or_resume(&p.task_id, "redo");
+    barrier.arm_on(&p.pool, "human_message").await;
+    tokio::select! {
+        sent = send() => panic!("not held: {sent:?}"),
+        () = async { barrier.reached().await; watching("before the commit") } => {}
+    }
+    barrier.release(&p.pool).await;
+    watching("after the dropped answer");
+    send().await.unwrap();
+    wait_process_gone(p.gate_pid, "the answered gate's command").await;
+}
+
+/// Replacing a gate's watchers asks every one of them to stop before waiting
+/// for any, so a caller dropped during that wait leaves none running.
+#[tokio::test]
+async fn a_dropped_watcher_teardown_still_stops_every_watcher() {
+    let engine = engine_with_adapter(connect_in_memory().await.unwrap(), "unused");
+    let alive = Arc::new(());
+    for _ in 0..3 {
+        let held = Arc::clone(&alive);
+        let kind = runners::DetachedKind::Poll;
+        assert!(engine.spawn_registered_runner("t", kind, |_| async move {
+            let _held = held;
+            std::future::pending::<()>().await
+        }));
+    }
+    // Polled once, so it is waiting for the first watcher when dropped.
+    tokio::select! {
+        biased;
+        () = engine.abort_detached_runners("t") => panic!("it finished in one poll"),
+        () = std::future::ready(()) => {}
+    }
+    crate::test_support::wait_until("every watcher to be stopped", || async {
+        match Arc::strong_count(&alive) - 1 {
+            0 => Ok(()),
+            n => Err(format!("{n} still running")),
+        }
+    })
+    .await;
+}

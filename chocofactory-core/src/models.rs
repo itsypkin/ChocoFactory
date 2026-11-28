@@ -624,7 +624,7 @@ pub struct Session {
 #[serde(rename_all = "snake_case")]
 pub enum EventType {
     /// A human-sent message — the initial prompt a task was created with, a
-    /// `send_message` relay into an already-open `agent_turn` (P1-9), or a
+    /// `task send` relay into an already-open `agent_turn` (P1-9), or a
     /// human's reply resuming a `human_gate` (#59), or a `task send` kept
     /// only as operator context. The first two are session-scoped
     /// (`session_id` set); the others have no session to attribute them to,

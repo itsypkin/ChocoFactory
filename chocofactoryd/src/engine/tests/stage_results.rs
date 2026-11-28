@@ -1131,6 +1131,15 @@ async fn a_send_that_fails_a_write_or_is_dropped_before_its_commit_keeps_no_half
     // The lock and the connection are free again.
     send().await.unwrap();
     assert_eq!(operator_texts(&f.pool, &f.task_id).await.len(), 1);
+    // A failed rescue is reported beside the failure it followed.
+    sqlx::query("UPDATE tasks SET status = 'open'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sql(&f.pool, rejecting("no_write", AUDIT_WRITE)).await;
+    sql(&f.pool, rejecting("no_mark", "BEFORE UPDATE ON tasks")).await;
+    let err = send().await.unwrap_err().to_string();
+    assert!(err.contains("rejected") && err.contains("could not be marked stuck"));
 }
 
 /// A task that reaches a terminal stage keeps its one result even when

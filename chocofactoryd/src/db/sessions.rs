@@ -282,13 +282,13 @@ pub async fn list_for_task(pool: &SqlitePool, task_id: &str) -> Result<Vec<Sessi
 
 /// The most recent session recorded against `task_id` for `stage` — the
 /// session currently "open" for that stage, if any (P1-8 LLD §2.5,
-/// `WorkflowEngine::send_message`'s lookup). Primarily ordered by
+/// the lookup a chat relay uses). Primarily ordered by
 /// `started_at` (unlike `list_for_task`'s `BY id`, which has no temporal
 /// meaning — a random UUID); `id DESC` is only a deterministic tie-break
 /// for two rows whose timestamps happen to collide, not a claim that `id`
 /// carries ordering meaning of its own. For a stage like `chat.yaml`'s
-/// (never re-entered — see `role_config`/`send_message`'s `on: {}`
-/// requirement), there's only ever one row to find; both the ordering and
+/// (never re-entered — see `role_config`, and the `on: {}` a chat relay
+/// requires), there's only ever one row to find; both the ordering and
 /// the tie-break matter once workflows with re-entrant stages exist.
 pub async fn get_current_for_stage(
     pool: &SqlitePool,
@@ -385,7 +385,7 @@ pub async fn update_status(
 /// on the next message. A session that crashed before its first
 /// `SessionMeta` ever arrived has no `adapter_session_id` to resume from,
 /// so it's flipped straight to `exited` instead — landing it in `idle`
-/// would strand it in a state `send_message` can never recover from. Call
+/// would strand it in a state no later message can resume. Call
 /// once at startup before any `SessionManager` use.
 pub async fn recover_stale_active_sessions(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
     let idled = sqlx::query(
