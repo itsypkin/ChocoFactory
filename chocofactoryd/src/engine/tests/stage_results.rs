@@ -215,12 +215,12 @@ async fn a_refused_or_discarded_outcome_records_nothing() {
     let query = sqlx::query(set_payload).bind(damaged);
     query.execute(&f.pool).await.unwrap();
     let err = f.reply("note\n/again").await.unwrap_err().to_string();
+    let task = tasks::get(&f.pool, &f.task_id).await.unwrap().unwrap();
+    assert_eq!(task.status, "open", "{:?}", task.stuck_reason);
     assert!(
         err.contains("unreadable") && err.contains("nothing was recorded"),
         "{err}"
     );
-    let task = tasks::get(&f.pool, &f.task_id).await.unwrap().unwrap();
-    assert_eq!(task.status, "open", "{:?}", task.stuck_reason);
     let query = sqlx::query(set_payload).bind(payload);
     query.execute(&f.pool).await.unwrap();
     // An outcome the stage has no edge for.
