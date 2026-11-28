@@ -174,6 +174,21 @@ async fn a_self_loop_a_guard_redirect_and_a_terminal_arrival_each_record_the_act
     }
 }
 
+/// A gate answer's event says what the reply asked for, and why its capture
+/// is not what the gate declared.
+#[tokio::test]
+async fn a_gate_answers_event_carries_its_outcome_and_capture_note() {
+    let f = gate_flow().await;
+    // Longer than a capture may be; it is still kept and audited whole.
+    let long = "x".repeat(stage_capture::MAX_CAPTURE_BYTES + 1);
+    f.reply(&format!("{long}\n/approve")).await.unwrap();
+    let event = human_messages(&f.pool, &f.task_id).await.remove(0);
+    assert_eq!(event["outcome"], "approved", "{event}");
+    let note = event["note"].as_str().unwrap_or_default();
+    assert!(note.starts_with("output not captured"), "{note:?}");
+    assert!(operator_texts(&f.pool, &f.task_id).await[0].starts_with(&long));
+}
+
 #[tokio::test]
 async fn a_refused_or_discarded_outcome_records_nothing() {
     let f = gate_flow().await;

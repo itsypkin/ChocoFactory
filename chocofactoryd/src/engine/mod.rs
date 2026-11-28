@@ -915,8 +915,8 @@ pub enum SendMessageOrResumeError {
     /// The task's built-in workflow is not part of this daemon version.
     BuiltinWorkflowGone(String),
     Db(sqlx::Error),
-    /// The message could not be committed as operator context for a reason
-    /// other than the database refusing the write.
+    /// The message could not be committed as operator context: the history is
+    /// unreadable, or a write or the commit failed.
     NotRecorded(EngineError),
     SendMessage(SendMessageError),
     Advance(EngineError),
@@ -928,17 +928,6 @@ pub enum SendMessageOrResumeError {
     },
     /// A gate reply failed, and so did marking the task `stuck` afterwards.
     RescueFailed(Box<SendMessageOrResumeError>),
-}
-
-impl SendMessageOrResumeError {
-    /// A failure of the transaction that keeps a message as context.
-    fn not_recorded(err: EngineError) -> Self {
-        match err {
-            EngineError::Db(err) => SendMessageOrResumeError::Db(err),
-            EngineError::NoWorkflowState => SendMessageOrResumeError::NoWorkflowState,
-            other => SendMessageOrResumeError::NotRecorded(other),
-        }
-    }
 }
 
 impl fmt::Display for SendMessageOrResumeError {
@@ -2122,7 +2111,7 @@ impl WorkflowEngine {
         let entry = self
             .retain_locked(state, &message)
             .await
-            .map_err(SendMessageOrResumeError::not_recorded)?;
+            .map_err(SendMessageOrResumeError::NotRecorded)?;
         Ok(SendOutcome {
             action: SendAction::Recorded,
             message_id: entry.id,
