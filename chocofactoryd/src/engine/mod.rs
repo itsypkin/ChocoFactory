@@ -2195,11 +2195,15 @@ impl WorkflowEngine {
             .launch_context(&task.id, &session.id, preceding.as_deref())
             .map_err(SendMessageError::ContextBinding)?;
 
+        // Read before the commit, so no step that can fail sits between the
+        // commit and the handoff to report a kept message as not kept.
+        let mut history = operator::history(&state.payload)
+            .map_err(|err| SendMessageError::NotRecorded(Box::new(err)))?;
         // Committed *before* the handoff, for two reasons. A message that
         // could not be kept is never relayed. And once handed off, the
         // session's drain task can append its reply at any moment, so this is
         // what makes the human's event sort ahead of the reply.
-        let (message, payload) = self
+        let message = self
             .retain_locked(
                 state,
                 &operator::Message {
@@ -2214,8 +2218,7 @@ impl WorkflowEngine {
         // A process that has to be re-established is given the whole history
         // after the live text; a live one is given the text as sent. Which
         // applies is the session manager's decision.
-        let history = operator::history(&payload)
-            .map_err(|err| SendMessageError::NotRecorded(Box::new(err)))?;
+        history.push(message.clone());
         let resume_input = operator::with_context(text, &history);
 
         let relayed = self
@@ -2236,12 +2239,12 @@ impl WorkflowEngine {
     /// Commits `message` as operator context and changes nothing else about
     /// the task: its `human_message` event and the list land together. `state`
     /// must have been read under the task lock the caller still holds.
-    /// Returns the entry and the payload as committed.
+    /// Returns the entry as committed.
     async fn retain_locked(
         &self,
         state: &WorkflowState,
         message: &operator::Message<'_>,
-    ) -> Result<(operator::OperatorMessage, Value), EngineError> {
+    ) -> Result<operator::OperatorMessage, EngineError> {
         let mut payload = state.payload.clone();
         let mut tx = self.pool.begin().await?;
         let entry = operator::write_message(&mut tx, &state.task_id, message, &mut payload).await?;
@@ -2250,7 +2253,7 @@ impl WorkflowEngine {
         }
         tx.commit().await?;
         self.events_notify.notify_waiters();
-        Ok((entry, payload))
+        Ok(entry)
     }
 
     /// Takes a message from the operator (`choco task send`): every one that
@@ -2356,7 +2359,7 @@ impl WorkflowEngine {
             outcome: None,
             note: None,
         };
-        let (entry, _) = self
+        let entry = self
             .retain_locked(state, &message)
             .await
             .map_err(SendMessageOrResumeError::not_recorded)?;
