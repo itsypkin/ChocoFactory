@@ -177,13 +177,14 @@ updating from a release without `daemon.env`, run `choco server restart`.
 Running `chocofactoryd` yourself skips the setting.
 
 **A config that is refused.** A launch fails with exit 1 when `config.yaml`
-can't be read or isn't valid YAML, even with no `daemon.env` in it, or when
-`daemon` or `daemon.env` has the wrong shape or `env` has a key other than the
-three. The error names the file, and the field or the YAML line, but no value.
-A missing file is no setting. Other keys are not checked here, so a misspelled
-`daemon:` or `env:` means no setting, and nothing reports which variables a
-daemon got. `restart` stops the old daemon before it reads the file, and
-`update` also replaces the binaries first, so after such a failure
+can't be read or doesn't parse as YAML, even with no `daemon.env` in it, when
+its top level isn't a mapping, or when `daemon` or `daemon.env` has the wrong
+shape, a repeated key or, in `env`, a key other than the three. The error names
+the file, and the field or the YAML line where it can, but no value. A missing
+file is no setting. Other keys are not checked here, so a misspelled `daemon:`
+or `env:` means no setting, and nothing reports which variables a daemon got.
+`restart` stops the old daemon before it reads the file, and `update` stops it
+and replaces the binaries (or fails to) before that, so after such a refusal
 (`chocofactoryd did not restart: …`) no daemon is running: fix the file, then
 `choco server start`, with `--port` if yours isn't on 4141.
 

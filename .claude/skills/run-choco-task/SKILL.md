@@ -132,7 +132,8 @@ command in step 3 and the pre-merge check in step 4.
   shell or `choco task retry` alone changes nothing. If the daemon is yours, fix
   the setting (or your shell), run `choco server restart` once nothing is in
   flight, then retry the task. If the daemon is shared, tell its owner. A launch
-  that fails naming `config.yaml` started nothing: see
+  that fails with `cannot read`, `cannot parse` or `invalid setting in`
+  `config.yaml` started nothing: see
   [reference/recover.md](reference/recover.md#the-daemon-wont-launch-because-of-configyaml).
 - **`choco server status`** shows the daemon's version, open tasks,
   in-flight work and agent slots (each pool's running count, limit and

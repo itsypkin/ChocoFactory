@@ -442,9 +442,9 @@ or `invalid setting in` means they launched none. It names the field or the YAML
 line, never a value; don't quote the file's values when you report it, since
 they may be secrets.
 
-After `chocofactoryd did not restart: …` the old daemon is already stopped, and
-an `update` has already replaced the binaries. If the daemon and the file are
-yours, fix the file, run `choco server start` (add `--port <n>` if you had
+When one of those errors follows `chocofactoryd did not restart:`, the old
+daemon is already stopped, and an `update` that says `updated, but` has already
+replaced the binaries. If the daemon and the file are yours, fix the file, run `choco server start` (add `--port <n>` if you had
 started it on a port other than 4141), check `choco server status`, and
 `choco task retry` any task the stop marked `stuck`. If they aren't yours, or
 you don't know what the setting should be, tell the owner and stop there. Don't
