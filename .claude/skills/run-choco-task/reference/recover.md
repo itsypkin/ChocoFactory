@@ -444,10 +444,11 @@ they may be secrets.
 
 When one of those errors follows `chocofactoryd did not restart:`, the old
 daemon is already stopped, and an `update` that says `updated, but` has already
-replaced the binaries. If the daemon and the file are yours, fix the file, run `choco server start` (add `--port <n>` if you had
-started it on a port other than 4141), check `choco server status`, and
-`choco task retry` any task the stop marked `stuck`. If they aren't yours, or
-you don't know what the setting should be, tell the owner and stop there. Don't
+replaced the binaries. If the daemon and the file are yours, fix the file, run
+`choco server start` (add `--port <n>` if you had started it on a port other
+than 4141), check `choco server status`, and `choco task retry` any task the
+stop marked `stuck`. If they aren't yours, or you don't know what the setting
+should be, tell the owner and stop there. Don't
 delete the setting to get past the error: it may be what keeps credentials away
 from agents. The rules are in
 [the daemon's environment](https://github.com/itsypkin/ChocoFactory/blob/main/docs/cli.md#the-daemons-environment).

@@ -145,7 +145,7 @@ daemon:
 - Names are case-sensitive. Without `daemon.env`, or with `env: {}`, the daemon
   inherits the launching shell's environment.
 
-With `clear: true`, choco adds nothing for you:
+With `clear: true`, choco puts none of these back for you:
 
 - **`PATH`**: `claude`, `omp`, `git`, `gh` and your stages' commands are found
   through it. List the folders where yours are installed
