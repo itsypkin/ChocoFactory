@@ -1833,7 +1833,7 @@ fn daemon_env_without_clear_overlays_the_inherited_environment() {
     let env = Env::new();
     for clear in ["", "clear: false, "] {
         env.write_config(&format!(
-            "daemon: {{env: {{{clear}pass: [SENTINEL], set: {{OVERLAP: fixed-value}}}}}}\n"
+            "daemon: {{env: {{{clear}pass: [OVERLAP], set: {{OVERLAP: fixed-value}}}}}}\n"
         ));
         let (got, out) = recorded_start(&env, &["SENTINEL", "OVERLAP"], &[], |cmd| {
             cmd.env("SENTINEL", "inherited")
