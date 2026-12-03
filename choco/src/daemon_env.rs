@@ -325,8 +325,10 @@ mod tests {
             let err = dir.load(body).expect_err(body);
             assert!(err.contains(&path), "{body:?}: {err}");
             assert!(err.contains(expected), "{body:?}: {err}");
+            // The path holds a pid, so it is left out of the search.
+            let rest = err.replace(&path, "");
             assert!(
-                !err.replace(&path, "").contains("s3cret") && !err.contains("4242"),
+                !rest.contains("s3cret") && !rest.contains("4242"),
                 "{body:?} disclosed a value: {err}"
             );
         }
