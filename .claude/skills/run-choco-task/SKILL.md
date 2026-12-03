@@ -115,12 +115,25 @@ command in step 3 and the pre-merge check in step 4.
   `~/.config/chocofactory/config.yaml`, and one project's own with
   `choco project create|update --max-agents N` (`0` removes it; a project with
   a cap is its own pool and doesn't use the server's slots). Unset or `0`
-  means no limit, and an edit applies within seconds, without a restart. After
+  means no limit, and an edit to it applies within seconds, without a restart. After
   editing, read the `agent slots` line of `choco server status`: it always
   shows the server pool's limit (`no limit` when unset), so a mistyped key
   shows up there. A turn waiting for a slot reads `Queued` in `choco task
   status` and `· queued N` in `choco task list`; it is waiting, not stuck
   (see [reference/watch.md](reference/watch.md#a-turn-waiting-for-an-agent-slot)).
+- **The daemon's environment is what agents and shell stages get.** By
+  default it is that of the shell that launched the daemon. `daemon.env` in
+  `~/.config/chocofactory/config.yaml` (`clear`, `pass`, `set`) changes it, and
+  with `clear: true` the daemon gets only what `pass` and `set` name, `PATH`,
+  `HOME` and API keys included
+  ([how to write it](https://github.com/itsypkin/ChocoFactory/blob/main/docs/cli.md#the-daemons-environment)).
+  It is read only when `choco server start`, `restart` or `update` launches a
+  new daemon. So when a stage lacks a variable or a program, exporting it in your
+  shell or `choco task retry` alone changes nothing. If the daemon is yours, fix
+  the setting (or your shell), run `choco server restart` once nothing is in
+  flight, then retry the task. If the daemon is shared, tell its owner. A launch
+  that fails naming `config.yaml` started nothing: see
+  [reference/recover.md](reference/recover.md#the-daemon-wont-launch-because-of-configyaml).
 - **`choco server status`** shows the daemon's version, open tasks,
   in-flight work and agent slots (each pool's running count, limit and
   queued turns). It warns when `choco` and the daemon differ in version, or

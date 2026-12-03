@@ -22,6 +22,7 @@
 // Each test crate that includes this module uses only part of it.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -126,6 +127,54 @@ fn process_cwds() -> Vec<(i32, PathBuf)> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn process_cwds() -> Vec<(i32, PathBuf)> {
     unimplemented!("listing process working directories is only implemented for Linux and macOS")
+}
+
+// ---------------------------------------------------------------------------
+// What environment a launched process was really given (#409).
+// ---------------------------------------------------------------------------
+
+/// A `/bin/sh` script that records which of `names` its own process was given,
+/// as a receipt under `dir/<pid>`, then runs `then`. With `real`, `--version`
+/// goes straight there and leaves no receipt. Every command is an absolute
+/// path: the recorded process may have no `PATH`.
+pub fn recorder_script(dir: &Path, names: &[&str], real: Option<&Path>, then: &str) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    let version = real.map_or(String::new(), |real| {
+        format!(
+            "if [ \"${{1-}}\" = --version ]; then exec '{}' --version; fi\n",
+            real.display()
+        )
+    });
+    format!(
+        "#!/bin/sh\n{version}d='{}'\nt=\"$d/.partial-$$\"\n/bin/mkdir \"$t\" || exit 9\n\
+         for n in {}; do /usr/bin/printenv \"$n\" > \"$t/$n\" || /bin/rm \"$t/$n\"; done\n\
+         /bin/mv \"$t\" \"$d/$$\" || exit 9\n{then}\n",
+        dir.display(),
+        names.join(" ")
+    )
+}
+
+/// The pids with a complete receipt in `dir`.
+pub fn receipt_pids(dir: &Path) -> Vec<u32> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.unwrap().file_name().to_str()?.parse().ok())
+        .collect()
+}
+
+/// The receipt of launch `pid`: each recorded name the process had, with its
+/// value's bytes. A name it didn't have is absent; an empty value is empty.
+pub fn receipt(dir: &Path, pid: u32) -> HashMap<String, Vec<u8>> {
+    let launch = dir.join(pid.to_string());
+    std::fs::read_dir(&launch)
+        .unwrap_or_else(|e| panic!("no launch receipt {}: {e}", launch.display()))
+        .map(|e| {
+            let entry = e.unwrap();
+            let mut value = std::fs::read(entry.path()).unwrap();
+            assert_eq!(value.pop(), Some(b'\n'), "printenv ends a value with LF");
+            (entry.file_name().into_string().unwrap(), value)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

@@ -560,6 +560,30 @@ mod tests {
         }
     }
 
+    /// `daemon.env` is `choco`'s setting (#409). This parser skips it, and
+    /// must keep loading the rest of a file that has it.
+    #[test]
+    fn global_config_accepts_daemon_environment() {
+        let dir = TempDir::new();
+        let path = dir.write(
+            "config.yaml",
+            "daemon:\n  env:\n    clear: true\n    pass: [HOME, PATH]\n    set: {A: b}\nroles:\n  worker:\n    cli: claude\n    model: claude-sonnet-5-5\nmax_agents: 2\n",
+        );
+        let config = GlobalConfig::load(&path).unwrap();
+        assert_eq!(
+            config.roles,
+            HashMap::from([(
+                "worker".to_string(),
+                GlobalRoleConfig {
+                    cli: Some("claude".to_string()),
+                    model: Some("claude-sonnet-5-5".to_string()),
+                    ..GlobalRoleConfig::default()
+                }
+            )])
+        );
+        assert_eq!(config.max_agents, Some(2));
+    }
+
     // ---- claude_settings (#346) ----
 
     fn settings_config(dir: &TempDir, settings_yaml: &str) -> PathBuf {

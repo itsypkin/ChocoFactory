@@ -161,10 +161,25 @@ max_agents: 2
 - A turn due to start while the cap is reached **waits in a queue** and starts, in order, when a turn ends. Waiting turns hold no process, so none of their timers run.
 - `choco project create <name> --max-agents N` (or `project update`) gives one project its **own** cap, in its own pool: its turns neither use nor wait for the server's slots. `--max-agents 0` removes it.
 - Unset or `0` means no limit. The cap counts single-shot agent turns only, never chat, shell steps or polls.
-- An edit to `config.yaml` applies within seconds, with no restart. A mistyped key such as `max_agent:` is ignored and means no limit, so check the `agent slots` line of `choco server status` after editing.
+- An edit to `max_agents` applies within seconds, with no restart. A mistyped key such as `max_agent:` is ignored and means no limit, so check the `agent slots` line of `choco server status` after editing.
 - `choco task status` shows a waiting turn as a `Queued` line (`<stage>, 2nd in line…`); it is waiting, not stuck. Waiting turns don't block `choco update` or `choco server stop`.
 
 Details: [docs/cli.md](docs/cli.md#limiting-how-many-agents-run-at-once).
+
+## What agents see of your environment
+
+Agents and shell stages inherit the daemon's environment, which by default is that of the shell that launched it. To launch the daemon with less, add `daemon.env` to `~/.config/chocofactory/config.yaml`:
+
+```yaml
+daemon:
+  env:
+    clear: true                      # start from an empty environment
+    pass: [HOME, USER, SHELL, LANG]  # copy these from the launching shell
+    set:                             # fixed values, applied last
+      PATH: "/Users/you/.local/bin:/usr/local/bin:/usr/bin:/bin"
+```
+
+With `clear: true` you must give `PATH` (with the folders your `claude`, `git` and `gh` are in), `HOME` and any key your agents need. The setting is read only when `choco` launches a daemon, so run `choco server restart` after editing it. Details: [docs/cli.md](docs/cli.md#the-daemons-environment).
 
 ## Customising workflows
 

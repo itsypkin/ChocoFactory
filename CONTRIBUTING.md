@@ -70,6 +70,13 @@ HOME=$(mktemp -d) CHOCOFACTORY_CLAUDE_BINARY=$(pwd)/target/debug/mock-claude \
   ./target/debug/chocofactoryd
 ```
 
+Running `chocofactoryd` yourself, as above, gives it your shell's environment as
+it is: [`daemon.env`](docs/cli.md#the-daemons-environment) is applied only when
+`choco` launches the daemon. If you launch an isolated one with
+`choco server start` and its config has `clear: true`, name `HOME`, `PATH` and
+the mock variables in `pass`: a dropped `CHOCOFACTORY_CLAUDE_BINARY` means the
+real, billable `claude`.
+
 For what the lock file, stop and restart do, see
 [docs/cli.md](docs/cli.md#the-daemon).
 

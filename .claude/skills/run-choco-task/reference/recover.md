@@ -9,6 +9,7 @@
 - Correcting a wrong instruction
 - Pausing a task
 - Cancelling a task
+- The daemon won't launch because of config.yaml
 - Stray processes
 
 ## Queued is not stuck
@@ -432,6 +433,24 @@ for you (`choco task status <id>` shows where). A task that finishes
 (`done`) deletes its local branch only if it was pushed or already merged;
 the remote `task/<id>` branch stays unless the repo deletes merged head
 branches.
+
+## The daemon won't launch because of config.yaml
+
+`choco server start`, `restart` and `update` read `config.yaml` before they
+launch a daemon. An error naming that file after `cannot read`, `cannot parse`
+or `invalid setting in` means they launched none. It names the field or the YAML
+line, never a value; don't quote the file's values when you report it, since
+they may be secrets.
+
+After `chocofactoryd did not restart: …` the old daemon is already stopped, and
+an `update` has already replaced the binaries. If the daemon and the file are
+yours, fix the file, run `choco server start` (add `--port <n>` if you had
+started it on a port other than 4141), check `choco server status`, and
+`choco task retry` any task the stop marked `stuck`. If they aren't yours, or
+you don't know what the setting should be, tell the owner and stop there. Don't
+delete the setting to get past the error: it may be what keeps credentials away
+from agents. The rules are in
+[the daemon's environment](https://github.com/itsypkin/ChocoFactory/blob/main/docs/cli.md#the-daemons-environment).
 
 ## Stray processes
 

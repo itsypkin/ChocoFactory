@@ -9,6 +9,9 @@
 
 mod support;
 
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,14 +55,46 @@ impl Env {
         self.home.join(".config").join("chocofactory")
     }
 
-    fn choco_at(&self, bin: &Path, args: &[&str]) -> Output {
+    fn cmd(&self, bin: &Path, args: &[&str]) -> Command {
         let mut cmd = Command::new(bin);
         cmd.args(args)
             .env("HOME", &self.home)
             .env("CHOCOFACTORY_CLAUDE_BINARY", &self.claude)
             .env("RUST_LOG", "error")
             .env_remove("CHOCO_BASE_URL");
-        cmd.output().expect("failed to run choco")
+        cmd
+    }
+
+    fn choco_at(&self, bin: &Path, args: &[&str]) -> Output {
+        self.cmd(bin, args).output().expect("failed to run choco")
+    }
+
+    fn write_config(&self, contents: &str) -> PathBuf {
+        std::fs::create_dir_all(self.root()).unwrap();
+        let path = self.root().join("config.yaml");
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    /// A copy of `choco` beside a `chocofactoryd` that is `daemon`, so that
+    /// `server start` launches `daemon`. Returns the `choco`.
+    fn launcher(&self, daemon: &str) -> PathBuf {
+        let dir = self.home.join("launcher");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Copied once: macOS kills a binary overwritten in place after a run.
+        if !dir.join("choco").exists() {
+            copy_executable(&target_dir().join("choco"), &dir.join("choco"));
+        }
+        write_executable(&dir.join("chocofactoryd"), daemon);
+        dir.join("choco")
+    }
+
+    /// A launcher whose daemon records its environment and exits, never
+    /// binding a port. Returns the `choco` and the receipt directory.
+    fn record_only(&self, names: &[&str]) -> (PathBuf, PathBuf) {
+        let receipts = self.home.join("launches");
+        let script = support::recorder_script(&receipts, names, None, "exit 7");
+        (self.launcher(&script), receipts)
     }
 
     fn choco(&self, args: &[&str]) -> Output {
@@ -425,10 +460,16 @@ fn start_status_log_and_session() {
 fn start_when_running_is_a_noop() {
     let env = Env::new();
     let info = env.start();
-    let out = env.choco(&["server", "start"]);
-    assert_eq!(out.status.code(), Some(0));
-    assert!(stdout(&out).contains("already running"), "{}", text(&out));
-    assert_eq!(env.running().pid, info.pid);
+    // A setting edited, even broken, while the daemon runs is not read here.
+    for config in ["daemon: {env: {clear: true}}\n", "daemon: [broken"] {
+        env.write_config(config);
+        let out = env.choco(&["server", "start"]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        assert!(stdout(&out).contains("already running"), "{}", text(&out));
+        assert_eq!(env.running().pid, info.pid);
+    }
+    let log = std::fs::read_to_string(env.log_path()).unwrap();
+    assert_eq!(log.matches("=== choco server start").count(), 1, "{log}");
 }
 
 #[test]
@@ -1703,4 +1744,404 @@ async fn interrupting_stop_leaves_the_owner_in_place() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupting_stop_leaves_the_owner_in_place_under_json() {
     interrupted_stop_scenario(true).await;
+}
+
+// ---------------------------------------------------------------------------
+// `daemon.env` (#409). The environment is read from receipts the launched
+// processes write about themselves, never from what `choco` meant to set.
+// ---------------------------------------------------------------------------
+
+/// Runs `server start <args>` with `caller` applied, against a recorder-only
+/// daemon; returns that launch's receipt and the finished command.
+fn recorded_start(
+    env: &Env,
+    names: &[&str],
+    args: &[&str],
+    caller: impl FnOnce(&mut Command),
+) -> (HashMap<String, Vec<u8>>, Output) {
+    let (choco, receipts) = env.record_only(names);
+    let _ = std::fs::remove_dir_all(&receipts);
+    std::fs::create_dir_all(&receipts).unwrap();
+    let mut cmd = env.cmd(&choco, &["server", "start"]);
+    cmd.args(args);
+    caller(&mut cmd);
+    let out = cmd.output().unwrap();
+    let pids = support::receipt_pids(&receipts);
+    assert_eq!(pids.len(), 1, "one launch expected: {}", text(&out));
+    (support::receipt(&receipts, pids[0]), out)
+}
+
+/// The recorder exits at once, so a launch that got that far reports it.
+fn assert_recorder_exit(out: &Output) {
+    assert_eq!(out.status.code(), Some(1), "{}", text(out));
+    assert!(
+        stderr(out).contains("chocofactoryd exited during startup"),
+        "{}",
+        text(out)
+    );
+}
+
+/// Bytes that are not UTF-8.
+const RAW: &[u8] = b"raw-\xff\xfe-bytes";
+
+fn mixed_receipt(env: &Env) -> HashMap<String, Vec<u8>> {
+    env.write_config(&format!(
+        "daemon:\n  env:\n    clear: true\n    pass: [PRESENT, EMPTY, ABSENT, OVERLAP, RAW]\n    set:\n      OVERLAP: fixed-value\n      SET_ONLY: set-only-value\n      LITERAL: '$PRESENT $(/usr/bin/touch {}/executed)'\n",
+        env.home.display()
+    ));
+    let names = [
+        "PRESENT", "EMPTY", "ABSENT", "OVERLAP", "RAW", "SENTINEL", "SET_ONLY", "LITERAL",
+    ];
+    let (got, out) = recorded_start(env, &names, &["--port", "0"], |cmd| {
+        cmd.env("PRESENT", "present-value")
+            .env("EMPTY", "")
+            .env_remove("ABSENT")
+            .env("OVERLAP", "caller-value")
+            .env("RAW", OsStr::from_bytes(RAW))
+            .env("SENTINEL", "unrequested");
+    });
+    assert_recorder_exit(&out);
+    got
+}
+
+#[test]
+fn daemon_env_passes_present_values_only() {
+    let env = Env::new();
+    let got = mixed_receipt(&env);
+    let value = |name: &str| got.get(name).map(Vec::as_slice);
+    assert_eq!(value("PRESENT"), Some(&b"present-value"[..]), "PRESENT");
+    assert_eq!(value("EMPTY"), Some(&b""[..]), "EMPTY");
+    assert_eq!(value("ABSENT"), None, "ABSENT was manufactured");
+    assert_eq!(value("SENTINEL"), None, "SENTINEL was not asked for");
+    assert_eq!(value("RAW"), Some(RAW), "RAW");
+}
+
+#[test]
+fn daemon_env_fixed_values_override_pass() {
+    let env = Env::new();
+    let got = mixed_receipt(&env);
+    let value = |name: &str| got.get(name).map(Vec::as_slice);
+    assert_eq!(value("OVERLAP"), Some(&b"fixed-value"[..]), "OVERLAP");
+    assert_eq!(value("SET_ONLY"), Some(&b"set-only-value"[..]), "SET_ONLY");
+    let literal = format!("$PRESENT $(/usr/bin/touch {}/executed)", env.home.display());
+    assert_eq!(value("LITERAL"), Some(literal.as_bytes()), "LITERAL");
+    assert!(!env.home.join("executed").exists(), "a set value was run");
+}
+
+#[test]
+fn daemon_env_without_clear_overlays_the_inherited_environment() {
+    let env = Env::new();
+    for clear in ["", "clear: false, "] {
+        env.write_config(&format!(
+            "daemon: {{env: {{{clear}pass: [SENTINEL], set: {{OVERLAP: fixed-value}}}}}}\n"
+        ));
+        let (got, out) = recorded_start(&env, &["SENTINEL", "OVERLAP"], &[], |cmd| {
+            cmd.env("SENTINEL", "inherited")
+                .env("OVERLAP", "caller-value");
+        });
+        assert_eq!(got.get("SENTINEL").unwrap(), b"inherited", "{clear:?}");
+        assert_eq!(got.get("OVERLAP").unwrap(), b"fixed-value", "{clear:?}");
+        assert_recorder_exit(&out);
+    }
+}
+
+#[test]
+fn daemon_without_env_setting_inherits() {
+    let env = Env::new();
+    for config in [
+        None,
+        Some(""),
+        Some("max_agents: 2\n"),
+        Some("daemon:\n"),
+        Some("daemon: {env: ~}\n"),
+        Some("daemon: {env: {}}\n"),
+    ] {
+        if let Some(config) = config {
+            env.write_config(config);
+        }
+        let (got, out) = recorded_start(&env, &["FOO", "SSH_AUTH_SOCK"], &[], |cmd| {
+            cmd.env("FOO", "bar")
+                .env("SSH_AUTH_SOCK", "/stand-in/agent.sock");
+        });
+        assert_eq!(
+            got.get("FOO").map(Vec::as_slice),
+            Some(&b"bar"[..]),
+            "{config:?}"
+        );
+        assert_eq!(
+            got.get("SSH_AUTH_SOCK").map(Vec::as_slice),
+            Some(&b"/stand-in/agent.sock"[..]),
+            "{config:?}"
+        );
+        assert_recorder_exit(&out);
+    }
+}
+
+#[test]
+fn explicit_port_beats_a_configured_port() {
+    let env = Env::new();
+    env.write_config("daemon: {env: {clear: true, set: {CHOCOFACTORY_PORT: \"1234\"}}}\n");
+    let names = ["CHOCOFACTORY_PORT"];
+    let (got, out) = recorded_start(&env, &names, &["--port", "0"], |_| {});
+    assert_eq!(got.get("CHOCOFACTORY_PORT").unwrap(), b"0");
+    assert_recorder_exit(&out);
+    // Without a port from `choco`, the configured one reaches the daemon.
+    let (got, _) = recorded_start(&env, &names, &[], |_| {});
+    assert_eq!(got.get("CHOCOFACTORY_PORT").unwrap(), b"1234");
+}
+
+#[test]
+fn invalid_daemon_environment_refuses_launch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (config, mode, expected) in [
+        (
+            "daemon: {env: {claer: true, set: {TOKEN: s3cret}}}\n",
+            0o644,
+            "invalid setting in {path}: daemon.env has an unknown key",
+        ),
+        (
+            "daemon: {env: {set: {TOKEN: [s3cret]}}}\n",
+            0o644,
+            "invalid setting in {path}: daemon.env.set values must be strings",
+        ),
+        (
+            "daemon: {env: {set: {TOKEN: s3cret}\n",
+            0o644,
+            "cannot parse {path}: not valid YAML (line ",
+        ),
+        (
+            "daemon: {env: {set: {TOKEN: s3cret}}}\n",
+            0o000,
+            "cannot read {path} for daemon.env: Permission denied",
+        ),
+    ] {
+        let env = Env::new();
+        let (choco, receipts) = env.record_only(&["TOKEN"]);
+        let path = env.write_config(config);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        if mode == 0 {
+            assert!(
+                std::fs::read(&path).is_err(),
+                "mode 000 must not be readable"
+            );
+        }
+        let out = env.choco_at(&choco, &["server", "start", "--port", "0"]);
+        assert_eq!(
+            support::receipt_pids(&receipts),
+            Vec::<u32>::new(),
+            "{expected}: a daemon was launched: {}",
+            text(&out)
+        );
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        let err = stderr(&out);
+        let expected = expected.replace("{path}", &path.display().to_string());
+        assert!(err.contains(&expected), "wanted {expected:?}: {err}");
+        assert!(!text(&out).contains("s3cret"), "{}", text(&out));
+        assert!(stdout(&out).is_empty(), "{}", text(&out));
+        assert!(matches!(env.lock(), LockState::NotRunning { .. }));
+        assert!(!env.log_path().exists(), "a refused launch wrote the log");
+    }
+}
+
+/// A launcher whose daemon records its environment, then becomes the real one.
+fn recording_daemon(env: &Env, names: &[&str]) -> (PathBuf, PathBuf) {
+    let receipts = env.home.join("daemon-launches");
+    let real = target_dir().join("chocofactoryd");
+    let then = format!("exec '{}' \"$@\"", real.display());
+    let script = support::recorder_script(&receipts, names, Some(&real), &then);
+    (env.launcher(&script), receipts)
+}
+
+const RECEIPT_NAMES: [&str; 3] = ["FOO", "SSH_AUTH_SOCK", "CHOCO_TEST_CONTROL"];
+
+/// `server <args>` from a caller holding things a daemon shouldn't get.
+fn launch_from_cluttered_shell(env: &Env, choco: &Path, args: &[&str]) -> Output {
+    env.cmd(choco, args)
+        .env("FOO", "bar")
+        .env("SSH_AUTH_SOCK", "/stand-in/agent.sock")
+        .env("CHOCO_TEST_CONTROL", "from-caller")
+        .output()
+        .unwrap()
+}
+
+/// The one receipt in `dir`, once the process meant to write it has.
+fn only_receipt(what: &str, dir: &Path) -> HashMap<String, Vec<u8>> {
+    let mut pid = 0;
+    wait_for_state(what, || match support::receipt_pids(dir)[..] {
+        [one] => {
+            pid = one;
+            Ok(())
+        }
+        ref other => Err(format!("receipts {other:?}")),
+    });
+    support::receipt(dir, pid)
+}
+
+const FILTERED_PASS: &str = "daemon:\n  env:\n    clear: true\n    pass: [HOME, PATH, CHOCOFACTORY_CLAUDE_BINARY, RUST_LOG]\n    set:\n      CHOCO_TEST_CONTROL: from-config\n      CHOCOFACTORY_PORT: \"0\"\n";
+
+/// The daemon, an agent it starts and a shell stage it runs each get the
+/// caller's variables with no setting, and none of them after a restart with
+/// `clear`. The agent is mock-claude behind a recorder: a mock run.
+#[test]
+fn configured_restart_filters_descendant_environment() {
+    let probe = Env::new();
+    let agent_receipts = probe.home.join("agent-launches");
+    let shell_receipts = probe.home.join("shell-launches");
+    let mock = target_dir().join("mock-claude");
+    let agent = probe.home.join("recording-claude.sh");
+    let then = format!("MOCK_CLAUDE_ONESHOT=1 exec '{}' \"$@\"", mock.display());
+    write_executable(
+        &agent,
+        support::recorder_script(&agent_receipts, &RECEIPT_NAMES, Some(&mock), &then),
+    );
+    let shell = probe.home.join("recording-stage.sh");
+    write_executable(
+        &shell,
+        support::recorder_script(&shell_receipts, &RECEIPT_NAMES, None, "exit 0"),
+    );
+    let env = Env {
+        home: probe.home.clone(),
+        claude: agent,
+    };
+    std::mem::forget(probe); // `env` owns the same directory now
+    let (choco, daemon_receipts) = recording_daemon(&env, &RECEIPT_NAMES);
+
+    let workflow = env.home.join("wf.yaml");
+    std::fs::write(
+        &workflow,
+        format!(
+            "name: receipts\nroles:\n  worker:\n    cli: claude\n    model: claude-sonnet-5-5\nstages:\n  work:\n    kind: agent_turn\n    role: worker\n    on: {{ done: probe }}\n  probe:\n    kind: shell\n    command: \"'{}'\"\n    on: {{ done: finished }}\n  finished:\n    kind: terminal\n",
+            shell.display()
+        ),
+    )
+    .unwrap();
+    let repo = env.home.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let create = |title: &str| -> String {
+        let task = env.json(&[
+            "task",
+            "create",
+            "--project",
+            "demo",
+            "--workflow",
+            workflow.to_str().unwrap(),
+            "--title",
+            title,
+            "--prompt",
+            "go",
+        ]);
+        task["id"].as_str().unwrap().to_string()
+    };
+    let wait_done = |id: &str| {
+        wait_for_state("the workflow to finish", || {
+            let detail = env.json(&["task", "status", id]);
+            if detail["status"] == "closed"
+                && detail["workflow_state"]["current_stage"] == "finished"
+            {
+                Ok(())
+            } else {
+                Err(format!("task {detail}"))
+            }
+        });
+    };
+
+    // No setting: everything is inherited, which is what the receipts can see.
+    let out = launch_from_cluttered_shell(&env, &choco, &["server", "start", "--port", "0"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let old = env.running();
+    assert_ne!(old.port, 4141);
+    env.json(&[
+        "project",
+        "create",
+        "demo",
+        "--repo",
+        repo.to_str().unwrap(),
+    ]);
+    let first = create("inherit");
+    let inherited = [
+        ("daemon", support::receipt(&daemon_receipts, old.pid)),
+        (
+            "agent",
+            only_receipt("the agent's receipt", &agent_receipts),
+        ),
+        (
+            "shell",
+            only_receipt("the stage's receipt", &shell_receipts),
+        ),
+    ];
+    for (who, got) in &inherited {
+        assert_eq!(
+            got.get("FOO").map(Vec::as_slice),
+            Some(&b"bar"[..]),
+            "{who}"
+        );
+        assert!(got.contains_key("SSH_AUTH_SOCK"), "{who}: {got:?}");
+    }
+    wait_done(&first);
+    for dir in [&agent_receipts, &shell_receipts] {
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::create_dir(dir).unwrap();
+    }
+
+    env.write_config(FILTERED_PASS);
+    let out = launch_from_cluttered_shell(&env, &choco, &["server", "restart"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let new = env.running();
+    let filtered = |who: &str, got: HashMap<String, Vec<u8>>| {
+        for name in ["FOO", "SSH_AUTH_SOCK"] {
+            assert_eq!(
+                got.get(name).map(|v| String::from_utf8_lossy(v)),
+                None,
+                "{name} leaked to the {who}"
+            );
+        }
+        assert_eq!(
+            got.get("CHOCO_TEST_CONTROL").map(Vec::as_slice),
+            Some(&b"from-config"[..]),
+            "{who}"
+        );
+    };
+    filtered("daemon", support::receipt(&daemon_receipts, new.pid));
+    assert_ne!(new.pid, old.pid);
+    // `set` asks for port 0; the port choco remembered wins.
+    assert_eq!(new.port, old.port);
+    let second = create("filtered");
+    filtered(
+        "agent",
+        only_receipt("the agent's receipt", &agent_receipts),
+    );
+    filtered(
+        "shell stage",
+        only_receipt("the stage's receipt", &shell_receipts),
+    );
+    wait_done(&second);
+}
+
+#[test]
+fn invalid_daemon_environment_restart_reports_failure() {
+    let env = Env::new();
+    let (choco, receipts) = recording_daemon(&env, &["FOO"]);
+    let out = env.choco_at(&choco, &["server", "start", "--port", "0"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let old = env.running();
+    assert_eq!(support::receipt_pids(&receipts), vec![old.pid]);
+    let path = env.write_config("daemon: {env: {clear: s3cret}}\n");
+
+    let out = env.choco_at(&choco, &["server", "restart"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "error: chocofactoryd did not restart: invalid setting in {}: daemon.env.clear must be true or false\n",
+            path.display()
+        )
+    );
+    // The old daemon was stopped first, and nothing was started in its place.
+    assert_eq!(
+        stdout(&out),
+        format!("chocofactoryd stopped (pid {})\n", old.pid)
+    );
+    assert!(matches!(env.lock(), LockState::NotRunning { .. }));
+    assert_eq!(support::receipt_pids(&receipts), vec![old.pid]);
 }

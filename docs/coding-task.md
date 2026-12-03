@@ -394,8 +394,10 @@ To turn it on, eject the workflow with `choco project init-workflows <project>`
 A key in the workflow always wins over the daemon's environment. A workflow
 whose `checks_polling` has no `CI_RERUN_FAILED` key (a hand-written file, or a
 copy ejected before this setting existed) inherits the variable from the
-environment the daemon was started in, so "unset means off" holds only if the
-operator did not export it at `choco server start`.
+daemon's environment, so "unset means off" holds only if the daemon was launched
+without it. It gets it if [`daemon.env`](cli.md#the-daemons-environment) gives
+it in `set`, or if the launching shell exports it and `daemon.env` doesn't drop
+it (`clear: true` without it in `pass`).
 
 An ejected copy keeps the script it was ejected with. Copies made before this
 setting existed still re-run. `init-workflows` never overwrites an existing
