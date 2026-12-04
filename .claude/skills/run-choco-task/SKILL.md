@@ -126,7 +126,8 @@ command in step 3 and the pre-merge check in step 4.
   default it is that of the shell that launched the daemon. `daemon.env` in
   `~/.config/chocofactory/config.yaml` (`clear`, `pass`, `set`) changes it, and
   with `clear: true` nothing is inherited, so `pass` or `set` must name what the
-  daemon needs, `PATH`, `HOME` and API keys included
+  daemon needs, `PATH`, `HOME` and API keys included, and `PATH` must reach
+  `claude`/`omp`, `git`, `gh` and the tools agents and stages run, such as `cargo`
   ([how to write it](https://github.com/itsypkin/ChocoFactory/blob/main/docs/cli.md#the-daemons-environment)).
   It is read only when `choco server start`, `restart` or `update` launches a
   new daemon. So when a stage lacks a variable or a program, exporting it in your

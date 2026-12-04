@@ -148,8 +148,9 @@ daemon:
 With `clear: true`, choco puts none of these back for you:
 
 - **`PATH`**: `claude`, `omp`, `git`, `gh` and your stages' commands are found
-  through it. List the folders where yours are installed
-  (`command -v claude git gh` shows them), not the example's.
+  through it. It must also reach the build and test tools agents run, such as
+  `cargo` on a Rust repo. List the folders where yours are installed
+  (`command -v claude omp git gh cargo` shows them), not the example's.
 - **`HOME`**: pass it. The daemon keeps its database, lock and config under it,
   and `claude`, `git` and `gh` find their config under it. `choco` itself reads
   `config.yaml` and the lock under your shell's `HOME` whatever you give the
