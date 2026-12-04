@@ -17,6 +17,7 @@ use serde_json::json;
 
 use crate::cli::ServerCmd;
 use crate::client::Client;
+use crate::daemon_env::DaemonEnv;
 use crate::render;
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -144,6 +145,8 @@ pub(crate) async fn start_daemon(
             daemon.display()
         ));
     }
+    // Before the log is touched: a refused setting launches and writes nothing.
+    let daemon_env = DaemonEnv::load(&root.join("config.yaml"))?;
     let logs = root.join("logs");
     std::fs::create_dir_all(&logs).map_err(|e| format!("cannot create {}: {e}", logs.display()))?;
     let log = log_path(root);
@@ -183,6 +186,8 @@ pub(crate) async fn start_daemon(
         .stdout(file)
         .stderr(err_file)
         .current_dir(std::env::var_os("HOME").ok_or("HOME is not set")?);
+    // `daemon.env` first, so the port choco was given wins over it.
+    daemon_env.apply(&mut cmd);
     if let Some(port) = port {
         cmd.env("CHOCOFACTORY_PORT", port.to_string());
     }
@@ -395,7 +400,9 @@ async fn restart(force: bool, port: Option<u16>, json: bool) -> Result<u8, Failu
             // Code 1 means stop had to SIGKILL the daemon (the lock is released and a
             // warning was printed). The user still wants a daemon, so start one and
             // keep exit 1 as the warning.
-            let started = start(port.or(Some(old_port)), json).await?;
+            let started = start(port.or(Some(old_port)), json)
+                .await
+                .map_err(|e| format!("chocofactoryd did not restart: {e}"))?;
             Ok(if code != 0 && started == 0 {
                 code
             } else {

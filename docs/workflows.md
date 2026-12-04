@@ -505,13 +505,15 @@ roles:
   when a task is created or reconfigured, and at turn start.
 - **Secrets.** The settings travel on the command line, so `ps` shows them. Put
   secrets (API keys, tokens) in the daemon's own environment, which agents
-  inherit; use `claude_settings` for non-secret login and routing values such
+  inherit (with [`daemon.env.clear`](cli.md#the-daemons-environment), name them
+  in `pass` or `set`; every agent and shell stage can then read them); use
+  `claude_settings` for non-secret login and routing values such
   as `apiKeyHelper` or an `env` block setting `ANTHROPIC_BASE_URL`,
   `CLAUDE_CODE_USE_BEDROCK` or `CLAUDE_CODE_USE_VERTEX` (an `env` value there
   does reach the request). If you are also logged in with OAuth and set none of
   these, the agent's traffic goes straight to Anthropic, past your gateway,
   with no warning.
-- **Typos.** A mistyped key in config.yaml is ignored by Claude Code. Check
+- **Typos.** A mistyped key inside `claude_settings` is ignored by Claude Code. Check
   `claude_settings_keys` in the session's `session_meta` event: it lists the
   top-level key names the turn ran with (never a value).
 - **A value Claude Code rejects.** Claude Code discards the role's whole

@@ -4,6 +4,7 @@
 
 mod cli;
 mod client;
+mod daemon_env;
 mod dashboard;
 mod mcp;
 mod render;

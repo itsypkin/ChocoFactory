@@ -1937,3 +1937,118 @@ fn interrupting_update_changes_nothing() {
 fn interrupting_update_changes_nothing_under_json() {
     interrupted_update_scenario(true);
 }
+
+// ---- `daemon.env` across an update (#409) -----------------------------------
+
+/// An install whose release's `chocofactoryd` records its environment and then
+/// becomes `chocofactoryd-real`, a copy of the real daemon in the install dir
+/// (so the daemon that results is still this install's, to `update`). Returns
+/// the release server, the receipt dir and a running owned daemon.
+fn recording_update(env: &Env) -> (Server, PathBuf, LockInfo) {
+    env.install_from_archive();
+    let real = env.bin.join("chocofactoryd-real");
+    copy_executable(&env.bin.join("chocofactoryd"), &real);
+    let receipts = env.home.join("launches");
+    let stage = env.home.join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    copy_executable(&target_dir().join("choco"), &stage.join("choco"));
+    write_executable(
+        &stage.join("chocofactoryd"),
+        support::recorder_script(
+            &receipts,
+            &["FOO", "SSH_AUTH_SOCK", "CHOCO_TEST_CONTROL"],
+            Some(&real),
+            &format!("exec '{}' \"$@\"", real.display()),
+        ),
+    );
+    let out_dir = env.home.join("stage-out");
+    let packed = package(host_target(), &stage, &out_dir);
+    assert!(packed.status.success(), "{}", text(&packed));
+    let archive = std::fs::read(out_dir.join(asset())).unwrap();
+    let server = Server::new();
+    server.release(Some(VERSION), &archive, sums_for(&archive), VERSION);
+    manifest(&server, "/latest/download/manifest.json", VERSION);
+    let old = env.start_daemon();
+    env.set_marker_version("0.0.1");
+    (server, receipts, old)
+}
+
+/// `update --force` from a caller holding things a daemon shouldn't get.
+fn update_from_cluttered_shell(env: &Env, server: &Server) -> Output {
+    env.base_cmd(env.bin.join("choco"), &server.url)
+        .args(["update", "--force"])
+        .env("FOO", "bar")
+        .env("SSH_AUTH_SOCK", "/stand-in/agent.sock")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn update_keeps_configured_daemon_environment() {
+    let env = Env::new();
+    let (server, receipts, old) = recording_update(&env);
+    std::fs::write(
+        env.root().join("config.yaml"),
+        "daemon:\n  env:\n    clear: true\n    pass: [HOME, CHOCOFACTORY_CLAUDE_BINARY, RUST_LOG]\n    set: {CHOCO_TEST_CONTROL: from-config}\n",
+    )
+    .unwrap();
+    let before = env.inodes();
+
+    let out = update_from_cluttered_shell(&env, &server);
+    let pids = support::receipt_pids(&receipts);
+    assert_eq!(pids.len(), 1, "one replacement launch: {}", text(&out));
+    let got = support::receipt(&receipts, pids[0]);
+    for name in ["FOO", "SSH_AUTH_SOCK"] {
+        assert!(!got.contains_key(name), "{name} leaked to the new daemon");
+    }
+    assert_eq!(got.get("CHOCO_TEST_CONTROL").unwrap(), b"from-config");
+
+    assert!(out.status.success(), "{}", text(&out));
+    let new = env.running();
+    assert_eq!(new.pid, pids[0]);
+    assert_ne!(new.pid, old.pid);
+    assert_eq!(new.port, old.port);
+    let after = env.inodes();
+    assert_ne!(before.0, after.0);
+    assert_ne!(before.1, after.1);
+    let marker: Value =
+        serde_json::from_str(&std::fs::read_to_string(env.marker()).unwrap()).unwrap();
+    assert_eq!(marker["version"], VERSION);
+    assert_eq!(env.leftovers(), Vec::<String>::new());
+    let exe = std::fs::canonicalize(&new.exe).unwrap();
+    assert_eq!(exe, env.bin.join("chocofactoryd-real"));
+    assert_eq!(exe.parent(), Some(env.bin.as_path()));
+}
+
+#[test]
+fn invalid_daemon_environment_update_reports_failure() {
+    let env = Env::new();
+    let (server, receipts, old) = recording_update(&env);
+    let config = env.root().join("config.yaml");
+    std::fs::write(&config, "daemon: {env: {pass: s3cret}}\n").unwrap();
+    let before = env.inodes();
+
+    let out = update_from_cluttered_shell(&env, &server);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(support::receipt_pids(&receipts), Vec::<u32>::new());
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "error: updated, but chocofactoryd did not restart: invalid setting in {}: daemon.env.pass must be a list of variable names\n",
+            config.display()
+        )
+    );
+    // The daemon was stopped and the install replaced before the setting was read.
+    assert_eq!(
+        stdout(&out),
+        format!("chocofactoryd stopped (pid {})\n", old.pid)
+    );
+    assert!(matches!(env.lock(), LockState::NotRunning { .. }));
+    let after = env.inodes();
+    assert_ne!(before.0, after.0);
+    assert_ne!(before.1, after.1);
+    let marker: Value =
+        serde_json::from_str(&std::fs::read_to_string(env.marker()).unwrap()).unwrap();
+    assert_eq!(marker["version"], VERSION);
+    assert_eq!(env.leftovers(), Vec::<String>::new());
+}

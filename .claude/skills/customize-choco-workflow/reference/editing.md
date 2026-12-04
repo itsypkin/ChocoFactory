@@ -171,7 +171,10 @@ A role has `cli`, `model` and `system_prompt_file`. Other fields:
   `enableAllProjectMcpServers`, `enabledMcpjsonServers` and
   `disabledMcpjsonServers`. An isolated role's `env` must be a mapping. Not for
   `cli: omp` roles. Put secrets in the daemon's environment, not here: `ps`
-  shows the settings. See
+  shows the settings. (If config.yaml has
+  [`daemon.env`](https://github.com/itsypkin/ChocoFactory/blob/main/docs/cli.md#the-daemons-environment)
+  with `clear: true`, a secret reaches the daemon only when named in `pass` or
+  `set`.) See
   [`claude_settings`](https://github.com/itsypkin/ChocoFactory/blob/main/docs/workflows.md#claude_settings-claude-code-settings-for-chocos-agents).
 
 More: [how a role is configured](https://github.com/itsypkin/ChocoFactory/blob/main/docs/models.md#how-a-role-is-configured),

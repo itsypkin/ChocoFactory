@@ -117,6 +117,83 @@ Three environment variables are worth knowing as a user:
 The full list of daemon variables, and how to run the daemon by hand, is in
 [CONTRIBUTING.md](../CONTRIBUTING.md).
 
+### The daemon's environment
+
+Agents and shell stages inherit the daemon's environment. By default the daemon
+inherits it from the shell that launched it, with that shell's SSH agent socket,
+terminal variables and exported credentials. `daemon.env` in
+`~/.config/chocofactory/config.yaml` says what the daemon is launched with
+instead:
+
+```yaml
+daemon:
+  env:
+    clear: true                      # start from an empty environment
+    pass: [HOME, USER, SHELL, LANG]  # copy these from the launching shell
+    set:                             # fixed values, applied last
+      PATH: "/Users/you/.local/bin:/usr/local/bin:/usr/bin:/bin"
+```
+
+- `clear` is `true` or `false` (default `false`).
+- `pass` is a list of names (default empty). With `clear: true`, each one that
+  is set in the launching shell is copied, an empty value included, and an unset
+  one stays unset. With `clear: false` it does nothing, because everything is
+  inherited.
+- `set` maps names to string values (default empty). It is applied last, so it
+  wins over `pass` and over an inherited value. Values are literal: no `$VAR` or
+  `~` expansion and no shell. Quote a number or a boolean (`"1"`, `"true"`).
+- Names are case-sensitive. Without `daemon.env`, or with `env: {}`, the daemon
+  inherits the launching shell's environment.
+
+With `clear: true`, choco puts none of these back for you:
+
+- **`PATH`**: `claude`, `omp`, `git`, `gh` and your stages' commands are found
+  through it. It must also reach the build and test tools agents run, such as
+  `cargo` on a Rust repo. List the folders where yours are installed
+  (`command -v claude omp git gh cargo` shows them), not the example's.
+- **`HOME`**: pass it. The daemon keeps its database, lock and config under it,
+  and `claude`, `git` and `gh` find their config under it. `choco` itself reads
+  `config.yaml` and the lock under your shell's `HOME` whatever you give the
+  daemon. A daemon given no `HOME` exits at start. One given a different `HOME`
+  works in that folder, where `choco` doesn't look: the start fails after 30 s
+  and leaves that daemon running.
+- **Keys and logins**: whatever your agents and workflows need, such as
+  `ANTHROPIC_API_KEY` or `GH_TOKEN`, and any `CHOCOFACTORY_*` variable or
+  `RUST_LOG` you rely on. Every agent and shell stage can read what you pass or
+  set, `SSH_AUTH_SOCK` included, and a `set` value sits in `config.yaml` as plain
+  text.
+
+`choco server start --port`, and the port that `restart` and `update` keep, win
+over a `CHOCOFACTORY_PORT` from `daemon.env`.
+
+**When it applies.** `choco` reads it only when it launches a new daemon:
+`choco server start`, `choco server restart`, and `choco update` when it
+restarts a running daemon of this install. A running daemon keeps what it was
+launched with. `start` leaves a running daemon alone, a refused `restart` or
+`update` launches nothing, and so do `update --check`, an up-to-date `update`
+and an `update` with no daemon of this install running. Editing the file or
+`choco task retry` changes nothing: run `choco server restart`. `choco update`
+applies the setting as the `choco` that runs the update reads it, so after
+updating from a release without `daemon.env`, run `choco server restart`.
+Running `chocofactoryd` yourself skips the setting.
+
+**A config that is refused.** A launch fails with exit 1 when `config.yaml`
+can't be read or doesn't parse as YAML, even with no `daemon.env` in it, when
+its top level isn't a mapping, or when `daemon` or `daemon.env` has the wrong
+shape, a repeated key or, in `env`, a key other than the three. The error names
+the file, and the field or the YAML line where it can, but no value. A missing
+file is no setting. Other keys are not checked here, so a misspelled `daemon:`
+or `env:` means no setting, and nothing reports which variables a daemon got.
+`restart` stops the old daemon before it reads the file, and `update` stops it
+and replaces the binaries (or fails to) before that, so after such a refusal
+(`chocofactoryd did not restart: …`) no daemon is running: fix the file, then
+`choco server start`, with `--port` if yours isn't on 4141.
+
+This sets what the daemon is launched with; it is not a sandbox. Choco's own
+variables, a stage's `env:` and a role's `claude_settings` still apply on top,
+agents can still read your files, and a process that reads your shell profile
+gets what the profile exports.
+
 ## Updating
 
 ```
@@ -134,7 +211,8 @@ makes `update` print nothing on stdout: its messages (`choco is up to date`,
 daemon from another directory) go to stderr. A daemon running from the install directory is stopped and restarted
 on the same port with the new binary; if an agent turn or shell step is in
 flight, `update` refuses (exit 3) unless `--force`, which parks that work like
-`choco server stop --force` (`choco task retry` continues it). A daemon running
+`choco server stop --force` (`choco task retry` continues it). The new daemon
+is launched with [`daemon.env`](#the-daemons-environment) applied. A daemon running
 from another directory is left alone. The built-in workflows are inside the
 binary, so they update with it.
 
@@ -666,11 +744,11 @@ single-shot agent turns only (every branch of a parallel group included).
 Chat sessions, shell steps and polls never wait and never take a slot.
 
 - **The server cap**: `max_agents: N` at the top level of
-  `~/.config/chocofactory/config.yaml`. It is read at every decision, so an
-  edit applies within seconds, with no restart. Unset, empty or `0` means no
-  limit. A value that is not a non-negative whole number (`two`, `-1`, `1.5`)
-  is an error, never "no limit". Other keys are ignored as ever, so a typo such
-  as `max_agent:` means no limit; the `agent slots` line of `choco server
+  `~/.config/chocofactory/config.yaml`. The daemon reads it at every decision,
+  so an edit to it applies within seconds, with no restart. Unset, empty or `0`
+  means no limit. A value that is not a non-negative whole number (`two`, `-1`, `1.5`)
+  is an error, never "no limit". A key choco doesn't know is ignored, so a typo
+  such as `max_agent:` means no limit; the `agent slots` line of `choco server
   status` always prints the limit (`no limit` when unset).
 - **A project cap**: `choco project create <name> --max-agents N`, or
   `choco project update <project> --max-agents N`. `0` removes it. A project
