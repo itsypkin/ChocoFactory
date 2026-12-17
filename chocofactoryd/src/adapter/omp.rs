@@ -421,12 +421,13 @@ impl AgentAdapter for OmpAdapter {
 // Spawn pieces
 // ---------------------------------------------------------------------------
 
-/// A project id is safe to build a path from only when it is exactly one
-/// plain path component.
+/// The refusal of an MCP policy key on an omp role (#419).
 fn unsupported_mcp_key(role: &str, key: &str) -> String {
     format!("role '{role}' sets '{key}', which is only supported for cli: claude (not cli: omp)")
 }
 
+/// A project id is safe to build a path from only when it is exactly one
+/// plain path component.
 fn valid_project_id(id: &str) -> bool {
     let mut components = Path::new(id).components();
     matches!(

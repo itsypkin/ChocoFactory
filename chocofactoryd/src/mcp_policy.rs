@@ -14,6 +14,8 @@ use serde_yaml::Value as Yaml;
 
 use chocofactory_core::mcp::MCP_SERVER_NAME;
 
+use crate::serde_util::RawMapOrKind;
+
 /// The two optional values, as one policy. `None` is unset (missing or
 /// `null` in the workflow); `Some` of an empty map or list is set and empty.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -24,7 +26,10 @@ pub struct McpPolicy {
     pub denied_tools: Option<Vec<McpDeny>>,
 }
 
-/// One declared server: the transport and nothing a secret could sit in.
+/// One declared server: the transport only. There is no member for a
+/// credential (`env`, `headers` are refused at load), but a URL or an
+/// argument is stored as written, so a secret put there would be too: the
+/// docs say never to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum McpServer {
     Stdio {
@@ -90,9 +95,14 @@ impl McpPolicy {
             .collect()
     }
 
-    /// Converts the raw YAML of the two role keys. Missing and `null` are
-    /// unset; any other shape problem is a [`McpProblem`] naming the key.
-    pub fn from_yaml(servers: Option<Yaml>, denied: Option<Yaml>) -> Result<Self, McpProblem> {
+    /// Converts the raw YAML of the two role keys. `None` is unset: the
+    /// loader's field decoders turn a missing key and a `null` into `None`
+    /// before this is called, so a `Some` is never `null`. Any other shape
+    /// problem is a [`McpProblem`] naming the key.
+    pub fn from_yaml(
+        servers: Option<RawMapOrKind>,
+        denied: Option<Yaml>,
+    ) -> Result<Self, McpProblem> {
         let servers = servers
             .map(|value| {
                 parse_servers(value).map_err(|problem| McpProblem {
@@ -154,12 +164,12 @@ fn kind_name(value: &Yaml) -> &'static str {
     }
 }
 
-fn parse_servers(value: Yaml) -> Result<IndexMap<String, McpServer>, String> {
-    let Yaml::Mapping(mapping) = value else {
-        return Err(format!(
-            "must be a mapping of server names, not {}",
-            kind_name(&value)
-        ));
+fn parse_servers(value: RawMapOrKind) -> Result<IndexMap<String, McpServer>, String> {
+    let mapping = match value {
+        RawMapOrKind::Map(mapping) => mapping,
+        RawMapOrKind::Other(kind) => {
+            return Err(format!("must be a mapping of server names, not {kind}"));
+        }
     };
     let mut servers = IndexMap::new();
     for (name, entry) in mapping {
@@ -168,7 +178,7 @@ fn parse_servers(value: Yaml) -> Result<IndexMap<String, McpServer>, String> {
         };
         if !is_plain_name(&name) {
             return Err(format!(
-                "has the server name '{name}'; names are letters, digits, '_' and '-'"
+                "has the server name '{name}'; names are nonempty ASCII letters, digits, '_' and '-'"
             ));
         }
         if name == MCP_SERVER_NAME {
@@ -177,8 +187,7 @@ fn parse_servers(value: Yaml) -> Result<IndexMap<String, McpServer>, String> {
             ));
         }
         let server = parse_server(entry).map_err(|problem| format!("server '{name}' {problem}"))?;
-        // `serde_yaml` already rejects a repeated key while it reads the
-        // mapping, so a name is unique here.
+        // The loader's duplicate-key guard already refused a repeated name.
         servers.insert(name, server);
     }
     Ok(servers)
@@ -302,7 +311,7 @@ fn parse_denies(value: Yaml) -> Result<Vec<McpDeny>, String> {
             parse_deny(&text).ok_or_else(|| {
                 format!(
                     "entry {position} must be 'server/tool' or 'server/*', where each part is \
-                     letters, digits, '_' and '-'"
+                     nonempty ASCII letters, digits, '_' and '-'"
                 )
             })
         })

@@ -876,9 +876,13 @@ struct RawRole {
     #[serde(default)]
     disallowed_tools: Vec<String>,
     /// Chosen MCP servers (#419), raw: converted by `McpPolicy::from_yaml`.
-    /// `null` is unset, like a missing key.
-    #[serde(default)]
-    mcp_servers: Option<serde_yaml::Value>,
+    /// `null` is unset, like a missing key; a repeated server name is refused
+    /// by the shared duplicate-key guard.
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_util::deserialize_optional_raw_map"
+    )]
+    mcp_servers: Option<crate::serde_util::RawMapOrKind>,
     /// MCP tools Claude Code must hide (#419), raw like `mcp_servers`.
     #[serde(default)]
     disallowed_mcp_tools: Option<serde_yaml::Value>,
@@ -2952,6 +2956,7 @@ stages:
       notion: { type: http, url: https://mcp.notion.com/mcp }
       logs: { type: stdio, command: /usr/local/bin/logs-mcp, args: [--read-only] }
       Feed_2-b: { type: sse, url: 'https://feed.example/sse' }
+      bare: { type: stdio, command: /usr/local/bin/bare-mcp }
     disallowed_mcp_tools: [notion/notion-delete-page, Logs_2/*, absent/Tool-9]";
 
     #[test]
@@ -2961,7 +2966,15 @@ stages:
         let servers = policy.servers.unwrap();
         assert_eq!(
             servers.keys().collect::<Vec<_>>(),
-            ["notion", "logs", "Feed_2-b"]
+            ["notion", "logs", "Feed_2-b", "bare"]
+        );
+        // A stdio server without `args` keeps none, which differs from `[]`.
+        assert_eq!(
+            servers["bare"],
+            McpServer::Stdio {
+                command: "/usr/local/bin/bare-mcp".into(),
+                args: None
+            }
         );
         assert_eq!(
             servers["notion"],
@@ -3073,6 +3086,21 @@ stages:
                 "mcp_servers: { a: { type: ws, url: u } }".into(),
                 "mcp_servers",
                 "server 'a' needs 'type' to be stdio",
+            ),
+            (
+                "mcp_servers: { a: { type: null, command: /bin/x } }".into(),
+                "mcp_servers",
+                "server 'a' needs 'type' to be stdio, http or sse, not null",
+            ),
+            (
+                "mcp_servers: { a: { type: 5, url: u } }".into(),
+                "mcp_servers",
+                "server 'a' needs 'type' to be stdio, http or sse, not a number",
+            ),
+            (
+                format!("mcp_servers: {{ a: {{ {stdio}, 5: x }} }}"),
+                "mcp_servers",
+                "server 'a' has a member name that is not a string",
             ),
             (
                 "mcp_servers: { a: { type: stdio } }".into(),
@@ -3226,19 +3254,46 @@ stages:
 
     #[test]
     fn headers_and_env_are_refused_whatever_their_value_and_never_echoed() {
-        for (transport, member, destination) in [
+        // Each forbidden key has its own secret, and the same refusal comes
+        // whether the transport next to it is valid, missing a required
+        // member, or of a wrong type.
+        for (transport, member, destination, canary) in [
             (
                 "type: http, url: https://h.example/mcp",
                 "headers",
                 "login stored in Claude Code",
+                "canary-hdr-9f3a",
             ),
             (
                 "type: stdio, command: /bin/x",
                 "env",
                 "daemon's launch environment",
+                "canary-env-62c1",
+            ),
+            (
+                "type: 5",
+                "headers",
+                "login stored in Claude Code",
+                "canary-hdr-9f3a",
+            ),
+            (
+                "type: http",
+                "headers",
+                "login stored in Claude Code",
+                "canary-hdr-9f3a",
+            ),
+            (
+                "type: null, command: 7",
+                "env",
+                "daemon's launch environment",
+                "canary-env-62c1",
             ),
         ] {
-            for value in ["{ Authorization: 'Bearer canary-9f3a' }", "{}", "null"] {
+            for value in [
+                format!("{{ Authorization: '{canary}' }}"),
+                "{}".into(),
+                "null".into(),
+            ] {
                 let fields =
                     format!("    mcp_servers: {{ a: {{ {transport}, {member}: {value} }} }}");
                 let err = mcp_role(&fields).unwrap_err();
@@ -3252,7 +3307,8 @@ stages:
                         && text.contains(destination),
                     "{fields}: {text}"
                 );
-                assert!(!text.contains("canary-9f3a"), "{fields}: {text}");
+                assert!(!text.contains(canary), "{fields}: {text}");
+                assert!(!text.contains("canary-"), "{fields}: {text}");
             }
         }
     }
