@@ -421,7 +421,8 @@ The role's effort comes from its model string
 
 By default an agent role runs isolated from the operator's own Claude Code
 setup: no `~/.claude/CLAUDE.md`, no user plugins, hooks or output style, no
-MCP servers other than the daemon's, no skills, no memory, no
+MCP servers other than the daemon's and the ones the role's workflow chooses
+([below](#chosen-mcp-servers-and-blocked-tools)), no skills, no memory, no
 built-in `ReportFindings` tool, and no timer or wait tools (`ScheduleWakeup`,
 `Monitor`, `CronCreate`, `CronDelete`, `CronList`, `RemoteTrigger`):
 an agent that ends its turn to wait on its own timer races the daemon's
@@ -447,6 +448,9 @@ carry the `Co-Authored-By` trailer. Two ways to change that:
 - **`claude_settings`** on the role (below) passes Claude Code settings to
   the role's agents without loosening anything else. It works in a repo you
   don't own, which committing `.claude/settings.json` does not.
+- **`mcp_servers`** on the role gives its agents only the MCP servers the
+  workflow names, and `disallowed_mcp_tools` hides chosen MCP tools. See
+  [Chosen MCP servers and blocked tools](#chosen-mcp-servers-and-blocked-tools).
 - **`inherit_operator_config: true`** on the role brings in your whole setup:
   settings, plugins, hooks, MCP servers and `~/.claude/CLAUDE.md`.
 
@@ -464,7 +468,7 @@ roles:
     inherit_operator_config: true   # your full setup, minus cron/remote-trigger tools
 ```
 
-`skills`/`memory` can't be combined with `inherit_operator_config`.
+`skills`/`memory`/`mcp_servers` can't be combined with `inherit_operator_config`.
 
 ### `claude_settings`: Claude Code settings for choco's agents
 
@@ -568,7 +572,8 @@ runs on either, but the two never share:
   "not initialised"; if you see that, the turn ran without memory. If that matters,
   `choco task retry` re-runs the stage once the task is stuck.
 
-None of `skills`, `memory` or `inherit_operator_config` can be set from task config (`--config`, `--role-*`) or the global
+None of `skills`, `memory`, `inherit_operator_config`, `mcp_servers` or
+`disallowed_mcp_tools` can be set from task config (`--config`, `--role-*`) or the global
 config file: only a workflow definition can loosen what its agents see.
 `claude_settings` may also come from the global config file, minus the
 workflow-only keys above, and never from task config. The
@@ -581,6 +586,70 @@ Each session's `session_meta` event records what it actually ran with: the
 CLI version, model, tools, MCP servers, plugins, skills, the isolation
 it was launched under, and the key names (never the values) of its
 `claude_settings`.
+
+### Chosen MCP servers and blocked tools
+
+A role on `cli: claude` can name the MCP servers its agents get, and hide
+chosen MCP tools, without turning on `inherit_operator_config` (which brings in
+your whole setup):
+
+```yaml
+roles:
+  investigator:
+    cli: claude
+    mcp_servers:
+      notion: { type: http, url: https://mcp.notion.com/mcp }
+      logs: { type: stdio, command: /usr/local/bin/logs-mcp, args: [--read-only] }
+    disallowed_mcp_tools: [notion/notion-delete-page]
+```
+
+- **`mcp_servers`** is a mapping from a server name to `type: stdio` with a
+  nonblank `command` (and optional `args`, a list of strings), or `type: http`
+  or `type: sse` with a nonblank `url`. The agent gets these next to choco's own
+  server and nothing else from your setup. Choco doesn't connect to them, look
+  for the executable or read the URL. A server name is made of letters, digits,
+  `_` and `-`, and `chocofactory` is choco's own. An empty `{}` is allowed and
+  adds nothing. It can't be combined with `inherit_operator_config`.
+- **`disallowed_mcp_tools`** is a list of `server/tool` or `server/*` entries
+  that Claude Code hides from the role, in either mode (an inheriting role may
+  use it too). The server and the tool are written as Claude Code exposes
+  them, and each is made of letters, digits, `_` and `-`; `*` stands only for a
+  whole tool part. Anything else, parentheses, dots and extra slashes
+  included, is refused when the workflow loads. `notion/notion-delete-page`
+  becomes `mcp__notion__notion-delete-page` and `notion/*` becomes
+  `mcp__notion`, and Claude Code's own matching decides what each covers; choco
+  doesn't check that the server or tool exists, so a typo hides nothing. A
+  server whose name starts with another server's name plus '__' can lose tools
+  too when the shorter name is blocked. Blocking a whole server only hides its
+  tools: the server still starts and can still report a warning. Don't block
+  choco's own `report_outcome` tool, or the turn can't report.
+- **Only a workflow sets them.** Task config (`--config`, `--role-*`,
+  `choco task reconfigure`) and the global config can't, and a role on
+  `cli: omp` that sets either key, even empty, is refused where an unknown `cli`
+  is: when the workflow loads, when a task is created or reconfigured, and at
+  turn start. A live chat session keeps the tools it started with; a role edit
+  needs a new process (a new turn or retry) to change them.
+- **Not a sandbox.** Blocking a tool doesn't revoke the server's own access, and
+  a role that has `Bash` or another tool can still reach what it reaches. A
+  stdio server runs as the daemon's user with the daemon's environment.
+- **No secrets in the workflow.** `env` and `headers` on a server are refused,
+  and `args` and URLs are visible in `ps`. A stdio server's token belongs in the
+  daemon's launch environment: with
+  [`daemon.env`](cli.md#the-daemons-environment), name it in `pass` or `set`
+  (under `clear: true`) and run `choco server restart`. A hosted server that
+  needs a login, Notion for one, is registered once in Claude Code with the same
+  name and URL as the workflow (`claude mcp add --transport http notion
+  https://mcp.notion.com/mcp`), then logged in through `/mcp` in Claude Code.
+  Claude Code reuses that login for choco's agents, whatever registration scope
+  or task folder. Choco never reads or manages these logins.
+- **Startup warnings.** From the first main `init` of each CLI process, choco
+  adds one `error` event (and one daemon-log warning) per listed server that
+  Claude Code reports as `failed` or `needs-auth`:
+  `Claude Code reported MCP server 'notion' as 'needs-auth' at startup`. It
+  says what Claude Code reported, not why. The turn is not failed by it and can
+  still finish without that server's tools. Other statuses, servers you didn't
+  list and anything after startup are not reported, and a retry reports what
+  its own startup says. `session_meta` shows what the session actually had.
 
 ## Read-only roles
 

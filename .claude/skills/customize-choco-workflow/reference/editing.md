@@ -161,6 +161,15 @@ A role has `cli`, `model` and `system_prompt_file`. Other fields:
   a claude role and a memory choco keeps per project on an omp role.
   `skills` and `memory` can't go with `inherit_operator_config`. See
   [what an agent inherits](https://github.com/itsypkin/ChocoFactory/blob/main/docs/workflows.md#what-an-agent-inherits-from-your-claude-setup).
+- `mcp_servers` (name -> `type: stdio` with `command` and optional `args`, or
+  `type: http`/`sse` with `url`) gives a claude role those MCP servers without
+  `inherit_operator_config`, which it can't be combined with, and
+  `disallowed_mcp_tools: [server/tool, server/*]` hides MCP tools (names as
+  Claude Code exposes them, letters, digits, `_` and `-`). Workflow-only, not
+  for `cli: omp` roles, no `env`/`headers`. A server whose name starts with
+  another server's name plus '__' can lose tools too when the shorter name is
+  blocked. See
+  [chosen MCP servers and blocked tools](https://github.com/itsypkin/ChocoFactory/blob/main/docs/workflows.md#chosen-mcp-servers-and-blocked-tools).
 
 - `claude_settings` is a mapping of Claude Code settings for the role's agents,
   passed in `--settings`. It has two layers, `config.yaml` (`roles.<name>`) and

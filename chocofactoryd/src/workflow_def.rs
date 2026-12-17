@@ -2914,6 +2914,33 @@ stages:
         }
     }
 
+    /// The example under "Chosen MCP servers and blocked tools" in
+    /// `docs/workflows.md` loads, through the same parser as any workflow.
+    #[test]
+    fn the_documented_mcp_example_loads() {
+        let docs = include_str!("../../docs/workflows.md");
+        let section = docs
+            .split("### Chosen MCP servers and blocked tools")
+            .nth(1)
+            .unwrap();
+        let block = section
+            .split("```yaml\n")
+            .nth(1)
+            .unwrap()
+            .split("```")
+            .next()
+            .unwrap();
+        let yaml = format!(
+            "name: w\n{block}stages:\n  s:\n    kind: agent_turn\n    role: investigator\n    on: {{}}\n"
+        );
+        let dir = TempDir::new();
+        let policy = WorkflowDefinition::parse(&yaml, &dir.path).unwrap().roles["investigator"]
+            .mcp
+            .clone();
+        assert_eq!(policy.servers.unwrap().len(), 2);
+        assert_eq!(policy.denied_tools.unwrap().len(), 1);
+    }
+
     fn mcp_role(fields: &str) -> Result<RoleDef, WorkflowDefError> {
         let dir = TempDir::new();
         WorkflowDefinition::parse(&role_yaml(false, fields), &dir.path)
@@ -3141,6 +3168,7 @@ stages:
     #[test]
     fn a_blocked_tool_must_be_a_plain_server_slash_tool_or_server_slash_star() {
         for bad in [
+            "logs/read(value:x)",
             "logs",
             "/read",
             "logs/",
@@ -3153,7 +3181,6 @@ stages:
             "logs/**",
             "logs.one/read",
             "logs/ré-ad",
-            "logs/read(value:x)",
             "logs(x)/read",
             "logs/read:x",
         ] {

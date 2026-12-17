@@ -47,7 +47,7 @@ choco task create --project myproj --workflow coding-task \
 - They can't change stages, routing, prompts other than the system prompt,
   or the role fields only a workflow can set: `read_only`,
   `disallowed_tools`, `skills`, `memory`, `inherit_operator_config`,
-  `claude_settings`. Task config ignores those keys.
+  `mcp_servers`, `disallowed_mcp_tools`, `claude_settings`. Task config ignores those keys.
 - The machine-wide `~/.config/chocofactory/config.yaml` ranks below a
   workflow's `roles:`. The built-ins set the CLI, model and system prompt
   of every role, so it doesn't change those fields of a built-in role. It

@@ -135,7 +135,7 @@ pub enum Isolation {
     /// operator is the one talking to the agent.
     InheritOperatorConfig,
     /// Only the task repo's own settings and `CLAUDE.md`, only the daemon's
-    /// MCP server, no `ReportFindings`, and no memory unless `memory`.
+    /// MCP server and the ones the role's workflow chose, no `ReportFindings`, and no memory unless `memory`.
     Isolated {
         /// The skills this turn may invoke. Empty means none: the `Skill`
         /// tool itself is removed.
