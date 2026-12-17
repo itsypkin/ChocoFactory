@@ -13622,6 +13622,7 @@ async fn cancel_kills_every_live_session_of_the_task_not_just_the_current_one() 
     let engine = engine_with_adapter(pool.clone(), &wrapper.display().to_string());
     let task_id = seed_task(&pool, "single").await;
     let cfg = crate::adapter::RoleConfig {
+        mcp: Default::default(),
         context: None,
         claude_settings: Default::default(),
         role: "coder".to_string(),

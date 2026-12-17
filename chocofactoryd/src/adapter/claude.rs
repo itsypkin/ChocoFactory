@@ -11,6 +11,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::claude_settings::ClaudeSettings;
+use crate::mcp_policy::McpPolicy;
 
 use super::{
     AdapterError, AgentAdapter, AgentEvent, AgentHandle, BackgroundJob, BillingMode,
@@ -97,6 +98,7 @@ impl AgentAdapter for ClaudeAdapter {
         role: &str,
         isolation: &Isolation,
         claude_settings: &ClaudeSettings,
+        _mcp: &McpPolicy,
     ) -> Result<(), String> {
         // An isolated role's `env` gets choco's sentinel variable added (see
         // `isolated_settings`), which needs a mapping to add it to. A `null`
@@ -183,6 +185,17 @@ fn merge_role_tools(disallowed: &mut Vec<&str>, tools: &[RoleTool]) {
             disallowed.push(name);
         }
     }
+}
+
+/// The role's blocked MCP tools (#419), appended in declaration order to the
+/// one comma-delimited `--disallowedTools` value. Claude Code's own matching
+/// decides what each token covers.
+fn with_mcp_denies(mut value: String, mcp: &McpPolicy) -> String {
+    for rule in mcp.claude_deny_rules() {
+        value.push(',');
+        value.push_str(&rule);
+    }
+    value
 }
 
 fn spawn(
@@ -303,17 +316,23 @@ fn spawn(
     // the only MCP server the tool was deferred, and in #61 two reviewers
     // never loaded it at all. A single-shot turn now can't complete without
     // this call, so it has to be in the tool list from the first token.
-    let mcp_config = json!({
-        "mcpServers": {
-            (MCP_SERVER_NAME): {
-                "type": "stdio",
-                "command": choco_binary,
-                "args": mcp_args,
-                "alwaysLoad": true,
-            }
-        }
-    })
-    .to_string();
+    //
+    // The role's own servers (#419) go in first and choco's last, so a
+    // definition under the reserved name could never replace it.
+    let mut servers = serde_json::Map::new();
+    for (name, server) in cfg.mcp.servers.iter().flatten() {
+        servers.insert(name.clone(), server.to_json());
+    }
+    servers.insert(
+        MCP_SERVER_NAME.to_string(),
+        json!({
+            "type": "stdio",
+            "command": choco_binary,
+            "args": mcp_args,
+            "alwaysLoad": true,
+        }),
+    );
+    let mcp_config = json!({ "mcpServers": servers }).to_string();
     command.arg("--mcp-config").arg(mcp_config);
 
     // #90: what the turn may pick up from the operator's own machine. Each
@@ -329,7 +348,7 @@ fn spawn(
     //   files in folders above the repo from loading. The task repo's
     //   committed `.claude/settings.json` still applies.
     // - `--strict-mcp-config` drops the operator's MCP servers, leaving only
-    //   ours.
+    //   ours and the ones the role's workflow chose (`mcp_servers`, #419).
     // - `--settings` (`isolated_settings`) starts from the role's own
     //   `claude_settings` (#346: the operator's way to pass non-secret login,
     //   routing and attribution settings to choco's agents, since the user
@@ -361,7 +380,9 @@ fn spawn(
         Isolation::InheritOperatorConfig => {
             let mut disallowed: Vec<&str> = CHAT_BLOCKED_TOOLS.to_vec();
             merge_role_tools(&mut disallowed, &cfg.disallowed_tools);
-            command.arg("--disallowedTools").arg(disallowed.join(","));
+            command
+                .arg("--disallowedTools")
+                .arg(with_mcp_denies(disallowed.join(","), &cfg.mcp));
             // The role's own settings, alone and exactly once: no choco scope
             // keys, and they beat the operator's user settings (#346).
             if !cfg.claude_settings.is_empty() {
@@ -394,7 +415,9 @@ fn spawn(
                 disallowed.push("Skill");
             }
             merge_role_tools(&mut disallowed, &cfg.disallowed_tools);
-            command.arg("--disallowedTools").arg(disallowed.join(","));
+            command
+                .arg("--disallowedTools")
+                .arg(with_mcp_denies(disallowed.join(","), &cfg.mcp));
             Some(initialize_line(skills))
         }
     };
@@ -480,6 +503,12 @@ fn spawn(
         cfg.isolation.describe(),
         cfg.isolation.clone(),
         cfg.claude_settings.keys_sorted(),
+        cfg.mcp
+            .servers
+            .iter()
+            .flatten()
+            .map(|(name, _)| name.clone())
+            .collect(),
         gate_tx,
     ));
 
@@ -688,6 +717,7 @@ async fn run_stdout_reader(
     isolation: Value,
     role_isolation: Isolation,
     claude_settings_keys: Vec<String>,
+    declared_mcp_servers: Vec<String>,
     mut gate: Option<GateSenders>,
 ) {
     let mut lines = BufReader::new(stdout).lines();
@@ -695,6 +725,9 @@ async fn run_stdout_reader(
     let mut billing = BillingMode::Unknown;
     // At most one `SettingsNotApplied` per spawn.
     let mut settings_event_sent = false;
+    // Only the first main `init` of this process is read for MCP startup
+    // statuses (#419), whatever it holds.
+    let mut mcp_init_read = false;
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
             continue;
@@ -789,7 +822,48 @@ async fn run_stdout_reader(
                 return;
             }
         }
+        if top_level_init && !std::mem::replace(&mut mcp_init_read, true) {
+            for message in mcp_startup_problems(&value, &declared_mcp_servers) {
+                tracing::warn!("{message}");
+                if events_tx.send(AgentEvent::Error { message }).is_err() {
+                    return;
+                }
+            }
+        }
     }
+}
+
+/// What Claude Code's startup `init` says about the servers the role's
+/// workflow declared (#419): one message per declared name it reports as
+/// `failed` or `needs-auth`, the first such entry winning. Reads only each
+/// entry's string `name` and `status`; anything else, an undeclared name
+/// (choco's own included) and every other status is ignored. The message is an
+/// observation of the startup status, not a diagnosis, and holds no URL,
+/// config or detail from the line.
+fn mcp_startup_problems(init: &Value, declared: &[String]) -> Vec<String> {
+    let Some(entries) = init.get("mcp_servers").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut reported: Vec<&str> = Vec::new();
+    let mut messages = Vec::new();
+    for entry in entries {
+        let (Some(name), Some(status)) = (
+            entry.get("name").and_then(Value::as_str),
+            entry.get("status").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if declared.iter().any(|d| d == name)
+            && matches!(status, "failed" | "needs-auth")
+            && !reported.contains(&name)
+        {
+            reported.push(name);
+            messages.push(format!(
+                "Claude Code reported MCP server '{name}' as '{status}' at startup"
+            ));
+        }
+    }
+    messages
 }
 
 /// A per-spawn sentinel for the settings check: a variable name
@@ -1975,6 +2049,7 @@ mod tests {
     async fn start_spawns_process_and_streams_events() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2029,6 +2104,7 @@ mod tests {
     async fn resume_passes_session_id_through_to_the_cli() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2064,6 +2140,7 @@ mod tests {
     async fn a_sandboxed_spawn_bypasses_claudes_own_permission_prompts() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2101,6 +2178,7 @@ mod tests {
     async fn an_unsandboxed_spawn_leaves_claudes_permission_prompts_enabled() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2136,6 +2214,7 @@ mod tests {
     async fn a_turn_with_no_outcomes_still_gets_the_tool_but_no_routing_instruction() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2176,6 +2255,7 @@ mod tests {
     async fn a_turn_with_outcomes_gets_a_routing_instruction_naming_them() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2244,6 +2324,7 @@ mod tests {
     async fn a_turn_with_report_sections_passes_them_to_the_tool() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2328,6 +2409,7 @@ mod tests {
     ) -> HashMap<String, String> {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2461,6 +2543,7 @@ mod tests {
     fn an_omp_only_level_fails_the_spawn_naming_role_and_suffix() {
         let adapter = ClaudeAdapter::with_binary("/nonexistent/never-spawned");
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2499,6 +2582,7 @@ mod tests {
     async fn a_real_claude_turn_runs_with_an_effort_suffix() {
         let adapter = ClaudeAdapter::new();
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2727,6 +2811,7 @@ mod tests {
     async fn an_isolated_spawn_whose_init_has_no_plugins_key_produces_no_warning() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2769,6 +2854,7 @@ mod tests {
         ] {
             let adapter = ClaudeAdapter::with_binary(script.to_str().unwrap().to_string());
             let cfg = RoleConfig {
+                mcp: Default::default(),
                 context: None,
                 claude_settings: Default::default(),
                 role: "coder".to_string(),
@@ -2873,6 +2959,7 @@ mod tests {
         );
         let adapter = ClaudeAdapter::with_binary(script.to_str().unwrap().to_string());
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -3145,6 +3232,7 @@ mod tests {
 
         let adapter = ClaudeAdapter::new();
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -3499,7 +3587,7 @@ mod tests {
         for yaml in ["env: [a]", "env: x", "env: 1", "env: false"] {
             assert_eq!(
                 adapter
-                    .validate_role("coder", &isolated, &settings_of(yaml))
+                    .validate_role("coder", &isolated, &settings_of(yaml), &Default::default())
                     .unwrap_err(),
                 message,
                 "{yaml}"
@@ -3509,7 +3597,8 @@ mod tests {
                     .validate_role(
                         "chat",
                         &Isolation::InheritOperatorConfig,
-                        &settings_of(yaml)
+                        &settings_of(yaml),
+                        &Default::default()
                     )
                     .is_ok(),
                 "chat takes any env: {yaml}"
@@ -3518,7 +3607,7 @@ mod tests {
         for yaml in ["env: {A: b}", "env: ~", "attribution: {commit: ''}", "{}"] {
             assert!(
                 adapter
-                    .validate_role("coder", &isolated, &settings_of(yaml))
+                    .validate_role("coder", &isolated, &settings_of(yaml), &Default::default())
                     .is_ok(),
                 "{yaml}"
             );
@@ -3631,6 +3720,7 @@ mod tests {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"))
             .with_choco_binary(real_choco());
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings,
             role: "coder".to_string(),
@@ -3746,6 +3836,7 @@ mod tests {
             },
         );
         let def = |yaml: &str| crate::workflow_def::RoleDef {
+            mcp: Default::default(),
             claude_settings: settings_of(yaml),
             cli: Some("claude".to_string()),
             model: None,
@@ -3854,6 +3945,7 @@ mod tests {
         async fn run(&self, choco: &str) -> Vec<AgentEvent> {
             let adapter = ClaudeAdapter::with_binary(self.wrapper.clone()).with_choco_binary(choco);
             let cfg = RoleConfig {
+                mcp: Default::default(),
                 context: None,
                 claude_settings: settings_of("attribution: {commit: secret-commit-text}"),
                 role: "coder".to_string(),
@@ -4018,6 +4110,7 @@ mod tests {
         let adapter =
             ClaudeAdapter::with_binary(gate.wrapper.clone()).with_choco_binary(real_choco());
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: settings_of("attribution: {commit: c1}"),
             role: "coder".to_string(),

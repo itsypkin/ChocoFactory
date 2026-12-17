@@ -399,6 +399,7 @@ impl WorkflowEngine {
                 role,
                 &resolved.role_config.isolation,
                 &resolved.role_config.claude_settings,
+                &resolved.role_config.mcp,
             )
             .map_err(EngineError::RoleRejected)?;
         adapter

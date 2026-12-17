@@ -223,6 +223,7 @@ pub fn check_global_roles(
                     name,
                     &Isolation::InheritOperatorConfig,
                     &role.claude_settings,
+                    &crate::mcp_policy::McpPolicy::default(),
                 )
                 .map_err(StartupRoleError::RoleRejected)?;
             if let Some(model) = &role.model {

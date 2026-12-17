@@ -640,7 +640,12 @@ impl SessionManager {
             .map_err(SessionError::UnknownCli)?
             .clone();
         adapter
-            .validate_role(&session_row.role, &cfg.isolation, &cfg.claude_settings)
+            .validate_role(
+                &session_row.role,
+                &cfg.isolation,
+                &cfg.claude_settings,
+                &cfg.mcp,
+            )
             .map_err(SessionError::RoleRejected)?;
         if let Some(model) = &cfg.model {
             adapter
@@ -3047,6 +3052,7 @@ mod tests {
 
     fn role_config() -> RoleConfig {
         RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),

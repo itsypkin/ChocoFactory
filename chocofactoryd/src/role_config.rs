@@ -191,6 +191,9 @@ pub fn resolve(
             isolation: role_def.isolation.clone(),
             // Same rule (#172): a task creator must not loosen enforcement.
             disallowed_tools: role_def.disallowed_tools.clone(),
+            // Same rule (#419): the chosen servers and blocked tools are the
+            // workflow's alone.
+            mcp: role_def.mcp.clone(),
             // Stage- and task-derived, passed straight through (#222).
             role: role_name.to_string(),
             project_id: Some(project_id.to_string()),
@@ -223,6 +226,7 @@ mod tests {
 
     fn role_def(cli: Option<&str>, model: Option<&str>) -> RoleDef {
         RoleDef {
+            mcp: Default::default(),
             claude_settings: Default::default(),
             disallowed_tools: Vec::new(),
             read_only: false,
@@ -505,6 +509,7 @@ mod tests {
     fn a_task_level_system_prompt_file_cannot_override_the_workflow_def_file() {
         let secret = temp_prompt("secret.md", "SHOULD NEVER BE READ");
         let def = RoleDef {
+            mcp: Default::default(),
             claude_settings: Default::default(),
             disallowed_tools: Vec::new(),
             read_only: false,
@@ -677,6 +682,7 @@ mod tests {
         let def_path = temp_prompt("def.md", "from the workflow definition");
         let global_path = temp_prompt("global.md", "from global config");
         let def = RoleDef {
+            mcp: Default::default(),
             claude_settings: Default::default(),
             disallowed_tools: Vec::new(),
             read_only: false,
@@ -737,6 +743,7 @@ mod tests {
     fn task_level_system_prompt_beats_a_workflow_def_file() {
         let def_path = temp_prompt("def.md", "from the workflow definition");
         let def = RoleDef {
+            mcp: Default::default(),
             claude_settings: Default::default(),
             disallowed_tools: Vec::new(),
             read_only: false,
@@ -771,6 +778,7 @@ mod tests {
     #[test]
     fn two_roles_resolve_their_own_separate_system_prompt_files() {
         let coder_def = RoleDef {
+            mcp: Default::default(),
             claude_settings: Default::default(),
             disallowed_tools: Vec::new(),
             read_only: false,
@@ -780,6 +788,7 @@ mod tests {
             isolation: crate::adapter::Isolation::default(),
         };
         let reviewer_def = RoleDef {
+            mcp: Default::default(),
             claude_settings: Default::default(),
             disallowed_tools: Vec::new(),
             read_only: false,
@@ -831,6 +840,7 @@ mod tests {
         let path = temp_prompt("gone.md", "text");
         std::fs::remove_file(&path).unwrap();
         let def = RoleDef {
+            mcp: Default::default(),
             claude_settings: Default::default(),
             disallowed_tools: Vec::new(),
             read_only: false,

@@ -17,6 +17,7 @@ use chocofactory_core::duration::parse_duration;
 
 use crate::adapter::{Isolation, RoleTool};
 use crate::claude_settings::{ClaudeSettings, ShapeError};
+use crate::mcp_policy::{McpPolicy, McpProblem};
 
 /// A parsed, validated workflow definition. `stages` preserves the YAML
 /// file's declaration order because that order carries meaning: the first
@@ -125,6 +126,11 @@ impl WorkflowDefinition {
                         return Err(WorkflowDefError::ReadOnlyRoleWithoutWorktree { role: name });
                     }
                 }
+                let mcp = McpPolicy::from_yaml(role.mcp_servers, role.disallowed_mcp_tools)
+                    .map_err(|problem| WorkflowDefError::InvalidMcp {
+                        role: name.clone(),
+                        problem,
+                    })?;
                 let system_prompt_file = role
                     .system_prompt_file
                     .map(|rel| {
@@ -147,6 +153,7 @@ impl WorkflowDefinition {
                         system_prompt_file,
                         isolation,
                         disallowed_tools,
+                        mcp,
                         read_only: role.read_only,
                     },
                 ))
@@ -627,6 +634,10 @@ pub struct RoleDef {
     /// config is ignored (as `inherit_operator_config` is), so a task creator
     /// cannot loosen enforcement.
     pub disallowed_tools: Vec<RoleTool>,
+    /// Chosen MCP servers and blocked MCP tools (#419), Claude only. Like
+    /// `disallowed_tools`, only a workflow definition can set them: task
+    /// config and the global config cannot.
+    pub mcp: McpPolicy,
     /// The role must not change the task's worktree (#172): the engine
     /// snapshots it before the turn and parks the task as stuck if HEAD, the
     /// branch or `git status` differ afterwards. Workflow-definition only,
@@ -864,6 +875,13 @@ struct RawRole {
     /// Neutral tool names this role may not use (#172).
     #[serde(default)]
     disallowed_tools: Vec<String>,
+    /// Chosen MCP servers (#419), raw: converted by `McpPolicy::from_yaml`.
+    /// `null` is unset, like a missing key.
+    #[serde(default)]
+    mcp_servers: Option<serde_yaml::Value>,
+    /// MCP tools Claude Code must hide (#419), raw like `mcp_servers`.
+    #[serde(default)]
+    disallowed_mcp_tools: Option<serde_yaml::Value>,
     /// The role must not change the task's worktree (#172).
     #[serde(default)]
     read_only: bool,
@@ -899,6 +917,7 @@ impl RawRole {
             for (field, set) in [
                 ("skills", self.skills.is_some()),
                 ("memory", self.memory.is_some()),
+                (crate::mcp_policy::SERVERS_KEY, self.mcp_servers.is_some()),
             ] {
                 if set {
                     return Err(WorkflowDefError::IsolationFieldWithInheritedConfig {
@@ -2093,6 +2112,11 @@ pub enum WorkflowDefError {
         role: String,
         problem: ShapeError,
     },
+    /// A role's `mcp_servers` or `disallowed_mcp_tools` is malformed (#419).
+    InvalidMcp {
+        role: String,
+        problem: McpProblem,
+    },
 }
 
 impl fmt::Display for WorkflowDefError {
@@ -2444,6 +2468,9 @@ impl fmt::Display for WorkflowDefError {
                 "role '{role}' is 'read_only: true' but 'disallowed_tools' doesn't list: \
                  {missing}; a read-only role must deny edit, write and notebook_edit"
             ),
+            WorkflowDefError::InvalidMcp { role, problem } => {
+                write!(f, "role '{role}': {problem}")
+            }
             WorkflowDefError::UnknownCli(err) => write!(f, "{err}"),
             WorkflowDefError::RoleRejected(message) => write!(f, "{message}"),
             WorkflowDefError::InvalidClaudeSettings { role, problem } => {
@@ -2885,6 +2912,340 @@ stages:
                 "for {extra}: got {err}"
             );
         }
+    }
+
+    fn mcp_role(fields: &str) -> Result<RoleDef, WorkflowDefError> {
+        let dir = TempDir::new();
+        WorkflowDefinition::parse(&role_yaml(false, fields), &dir.path)
+            .map(|def| def.roles["reviewer"].clone())
+    }
+
+    const DOCS_MCP_ROLE: &str = "    cli: claude
+    mcp_servers:
+      notion: { type: http, url: https://mcp.notion.com/mcp }
+      logs: { type: stdio, command: /usr/local/bin/logs-mcp, args: [--read-only] }
+      Feed_2-b: { type: sse, url: 'https://feed.example/sse' }
+    disallowed_mcp_tools: [notion/notion-delete-page, Logs_2/*, absent/Tool-9]";
+
+    #[test]
+    fn chosen_mcp_servers_and_blocked_tools_parse_in_order_and_unset_differs_from_empty() {
+        use crate::mcp_policy::{McpDeny, McpServer};
+        let policy = mcp_role(DOCS_MCP_ROLE).unwrap().mcp;
+        let servers = policy.servers.unwrap();
+        assert_eq!(
+            servers.keys().collect::<Vec<_>>(),
+            ["notion", "logs", "Feed_2-b"]
+        );
+        assert_eq!(
+            servers["notion"],
+            McpServer::Http {
+                url: "https://mcp.notion.com/mcp".into()
+            }
+        );
+        assert_eq!(
+            servers["logs"],
+            McpServer::Stdio {
+                command: "/usr/local/bin/logs-mcp".into(),
+                args: Some(vec!["--read-only".into()])
+            }
+        );
+        assert_eq!(
+            servers["Feed_2-b"],
+            McpServer::Sse {
+                url: "https://feed.example/sse".into()
+            }
+        );
+        let deny = |server: &str, tool: Option<&str>| McpDeny {
+            server: server.into(),
+            tool: tool.map(Into::into),
+        };
+        assert_eq!(
+            policy.denied_tools.unwrap(),
+            [
+                deny("notion", Some("notion-delete-page")),
+                deny("Logs_2", None),
+                deny("absent", Some("Tool-9"))
+            ]
+        );
+
+        for unset in [
+            "    cli: x",
+            "    mcp_servers: null\n    disallowed_mcp_tools: null",
+        ] {
+            assert!(mcp_role(unset).unwrap().mcp.is_unset(), "{unset}");
+        }
+        let empty = mcp_role("    mcp_servers: {}\n    disallowed_mcp_tools: []")
+            .unwrap()
+            .mcp;
+        assert_eq!(empty.servers.unwrap().len(), 0);
+        assert_eq!(empty.denied_tools.unwrap().len(), 0);
+        // Each key is set on its own.
+        assert!(
+            mcp_role("    mcp_servers: {}")
+                .unwrap()
+                .mcp
+                .denied_tools
+                .is_none()
+        );
+        assert!(
+            mcp_role("    disallowed_mcp_tools: []")
+                .unwrap()
+                .mcp
+                .servers
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn malformed_mcp_servers_and_blocked_tools_are_refused_with_role_and_key() {
+        let stdio = "type: stdio, command: /bin/x";
+        let cases: Vec<(String, &str, &str)> = vec![
+            ("mcp_servers: []".into(), "mcp_servers", "not a list"),
+            ("mcp_servers: x".into(), "mcp_servers", "not a string"),
+            (
+                "disallowed_mcp_tools: {}".into(),
+                "disallowed_mcp_tools",
+                "not a mapping",
+            ),
+            (
+                "disallowed_mcp_tools: logs/read".into(),
+                "disallowed_mcp_tools",
+                "not a string",
+            ),
+            (
+                format!("mcp_servers: {{ 5: {{ {stdio} }} }}"),
+                "mcp_servers",
+                "not a string",
+            ),
+            (
+                format!("mcp_servers: {{ 'a.b': {{ {stdio} }} }}"),
+                "mcp_servers",
+                "'a.b'",
+            ),
+            (
+                format!("mcp_servers: {{ chocofactory: {{ {stdio} }} }}"),
+                "mcp_servers",
+                "reserved",
+            ),
+            (
+                "mcp_servers: { a: null }".into(),
+                "mcp_servers",
+                "server 'a' must be a mapping, not null",
+            ),
+            (
+                "mcp_servers: { a: x }".into(),
+                "mcp_servers",
+                "server 'a' must be a mapping, not a string",
+            ),
+            (
+                "mcp_servers: { a: { command: /bin/x } }".into(),
+                "mcp_servers",
+                "server 'a' needs a 'type'",
+            ),
+            (
+                "mcp_servers: { a: { type: ws, url: u } }".into(),
+                "mcp_servers",
+                "server 'a' needs 'type' to be stdio",
+            ),
+            (
+                "mcp_servers: { a: { type: stdio } }".into(),
+                "mcp_servers",
+                "server 'a' needs 'command'",
+            ),
+            (
+                "mcp_servers: { a: { type: stdio, command: null } }".into(),
+                "mcp_servers",
+                "'command' to be a string, not null",
+            ),
+            (
+                "mcp_servers: { a: { type: stdio, command: 5 } }".into(),
+                "mcp_servers",
+                "'command' to be a string, not a number",
+            ),
+            (
+                "mcp_servers: { a: { type: stdio, command: '  ' } }".into(),
+                "mcp_servers",
+                "blank 'command'",
+            ),
+            (
+                "mcp_servers: { a: { type: http } }".into(),
+                "mcp_servers",
+                "server 'a' needs 'url'",
+            ),
+            (
+                "mcp_servers: { a: { type: sse, url: true } }".into(),
+                "mcp_servers",
+                "'url' to be a string, not a boolean",
+            ),
+            (
+                "mcp_servers: { a: { type: http, url: '' } }".into(),
+                "mcp_servers",
+                "blank 'url'",
+            ),
+            (
+                format!("mcp_servers: {{ a: {{ {stdio}, color: red }} }}"),
+                "mcp_servers",
+                "member 'color'",
+            ),
+            (
+                "mcp_servers: { a: { type: http, url: u, command: /bin/x } }".into(),
+                "mcp_servers",
+                "member 'command'",
+            ),
+            (
+                format!("mcp_servers: {{ a: {{ {stdio}, url: u }} }}"),
+                "mcp_servers",
+                "member 'url'",
+            ),
+            (
+                format!("mcp_servers: {{ a: {{ {stdio}, args: x }} }}"),
+                "mcp_servers",
+                "'args' to be a list of strings, not a string",
+            ),
+            (
+                format!("mcp_servers: {{ a: {{ {stdio}, args: null }} }}"),
+                "mcp_servers",
+                "'args' to be a list of strings, not null",
+            ),
+            (
+                format!("mcp_servers: {{ a: {{ {stdio}, args: [ok, 7] }} }}"),
+                "mcp_servers",
+                "'args' entry to be a string, not a number",
+            ),
+            (
+                format!("mcp_servers: {{ a: {{ {stdio}, args: [true] }} }}"),
+                "mcp_servers",
+                "not a boolean",
+            ),
+            (
+                "disallowed_mcp_tools: [logs/read, null]".into(),
+                "disallowed_mcp_tools",
+                "entry 2 must be a string, not null",
+            ),
+            (
+                "disallowed_mcp_tools: [7]".into(),
+                "disallowed_mcp_tools",
+                "entry 1 must be a string, not a number",
+            ),
+        ];
+        for (fields, key, expected) in cases {
+            let err = mcp_role(&format!("    {fields}")).unwrap_err();
+            let WorkflowDefError::InvalidMcp { role, problem } = &err else {
+                panic!("{fields}: got {err}");
+            };
+            assert_eq!((role.as_str(), problem.key), ("reviewer", key), "{fields}");
+            assert!(err.to_string().contains(expected), "{fields}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_blocked_tool_must_be_a_plain_server_slash_tool_or_server_slash_star() {
+        for bad in [
+            "logs",
+            "/read",
+            "logs/",
+            "logs/read/x",
+            "logs/a,b",
+            "logs/a b",
+            " logs/read",
+            "lo*/read",
+            "logs/re*",
+            "logs/**",
+            "logs.one/read",
+            "logs/ré-ad",
+            "logs/read(value:x)",
+            "logs(x)/read",
+            "logs/read:x",
+        ] {
+            let err = mcp_role(&format!("    disallowed_mcp_tools: ['{bad}']")).unwrap_err();
+            let WorkflowDefError::InvalidMcp { role, problem } = &err else {
+                panic!("{bad}: got {err}");
+            };
+            assert_eq!(
+                (role.as_str(), problem.key),
+                ("reviewer", "disallowed_mcp_tools")
+            );
+            assert!(
+                err.to_string()
+                    .contains("entry 1 must be 'server/tool' or 'server/*'"),
+                "{bad}: {err}"
+            );
+            assert!(!err.to_string().contains(bad), "{bad} leaked: {err}");
+        }
+        // The bad one among good ones is the one named.
+        let err = mcp_role("    disallowed_mcp_tools: [a/b, c/*, d/e(x)]").unwrap_err();
+        assert!(err.to_string().contains("entry 3"), "{err}");
+    }
+
+    #[test]
+    fn a_duplicate_server_entry_is_refused_even_when_both_would_be_valid() {
+        let err =
+            mcp_role("    mcp_servers: { a: { type: http, url: u1 }, a: { type: http, url: u2 } }")
+                .unwrap_err();
+        assert!(
+            matches!(&err, WorkflowDefError::Yaml(e) if e.to_string().contains("duplicate")),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn a_misspelled_mcp_role_key_fails_the_load() {
+        let err = mcp_role("    disallowed_mcp_tool: [a/b]").unwrap_err();
+        assert!(
+            matches!(&err, WorkflowDefError::Yaml(e) if e.to_string().contains("unknown field `disallowed_mcp_tool`")),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn headers_and_env_are_refused_whatever_their_value_and_never_echoed() {
+        for (transport, member, destination) in [
+            (
+                "type: http, url: https://h.example/mcp",
+                "headers",
+                "login stored in Claude Code",
+            ),
+            (
+                "type: stdio, command: /bin/x",
+                "env",
+                "daemon's launch environment",
+            ),
+        ] {
+            for value in ["{ Authorization: 'Bearer canary-9f3a' }", "{}", "null"] {
+                let fields =
+                    format!("    mcp_servers: {{ a: {{ {transport}, {member}: {value} }} }}");
+                let err = mcp_role(&fields).unwrap_err();
+                let WorkflowDefError::InvalidMcp { role, problem } = &err else {
+                    panic!("{fields}: got {err}");
+                };
+                assert_eq!((role.as_str(), problem.key), ("reviewer", "mcp_servers"));
+                let text = err.to_string();
+                assert!(
+                    text.contains(&format!("server 'a' sets '{member}'"))
+                        && text.contains(destination),
+                    "{fields}: {text}"
+                );
+                assert!(!text.contains("canary-9f3a"), "{fields}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn chosen_mcp_servers_next_to_inherit_operator_config_are_refused_but_blocks_are_not() {
+        for servers in ["{}", "{ a: { type: http, url: u } }"] {
+            let err = mcp_role(&format!(
+                "    inherit_operator_config: true\n    mcp_servers: {servers}"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(&err, WorkflowDefError::IsolationFieldWithInheritedConfig { role, field } if role == "reviewer" && *field == "mcp_servers"),
+                "{servers}: got {err}"
+            );
+        }
+        let role =
+            mcp_role("    inherit_operator_config: true\n    disallowed_mcp_tools: [a/*]").unwrap();
+        assert_eq!(role.isolation, Isolation::InheritOperatorConfig);
+        assert_eq!(role.mcp.denied_tools.unwrap().len(), 1);
     }
 
     fn coding_task_yaml() -> &'static str {
