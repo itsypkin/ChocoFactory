@@ -840,8 +840,10 @@ async fn run_stdout_reader(
         if top_level_init && !std::mem::replace(&mut mcp_init_read, true) {
             for message in mcp_startup_problems(&value, &mcp_watch.declared) {
                 // The fields are choco's own (workflow role name, the pid of
-                // the process it spawned), never text taken from the CLI.
-                tracing::warn!(role = %mcp_watch.role, pid = mcp_watch.pid, "{message}");
+                // the process it spawned), never text taken from the CLI. The
+                // role key is any string the workflow wrote, so it is logged
+                // escaped (`?`): one warning stays one log line.
+                tracing::warn!(role = ?mcp_watch.role, pid = mcp_watch.pid, "{message}");
                 if events_tx.send(AgentEvent::Error { message }).is_err() {
                     return;
                 }
@@ -3084,26 +3086,37 @@ mod tests {
     }
 
     /// One row of an `init`'s `mcp_servers`, with a detail that must never
-    /// reach the events or the log.
+    /// reach the new Error or WARN (the existing `session_meta` projection
+    /// keeps the row as it always did).
     fn startup_entry(name: &str, status: &str) -> Value {
         json!({"name": name, "status": status, "detail": format!("detail-of-{name}")})
     }
 
     /// Runs a scripted CLI that prints `lines` (then ends) for a role that
-    /// declares `names`, reading the whole stream; returns the events and the
-    /// WARN log text.
+    /// declares `names`, reading the whole stream; returns the events, the
+    /// WARN log text and the scripted child's own pid (the script writes its
+    /// `$$` to a file the test reads, independent of what choco logs). The
+    /// role key is deliberately unusual: it holds a newline and quotes.
     #[cfg(unix)]
-    async fn run_startup_transcript(lines: &[String], names: &[&str]) -> (Vec<AgentEvent>, String) {
-        let script = std::env::temp_dir().join(format!("choco-fake-{}.sh", uuid::Uuid::new_v4()));
+    async fn run_startup_transcript(
+        lines: &[String],
+        names: &[&str],
+    ) -> (Vec<AgentEvent>, String, u32) {
+        let id = uuid::Uuid::new_v4();
+        let script = std::env::temp_dir().join(format!("choco-fake-{id}.sh"));
+        let pid_file = std::env::temp_dir().join(format!("choco-fake-{id}.pid"));
         let _script = crate::test_support::RemoveFileOnDrop(script.clone());
+        let _pid_file = crate::test_support::RemoveFileOnDrop(pid_file.clone());
         crate::test_support::write_executable(
             &script,
             format!(
-                "#!/bin/sh\nread line\ncat <<'EOF'\n{}\nEOF\n",
+                "#!/bin/sh\necho $$ > '{}'\nread line\ncat <<'EOF'\n{}\nEOF\n",
+                pid_file.display(),
                 lines.join("\n")
             ),
         );
         let mut cfg = resolved_role("    cli: claude\n    model: sonnet", std::env::temp_dir());
+        cfg.role = STARTUP_ROLE.into();
         cfg.mcp.servers = Some(
             names
                 .iter()
@@ -3131,8 +3144,16 @@ mod tests {
         {
             seen.push(event);
         }
-        (seen, logs.text())
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        (seen, logs.text(), pid)
     }
+
+    /// A role key as a workflow may spell it: a newline and quotes.
+    const STARTUP_ROLE: &str = "night\nly \"2nd\" line";
 
     /// The one completion of a startup transcript, and that it succeeds: a
     /// failed completion would end the turn before the later lines count.
@@ -3233,7 +3254,7 @@ mod tests {
             "flip",
             "later",
         ];
-        let (seen, text) = run_startup_transcript(&lines, &names).await;
+        let (seen, text, child_pid) = run_startup_transcript(&lines, &names).await;
 
         let completed_at = assert_one_successful_completion(&seen);
         let mut errors: Vec<&str> = seen
@@ -3273,14 +3294,12 @@ mod tests {
         for message in &expected {
             let lines: Vec<&&str> = warns.iter().filter(|l| l.contains(message)).collect();
             assert_eq!(lines.len(), 1, "{message} not logged once in {text}");
-            // The fields are choco's own: the role it resolved and the pid of
-            // the process it spawned; nothing the CLI printed.
+            // The fields are choco's own: the role it resolved (escaped, so
+            // the record is one line) and the pid of the process it spawned;
+            // nothing the CLI printed.
             let line = lines[0];
-            assert!(line.contains(" role=r pid="), "{line}");
-            let after_pid = line.split(" pid=").nth(1).unwrap_or_default();
-            let pid: String = after_pid.chars().take_while(char::is_ascii_digit).collect();
-            assert!(pid.parse::<u32>().is_ok_and(|p| p > 1), "{line}");
-            assert_eq!(line.matches('=').count(), 2, "{line}");
+            let tail = format!("{message} role={STARTUP_ROLE:?} pid={child_pid}");
+            assert!(line.ends_with(&tail), "{line}");
         }
         assert!(
             !text.contains("evil.invalid") && !text.contains("tok-419"),
@@ -3309,11 +3328,14 @@ mod tests {
         ] {
             let first = startup_init(parent.clone(), servers.clone());
             let lines = [first, later(), success_result_line()];
-            let (seen, text) = run_startup_transcript(&lines, &["late"]).await;
+            let (seen, text, _) = run_startup_transcript(&lines, &["late"]).await;
             let label = format!("{parent} {servers:?}: {seen:?}");
             assert_one_successful_completion(&seen);
             assert!(
-                !seen.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
+                !seen.iter().any(|e| matches!(
+                    e,
+                    AgentEvent::Error { .. } | AgentEvent::SettingsNotApplied { .. }
+                )),
                 "{label}"
             );
             assert!(!text.contains("WARN"), "{label}: {text}");

@@ -7409,16 +7409,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The real omp adapter's validation with a synchronous count of how
-    /// often a process was started or resumed through it.
-    struct CountingOmp {
-        inner: crate::adapter::OmpAdapter,
-        launches: std::sync::atomic::AtomicUsize,
+    /// The real omp adapter's validation; every launch goes to a recording
+    /// fake, so a launch that should not happen is recorded and never touches
+    /// the filesystem.
+    struct ValidatingOmp {
+        validator: crate::adapter::OmpAdapter,
+        launches: Arc<crate::recording_adapter::RecordingAdapter>,
     }
 
-    impl AgentAdapter for CountingOmp {
+    impl AgentAdapter for ValidatingOmp {
         fn name(&self) -> &'static str {
-            self.inner.name()
+            "omp"
         }
         fn validate_role(
             &self,
@@ -7427,7 +7428,7 @@ mod tests {
             claude_settings: &crate::claude_settings::ClaudeSettings,
             mcp: &crate::mcp_policy::McpPolicy,
         ) -> Result<(), String> {
-            self.inner
+            self.validator
                 .validate_role(role, isolation, claude_settings, mcp)
         }
         fn start(
@@ -7435,9 +7436,7 @@ mod tests {
             prompt: &str,
             cfg: &RoleConfig,
         ) -> Result<crate::adapter::AgentHandle, crate::adapter::AdapterError> {
-            self.launches
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner.start(prompt, cfg)
+            self.launches.start(prompt, cfg)
         }
         fn resume(
             &self,
@@ -7445,30 +7444,32 @@ mod tests {
             prompt: &str,
             cfg: &RoleConfig,
         ) -> Result<crate::adapter::AgentHandle, crate::adapter::AdapterError> {
-            self.launches
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner.resume(session_id, prompt, cfg)
+            self.launches.resume(session_id, prompt, cfg)
         }
     }
 
     /// #419: a chat whose recorded CLI is omp, resumed with a role config that
     /// sets an MCP policy (even an empty one), is refused with the recorded
-    /// role and the key before anything is reserved or launched. The session
-    /// stays idle, and the same session resumes (`Ok`, one recorded resume)
-    /// once the policy is gone.
+    /// role and the key before anything is reserved or launched. After each
+    /// refusal the same manager holds no slot for the session, the row is
+    /// idle and nothing was launched; the next relay on that manager, without
+    /// the policy, resumes (`Ok`, one recorded resume of the recorded id).
     #[tokio::test]
     async fn chat_resume_on_omp_refuses_an_mcp_policy_before_reserving_or_spawning() {
         let pool = connect_in_memory().await.unwrap();
-        let omp = Arc::new(CountingOmp {
-            inner: crate::adapter::OmpAdapter::with_binary(
-                "/nonexistent/choco-omp",
-                PathBuf::from("/nonexistent/choco-omp-state"),
-            ),
-            launches: Default::default(),
-        });
-        let refusing = SessionManager::new(
+        let launches = recording("omp");
+        let manager = SessionManager::new(
             pool.clone(),
-            Registry::new(vec![recording("claude"), omp.clone()]),
+            Registry::new(vec![
+                recording("claude"),
+                Arc::new(ValidatingOmp {
+                    validator: crate::adapter::OmpAdapter::with_binary(
+                        "/nonexistent/choco-omp",
+                        PathBuf::from("/nonexistent/choco-omp-state"),
+                    ),
+                    launches: launches.clone(),
+                }),
+            ]),
             chrono::Duration::hours(1),
             Arc::new(Notify::new()),
         );
@@ -7494,7 +7495,7 @@ mod tests {
                 mcp: policy,
                 ..role_config()
             };
-            let err = refusing
+            let err = manager
                 .send_message(&session_id, "hi", &cfg)
                 .await
                 .unwrap_err();
@@ -7507,27 +7508,18 @@ mod tests {
             );
             let row = sessions::get(&pool, &session_id).await.unwrap().unwrap();
             assert_eq!(row.status, SessionStatus::Idle);
+            assert!(
+                !manager.sessions.lock().await.contains_key(&session_id),
+                "a refused relay for '{key}' left a slot"
+            );
+            assert!(launches.calls().is_empty(), "'{key}' launched omp");
         }
-        assert_eq!(
-            omp.launches.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "a refused relay must not launch omp"
-        );
-        // The same session, without the policy, resumes: a manager whose
-        // `omp` accepts the role records exactly one resume of that session.
-        let accepting_omp = recording("omp");
-        let accepting = SessionManager::new(
-            pool.clone(),
-            Registry::new(vec![recording("claude"), accepting_omp.clone()]),
-            chrono::Duration::hours(1),
-            Arc::new(Notify::new()),
-        );
-        accepting
+        manager
             .send_message(&session_id, "hi", &role_config())
             .await
             .unwrap();
         assert_eq!(
-            accepting_omp.calls(),
+            launches.calls(),
             vec![crate::recording_adapter::RecordedCall::Resume {
                 adapter_session_id: "S9".to_string()
             }]
