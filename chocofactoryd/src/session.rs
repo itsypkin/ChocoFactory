@@ -8283,6 +8283,7 @@ mod tests {
             ..fast_timers(3)
         };
         let (pool, session_id, _manager) = start_single_shot(binary, timers).await;
+        wait_for_note(&pool, &session_id, "job_wait_final").await;
         let run = wait_until_final(&pool, &session_id).await;
         assert_eq!(run.end_reason, Some(SessionEndReason::NoReport));
         let notes = session_notes(&pool, &session_id).await;
