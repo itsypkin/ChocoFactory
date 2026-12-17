@@ -448,9 +448,6 @@ carry the `Co-Authored-By` trailer. Two ways to change that:
 - **`claude_settings`** on the role (below) passes Claude Code settings to
   the role's agents without loosening anything else. It works in a repo you
   don't own, which committing `.claude/settings.json` does not.
-- **`mcp_servers`** on the role gives its agents only the MCP servers the
-  workflow names, and `disallowed_mcp_tools` hides chosen MCP tools. See
-  [Chosen MCP servers and blocked tools](#chosen-mcp-servers-and-blocked-tools).
 - **`inherit_operator_config: true`** on the role brings in your whole setup:
   settings, plugins, hooks, MCP servers and `~/.claude/CLAUDE.md`.
 
@@ -606,37 +603,46 @@ roles:
 - **`mcp_servers`** is a mapping from a server name to `type: stdio` with a
   nonblank `command` (and optional `args`, a list of strings), or `type: http`
   or `type: sse` with a nonblank `url`. The agent gets these next to choco's own
-  server and nothing else from your setup. Choco doesn't connect to them, look
-  for the executable or read the URL. A server name is made of letters, digits,
-  `_` and `-`, and `chocofactory` is choco's own. An empty `{}` is allowed and
+  server, and no other MCP server from your setup. Choco doesn't connect to them, look
+  for the executable or read the URL. A server name is nonempty and made of
+  ASCII letters, digits, `_` and `-`, and `chocofactory` is choco's own. An empty `{}` is allowed and
   adds nothing. It can't be combined with `inherit_operator_config`.
 - **`disallowed_mcp_tools`** is a list of `server/tool` or `server/*` entries
   that Claude Code hides from the role, in either mode (an inheriting role may
   use it too). The server and the tool are written as Claude Code exposes
-  them, and each is made of letters, digits, `_` and `-`; `*` stands only for a
-  whole tool part. Anything else, parentheses, dots and extra slashes
+  them, and each is nonempty and made of ASCII letters, digits, `_` and `-`; `*`
+  stands only for a whole tool part. Anything else, parentheses, dots and extra slashes
   included, is refused when the workflow loads. `notion/notion-delete-page`
   becomes `mcp__notion__notion-delete-page` and `notion/*` becomes
   `mcp__notion`, and Claude Code's own matching decides what each covers; choco
-  doesn't check that the server or tool exists, so a typo hides nothing. A
+  doesn't check that the server or tool exists, so a typo can hide nothing, or
+  hide something else that the name happens to match. A
   server whose name starts with another server's name plus '__' can lose tools
   too when the shorter name is blocked. Blocking a whole server only hides its
-  tools: the server still starts and can still report a warning. Don't block
+  tools: it doesn't prevent the server from starting, and Claude Code can still
+  report a warning for it. Don't block
   choco's own `report_outcome` tool, or the turn can't report.
 - **Only a workflow sets them.** Task config (`--config`, `--role-*`,
   `choco task reconfigure`) and the global config can't, and a role on
   `cli: omp` that sets either key, even empty, is refused where an unknown `cli`
   is: when the workflow loads, when a task is created or reconfigured, and at
-  turn start. A live chat session keeps the tools it started with; a role edit
-  needs a new process (a new turn or retry) to change them.
+  turn start. A chat session that is resumed uses the CLI it was recorded with,
+  and the same check applies to it. A live chat session keeps the tools it
+  started with; a role edit needs a new process (a new turn or retry) to
+  change them.
 - **Not a sandbox.** Blocking a tool doesn't revoke the server's own access, and
   a role that has `Bash` or another tool can still reach what it reaches. A
-  stdio server runs as the daemon's user with the daemon's environment.
+  stdio server runs as the daemon's user and inherits the `claude` process's
+  environment: the daemon's, as `daemon.env` shaped it, less what choco sets or
+  removes for the agent (the effort level, auto-memory).
 - **No secrets in the workflow.** `env` and `headers` on a server are refused,
   and `args` and URLs are visible in `ps`. A stdio server's token belongs in the
-  daemon's launch environment: with
-  [`daemon.env`](cli.md#the-daemons-environment), name it in `pass` or `set`
-  (under `clear: true`) and run `choco server restart`. A hosted server that
+  daemon's launch environment, which the server inherits. By default the daemon
+  inherits it from the shell that launched it. With
+  [`daemon.env`](cli.md#the-daemons-environment), `clear: true` drops all of
+  that: list the name in `pass` to copy it from the launching shell, or give a
+  literal value in `set` (it sits in `config.yaml` as plain text), then run
+  `choco server restart`. A hosted server that
   needs a login, Notion for one, is registered once in Claude Code with the same
   name and URL as the workflow (`claude mcp add --transport http notion
   https://mcp.notion.com/mcp`), then logged in through `/mcp` in Claude Code.
@@ -648,8 +654,10 @@ roles:
   `Claude Code reported MCP server 'notion' as 'needs-auth' at startup`. It
   says what Claude Code reported, not why. The turn is not failed by it and can
   still finish without that server's tools. Other statuses, servers you didn't
-  list and anything after startup are not reported, and a retry reports what
-  its own startup says. `session_meta` shows what the session actually had.
+  list and anything after startup are not reported by this warning, and a retry
+  reports what its own startup says. Only this warning is filtered by startup
+  and by the names you listed: `session_meta` and the CLI's other diagnostics
+  show everything the session reported.
 
 ## Read-only roles
 

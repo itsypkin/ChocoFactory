@@ -7409,6 +7409,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #419: a chat whose recorded CLI is omp, resumed with a role config that
+    /// sets an MCP policy (even an empty one), is refused with the recorded
+    /// role and the key before anything is reserved or spawned. The session
+    /// stays idle, and the same session starts once the policy is gone.
+    #[tokio::test]
+    async fn chat_resume_on_omp_refuses_an_mcp_policy_before_reserving_or_spawning() {
+        let dir = std::env::temp_dir().join(format!("choco-omp-mcp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("omp-was-run");
+        let wrapper = dir.join("omp-wrapper");
+        crate::test_support::write_executable(
+            &wrapper,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        );
+        let pool = connect_in_memory().await.unwrap();
+        let omp = Arc::new(crate::adapter::OmpAdapter::with_binary(
+            wrapper.to_string_lossy(),
+            dir.join("state"),
+        ));
+        let manager = SessionManager::new(
+            pool.clone(),
+            Registry::new(vec![recording("claude"), omp]),
+            chrono::Duration::hours(1),
+            Arc::new(Notify::new()),
+        );
+        let session_id = idle_chat_session_on(&pool, "omp").await;
+        for (policy, key) in [
+            (
+                crate::mcp_policy::McpPolicy {
+                    servers: Some(Default::default()),
+                    denied_tools: None,
+                },
+                "mcp_servers",
+            ),
+            (
+                crate::mcp_policy::McpPolicy {
+                    servers: None,
+                    denied_tools: Some(Vec::new()),
+                },
+                "disallowed_mcp_tools",
+            ),
+        ] {
+            let cfg = RoleConfig {
+                context: None,
+                mcp: policy,
+                ..role_config()
+            };
+            let err = manager
+                .send_message(&session_id, "hi", &cfg)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, SessionError::RoleRejected(_)), "{err:?}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "role 'chat' sets '{key}', which is only supported for cli: claude (not cli: omp)"
+                )
+            );
+            let row = sessions::get(&pool, &session_id).await.unwrap().unwrap();
+            assert_eq!(row.status, SessionStatus::Idle);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!marker.exists(), "a refused relay must not spawn omp");
+        // The same session, without the policy, does start omp.
+        let result = manager
+            .send_message(&session_id, "hi", &role_config())
+            .await;
+        assert!(
+            !matches!(result, Err(SessionError::RoleRejected(_))),
+            "{result:?}"
+        );
+        for _ in 0..200 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(marker.exists(), "omp must start without the policy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// What one `turn_usage` row holds, as the scripted fixtures report it.
     struct ExpectedUsage {
         billing: &'static str,

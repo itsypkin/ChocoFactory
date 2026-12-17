@@ -369,8 +369,31 @@ mod tests {
                 tool: None,
             }]),
         };
-        assert_eq!(resolve_with(workflow.clone()), workflow);
-        assert!(resolve_with(McpPolicy::default()).is_unset());
+        // Each field on its own, so a task-config read of the map and one of
+        // the list each fail at their own assertion.
+        let set = resolve_with(workflow.clone());
+        assert_eq!(set.servers, workflow.servers, "servers of a set policy");
+        assert_eq!(
+            set.denied_tools, workflow.denied_tools,
+            "denied tools of a set policy"
+        );
+        let unset = resolve_with(McpPolicy::default());
+        assert_eq!(unset.servers, None, "servers of an unset policy");
+        assert_eq!(unset.denied_tools, None, "denied tools of an unset policy");
+        // Mixed: a workflow that sets one key leaves the other unset, though
+        // the task config carries both.
+        let only_servers = resolve_with(McpPolicy {
+            denied_tools: None,
+            ..workflow.clone()
+        });
+        assert_eq!(only_servers.denied_tools, None);
+        assert_eq!(only_servers.servers, workflow.servers);
+        let only_denies = resolve_with(McpPolicy {
+            servers: None,
+            ..workflow.clone()
+        });
+        assert_eq!(only_denies.servers, None);
+        assert_eq!(only_denies.denied_tools, workflow.denied_tools);
     }
 
     /// #67: `sandboxed` is passed straight through, not resolved against

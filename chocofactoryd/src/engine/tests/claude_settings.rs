@@ -373,6 +373,73 @@ async fn an_mcp_role_switched_to_omp_by_config_after_create_parks_the_turn() {
     assert!(!env.omp_marker.exists(), "omp was never started");
 }
 
+/// #419 at reconfigure: the check runs on the config as merged, so a patch
+/// that makes a role with a blocked-tools list run on omp is refused naming the
+/// key, whether it assigns omp or deletes the override that kept the role on
+/// claude. A patch that leaves the effective CLI on claude passes.
+#[tokio::test]
+async fn reconfigure_refuses_a_patch_that_puts_an_mcp_role_on_omp() {
+    let env = env().await;
+    let yaml = gated("").replace(
+        "    cli: claude
+",
+        "    disallowed_mcp_tools: [s/*]
+",
+    );
+    let refusal = "role 'coder' sets 'disallowed_mcp_tools', which is only supported for cli: claude (not cli: omp)";
+
+    // Assigned: the global config picks claude, the patch picks omp.
+    fs::write(&env.global, "roles:\n  coder:\n    cli: claude\n").unwrap();
+    let task = env.create(&yaml, json!({})).await.unwrap();
+    let err = env
+        .engine
+        .check_config_patch(&task.id, &json!({"roles": {"coder": {"cli": "omp"}}}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ConfigPatchError::Rejected(m) if m == refusal),
+        "{err:?}"
+    );
+    env.engine
+        .check_config_patch(&task.id, &json!({"roles": {"coder": {"model": "sonnet"}}}))
+        .await
+        .unwrap();
+
+    // Deleted: the global config picks omp, and the task's own override that
+    // kept the role on claude is what the patch removes.
+    fs::write(&env.global, "roles:\n  coder:\n    cli: omp\n").unwrap();
+    let pinned = env
+        .create(&yaml, json!({"roles": {"coder": {"cli": "claude"}}}))
+        .await
+        .unwrap();
+    env.engine
+        .check_config_patch(
+            &pinned.id,
+            &json!({"roles": {"coder": {"model": "sonnet"}}}),
+        )
+        .await
+        .unwrap();
+    let err = env
+        .engine
+        .check_config_patch(&pinned.id, &json!({"roles": {"coder": {"cli": null}}}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ConfigPatchError::Rejected(m) if m == refusal),
+        "{err:?}"
+    );
+    let err = env
+        .engine
+        .check_config_patch(&pinned.id, &json!({"roles": null}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ConfigPatchError::Rejected(m) if m == refusal),
+        "{err:?}"
+    );
+    assert!(!env.omp_marker.exists(), "omp was never started");
+}
+
 /// A role `env` that is not a mapping, edited into config.yaml after create:
 /// the turn parks at start, with nothing spawned and the value not echoed.
 #[tokio::test]

@@ -165,7 +165,7 @@ A role has `cli`, `model` and `system_prompt_file`. Other fields:
   `type: http`/`sse` with `url`) gives a claude role those MCP servers without
   `inherit_operator_config`, which it can't be combined with, and
   `disallowed_mcp_tools: [server/tool, server/*]` hides MCP tools (names as
-  Claude Code exposes them, letters, digits, `_` and `-`). Workflow-only, not
+  Claude Code exposes them, each nonempty ASCII letters, digits, `_` and `-`). Workflow-only, not
   for `cli: omp` roles, no `env`/`headers`. A server whose name starts with
   another server's name plus '__' can lose tools too when the shorter name is
   blocked. See
