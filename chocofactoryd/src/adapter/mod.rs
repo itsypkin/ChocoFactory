@@ -1023,22 +1023,15 @@ mod registry_tests {
     #[test]
     fn the_report_instruction_has_the_time_limit_exception_in_both_places() {
         let text = report_instruction(&["approved".to_string(), "changes_requested".to_string()]);
-        assert!(
-            text.contains(
-                "which you must wait for unless you are told your time limit is reached; then \
-                 stop it and report what you have"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "means you are still working, unless you were told your time limit is reached"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("It must be one of: approved, changes_requested."),
-            "{text}"
+        assert_eq!(
+            text,
+            "When all of your work for this stage is finished (including anything you started \
+             in the background, which you must wait for unless you are told your time limit is \
+             reached; then stop it and report what you have), call `report_outcome` to report \
+             the stage's outcome. It must be one of: approved, changes_requested. Calling it is \
+             how this stage completes: ending your turn without calling it means you are still \
+             working, unless you were told your time limit is reached. If `report_outcome` is \
+             listed as a deferred tool, load it with ToolSearch first."
         );
     }
 }

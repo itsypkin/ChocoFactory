@@ -2574,8 +2574,11 @@ Edits here are overwritten. To customise a workflow, copy the built-ins into a r
         assert_says(
             &coder,
             &[
-                "if you are told your time limit is reached, stop that work and report what you have",
-                "means you're still working, unless you were told your time limit is reached",
+                "Don't call `report_outcome` while that work runs, not even to say it is still \
+                 running: the call is final and can't be taken back. The one exception: if you \
+                 are told your time limit is reached, stop that work and report what you have.",
+                "That call is what marks this stage finished; ending your turn without it means \
+                 you're still working, unless you were told your time limit is reached.",
             ],
             "coder-system.md time-limit exception",
         );
@@ -2588,8 +2591,10 @@ Edits here are overwritten. To customise a workflow, copy the built-ins into a r
         assert_says(
             &reviewer,
             &[
-                "unless you are told your time limit is reached: then stop it and report what you have",
-                "a progress-only message cannot count on another run starting",
+                "Wait for that work before you report, unless you are told your time limit is \
+                 reached: then stop it and report what you have.",
+                "Nobody is watching this turn: a message without a tool call in it ends the \
+                 turn, and a progress-only message cannot count on another run starting.",
             ],
             "reviewer-system.md time-limit exception",
         );
