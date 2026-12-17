@@ -449,6 +449,7 @@ fn spawn(
     }
 
     let mut child = command.spawn().map_err(AdapterError::Spawn)?;
+    let pid = child.id();
 
     let stdin = child.stdin.take().expect("stdin was piped");
     let stdout = child.stdout.take().expect("stdout was piped");
@@ -503,12 +504,17 @@ fn spawn(
         cfg.isolation.describe(),
         cfg.isolation.clone(),
         cfg.claude_settings.keys_sorted(),
-        cfg.mcp
-            .servers
-            .iter()
-            .flatten()
-            .map(|(name, _)| name.clone())
-            .collect(),
+        McpWatch {
+            declared: cfg
+                .mcp
+                .servers
+                .iter()
+                .flatten()
+                .map(|(name, _)| name.clone())
+                .collect(),
+            role: cfg.role.clone(),
+            pid,
+        },
         gate_tx,
     ));
 
@@ -711,13 +717,22 @@ async fn run_stderr_reader(
     }
 }
 
+/// What the startup scan of one spawned process needs (#419): the server names
+/// the role's workflow declared, and choco-owned fields to tie a log line to
+/// the process.
+struct McpWatch {
+    declared: HashSet<String>,
+    role: String,
+    pid: Option<u32>,
+}
+
 async fn run_stdout_reader(
     stdout: tokio::process::ChildStdout,
     events_tx: mpsc::UnboundedSender<AgentEvent>,
     isolation: Value,
     role_isolation: Isolation,
     claude_settings_keys: Vec<String>,
-    declared_mcp_servers: HashSet<String>,
+    mcp_watch: McpWatch,
     mut gate: Option<GateSenders>,
 ) {
     let mut lines = BufReader::new(stdout).lines();
@@ -823,9 +838,10 @@ async fn run_stdout_reader(
             }
         }
         if top_level_init && !std::mem::replace(&mut mcp_init_read, true) {
-            let session_id = value.get("session_id").and_then(Value::as_str);
-            for message in mcp_startup_problems(&value, &declared_mcp_servers) {
-                tracing::warn!(session_id, "{message}");
+            for message in mcp_startup_problems(&value, &mcp_watch.declared) {
+                // The fields are choco's own (workflow role name, the pid of
+                // the process it spawned), never text taken from the CLI.
+                tracing::warn!(role = %mcp_watch.role, pid = mcp_watch.pid, "{message}");
                 if events_tx.send(AgentEvent::Error { message }).is_err() {
                     return;
                 }
@@ -3047,11 +3063,15 @@ mod tests {
         std::fs::remove_file(&script).unwrap();
     }
 
+    /// A URL-shaped value a CLI line can carry in a field choco must not
+    /// copy into its log. It is unrelated to any role, server or process.
+    const FOREIGN_SESSION_ID: &str = "https://user:tok-419@evil.invalid/cb?code=c-419";
+
     /// A real-shaped `init` line. `agents-md` is present among the plugins so
     /// no unrelated warning joins the events under test.
     fn startup_init(extra: Value, servers: Option<Value>) -> String {
         let mut line = json!({
-            "type": "system", "subtype": "init", "session_id": "sess-419",
+            "type": "system", "subtype": "init", "session_id": FOREIGN_SESSION_ID,
             "plugins": [{"name": "cc-plugin-agents-md", "source": "cc-plugin-agents-md@builtin"}],
         });
         if let Some(servers) = servers {
@@ -3075,6 +3095,7 @@ mod tests {
     #[cfg(unix)]
     async fn run_startup_transcript(lines: &[String], names: &[&str]) -> (Vec<AgentEvent>, String) {
         let script = std::env::temp_dir().join(format!("choco-fake-{}.sh", uuid::Uuid::new_v4()));
+        let _script = crate::test_support::RemoveFileOnDrop(script.clone());
         crate::test_support::write_executable(
             &script,
             format!(
@@ -3101,16 +3122,43 @@ mod tests {
         let adapter = ClaudeAdapter::with_binary(script.to_str().unwrap().to_string());
         let mut handle = adapter.start("go", &cfg).unwrap();
         let mut seen = Vec::new();
-        while let Some(event) = handle.recv().await {
+        // The scripted CLI ends by itself; a stuck read fails the test
+        // instead of hanging it.
+        while let Some(event) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), handle.recv())
+                .await
+                .expect("the scripted CLI's stream did not end")
+        {
             seen.push(event);
         }
-        std::fs::remove_file(&script).unwrap();
         (seen, logs.text())
+    }
+
+    /// The one completion of a startup transcript, and that it succeeds: a
+    /// failed completion would end the turn before the later lines count.
+    fn assert_one_successful_completion(seen: &[AgentEvent]) -> usize {
+        let completions: Vec<usize> = seen
+            .iter()
+            .enumerate()
+            .filter_map(|(at, e)| matches!(e, AgentEvent::TurnCompleted { .. }).then_some(at))
+            .collect();
+        assert_eq!(completions.len(), 1, "exactly one completion: {seen:?}");
+        assert!(
+            matches!(
+                seen[completions[0]],
+                AgentEvent::TurnCompleted {
+                    is_error: false,
+                    ..
+                }
+            ),
+            "the one completion succeeds: {seen:?}"
+        );
+        completions[0]
     }
 
     fn success_result_line() -> String {
         json!({"type": "result", "subtype": "success", "is_error": false,
-            "result": "x", "session_id": "sess-419"})
+            "result": "x", "session_id": FOREIGN_SESSION_ID})
         .to_string()
     }
 
@@ -3187,28 +3235,13 @@ mod tests {
         ];
         let (seen, text) = run_startup_transcript(&lines, &names).await;
 
-        let completions: Vec<usize> = seen
-            .iter()
-            .enumerate()
-            .filter_map(|(at, e)| matches!(e, AgentEvent::TurnCompleted { .. }).then_some(at))
-            .collect();
-        assert_eq!(completions.len(), 1, "exactly one completion: {seen:?}");
-        assert!(
-            matches!(
-                seen[completions[0]],
-                AgentEvent::TurnCompleted {
-                    is_error: false,
-                    ..
-                }
-            ),
-            "the one completion succeeds: {seen:?}"
-        );
+        let completed_at = assert_one_successful_completion(&seen);
         let mut errors: Vec<&str> = seen
             .iter()
             .enumerate()
             .filter_map(|(at, e)| match e {
                 AgentEvent::Error { message } => {
-                    assert!(at < completions[0], "{message} came after the result");
+                    assert!(at < completed_at, "{message} came after the result");
                     Some(message.as_str())
                 }
                 _ => None,
@@ -3240,8 +3273,19 @@ mod tests {
         for message in &expected {
             let lines: Vec<&&str> = warns.iter().filter(|l| l.contains(message)).collect();
             assert_eq!(lines.len(), 1, "{message} not logged once in {text}");
-            assert!(lines[0].contains("sess-419"), "{}", lines[0]);
+            // The fields are choco's own: the role it resolved and the pid of
+            // the process it spawned; nothing the CLI printed.
+            let line = lines[0];
+            assert!(line.contains(" role=r pid="), "{line}");
+            let after_pid = line.split(" pid=").nth(1).unwrap_or_default();
+            let pid: String = after_pid.chars().take_while(char::is_ascii_digit).collect();
+            assert!(pid.parse::<u32>().is_ok_and(|p| p > 1), "{line}");
+            assert_eq!(line.matches('=').count(), 2, "{line}");
         }
+        assert!(
+            !text.contains("evil.invalid") && !text.contains("tok-419"),
+            "{text}"
+        );
         // Nothing from a row beyond its name and status reaches either output.
         assert!(!text.contains("detail-of-"), "{text}");
         for message in &errors {
@@ -3267,21 +3311,12 @@ mod tests {
             let lines = [first, later(), success_result_line()];
             let (seen, text) = run_startup_transcript(&lines, &["late"]).await;
             let label = format!("{parent} {servers:?}: {seen:?}");
+            assert_one_successful_completion(&seen);
             assert!(
                 !seen.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
                 "{label}"
             );
-            assert!(!text.contains("late"), "{label}: {text}");
-            assert!(
-                seen.iter().any(|e| matches!(
-                    e,
-                    AgentEvent::TurnCompleted {
-                        is_error: false,
-                        ..
-                    }
-                )),
-                "{label}"
-            );
+            assert!(!text.contains("WARN"), "{label}: {text}");
         }
     }
 

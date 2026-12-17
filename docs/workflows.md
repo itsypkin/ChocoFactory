@@ -655,9 +655,10 @@ roles:
   says what Claude Code reported, not why. The turn is not failed by it and can
   still finish without that server's tools. Other statuses, servers you didn't
   list and anything after startup are not reported by this warning, and a retry
-  reports what its own startup says. Only this warning is filtered by startup
-  and by the names you listed: `session_meta` and the CLI's other diagnostics
-  show everything the session reported.
+  reports what its own startup says. The startup and name filters apply to this
+  warning only. For the init fields choco keeps, including the MCP server list,
+  look at the task's `session_meta` event; it is a summary of what choco
+  retains, not a complete copy of what the CLI printed.
 
 ## Read-only roles
 
