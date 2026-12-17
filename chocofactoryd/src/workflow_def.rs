@@ -3184,7 +3184,7 @@ stages:
             ),
         ];
         for (fields, key, expected) in cases {
-            let err = mcp_role(&format!("    {fields}")).unwrap_err();
+            let err = mcp_role(&format!("    {fields}")).expect_err(&format!("accepted: {fields}"));
             let WorkflowDefError::InvalidMcp { role, problem } = &err else {
                 panic!("{fields}: got {err}");
             };
@@ -3212,7 +3212,8 @@ stages:
             "logs(x)/read",
             "logs/read:x",
         ] {
-            let err = mcp_role(&format!("    disallowed_mcp_tools: ['{bad}']")).unwrap_err();
+            let err = mcp_role(&format!("    disallowed_mcp_tools: ['{bad}']"))
+                .expect_err(&format!("accepted: {bad}"));
             let WorkflowDefError::InvalidMcp { role, problem } = &err else {
                 panic!("{bad}: got {err}");
             };
