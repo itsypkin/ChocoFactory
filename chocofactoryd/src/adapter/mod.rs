@@ -1016,4 +1016,29 @@ mod registry_tests {
         assert_eq!(err.role.as_deref(), Some("nobody"));
         assert_eq!(err.cli, "nope");
     }
+
+    /// The report instruction keeps the rule "wait for your background work,
+    /// and ending without a report means you are still working" except for a
+    /// turn told its time limit is reached.
+    #[test]
+    fn the_report_instruction_has_the_time_limit_exception_in_both_places() {
+        let text = report_instruction(&["approved".to_string(), "changes_requested".to_string()]);
+        assert!(
+            text.contains(
+                "which you must wait for unless you are told your time limit is reached; then \
+                 stop it and report what you have"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "means you are still working, unless you were told your time limit is reached"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("It must be one of: approved, changes_requested."),
+            "{text}"
+        );
+    }
 }
