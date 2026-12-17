@@ -916,14 +916,18 @@ impl AgentHandle {
 /// Says what completion *is* rather than only asking for a verdict: a turn
 /// that ends without the call is treated as still working (and eventually
 /// nudged), which is what lets an agent wait on its own background work
-/// without the daemon mistaking that pause for "done".
+/// without the daemon mistaking that pause for "done". The one exception is
+/// a turn the daemon has told its time limit is reached: it stops its
+/// background work and reports what it has.
 pub(crate) fn report_instruction(outcomes: &[String]) -> String {
     format!(
         "When all of your work for this stage is finished (including anything you started \
-         in the background, which you must wait for), call `report_outcome` to report the \
-         stage's outcome. It must be one of: {}. Calling it is how this stage completes: \
-         ending your turn without calling it means you are still working. If \
-         `report_outcome` is listed as a deferred tool, load it with ToolSearch first.",
+         in the background, which you must wait for unless you are told your time limit is \
+         reached; then stop it and report what you have), call `report_outcome` to report \
+         the stage's outcome. It must be one of: {}. Calling it is how this stage \
+         completes: ending your turn without calling it means you are still working, \
+         unless you were told your time limit is reached. If `report_outcome` is listed as \
+         a deferred tool, load it with ToolSearch first.",
         outcomes.join(", ")
     )
 }

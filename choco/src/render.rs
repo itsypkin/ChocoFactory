@@ -2900,6 +2900,11 @@ mod tests {
                 "[nudge] asked the agent to report",
             ),
             (
+                EventType::SessionNote,
+                json!({"kind": "job_wait_final", "message": "sent one final message to report"}),
+                "[job_wait_final] sent one final message to report",
+            ),
+            (
                 EventType::AssistantMessage,
                 json!({"text": "Now the CLI side.", "parent_tool_use_id": "toolu_agent"}),
                 "[sub-agent] Now the CLI side.",

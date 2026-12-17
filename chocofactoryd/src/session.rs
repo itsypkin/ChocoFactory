@@ -1029,11 +1029,16 @@ impl SessionManager {
 ///    `max_nudges` times; after that, stdin is closed, the grace rule
 ///    applies, and the run ends `NoReport`. While the CLI signals background
 ///    work as pending (claude from its running jobs, omp from
-///    `awaitingAsyncWork`), the turn is not nudged: it is closed the same way
-///    once the waits add up to `job_wait_limit` in total, and the idle reaper
-///    leaves it alone (#271). A start by the main agent ends a wait, running
-///    time spends none of the budget, and a later wait gets only what is
-///    left.
+///    `awaitingAsyncWork`), the turn is not nudged and the idle reaper leaves
+///    it alone (#271). Once the waits add up to `job_wait_limit` in total, it
+///    is sent one final message (`JOB_WAIT_FINAL_TEXT`) telling it to stop its
+///    background work and report what it has; from then on it is neither given
+///    another wait nor nudged, and the idle reaper treats it like any silent
+///    turn. If it ends again without an accepted report, it is closed the same
+///    way as an exhausted nudge count, and the run ends `NoReport`; if the
+///    message cannot be queued, it is closed that way at once. A start by the
+///    main agent ends a wait, running time spends none of the budget, and a
+///    later wait gets only what is left.
 /// 3. A `result` with `is_error` closes stdin and applies the grace rule; the
 ///    run ends `exited`, as a crash would.
 ///
@@ -1202,6 +1207,31 @@ async fn drain_session(
                             handle.close_stdin();
                             turn.arm_grace(turn_timers.grace, GraceCause::Errored);
                         }
+                        // The turn ended again after its final job-wait message
+                        // without an accepted report: close it now. Not when a
+                        // close is already armed: the idle reaper owns that
+                        // one, and a late end must not relabel it.
+                        TurnStep::WaitingForReport
+                            if turn.final_message_sent && turn.grace_deadline.is_none() =>
+                        {
+                            turn.gave_up = true;
+                            tracing::warn!(
+                                session_id,
+                                "single-shot turn ended again without reporting after its final \
+                                 job-wait message; closing it"
+                            );
+                            append_session_note(
+                                pool,
+                                session_id,
+                                "no_report",
+                                "the turn ended again without an accepted report after the \
+                                 final job-wait message was sent to it; closing it",
+                                events_notify,
+                            )
+                            .await;
+                            handle.close_stdin();
+                            turn.arm_grace(turn_timers.grace, GraceCause::NoReport);
+                        }
                         TurnStep::WaitingForReport => tracing::info!(
                             session_id,
                             "single-shot turn ended without reporting; leaving it open"
@@ -1221,13 +1251,15 @@ async fn drain_session(
                             .await;
                         }
                         JobWaitChange::ExhaustedOnEntry => {
-                            close_after_job_wait(
+                            exhaust_job_wait(
                                 pool,
                                 session_id,
                                 &mut handle,
                                 &mut turn,
                                 turn_timers,
                                 true,
+                                &last_activity,
+                                &clock,
                                 events_notify,
                             )
                             .await;
@@ -1238,13 +1270,15 @@ async fn drain_session(
                     // biased select could starve that branch under output
                     // with no gaps.
                     if turn.job_wait_expired(now) {
-                        close_after_job_wait(
+                        exhaust_job_wait(
                             pool,
                             session_id,
                             &mut handle,
                             &mut turn,
                             turn_timers,
                             false,
+                            &last_activity,
+                            &clock,
                             events_notify,
                         )
                         .await;
@@ -1270,7 +1304,9 @@ async fn drain_session(
                     // The idle reaper's `Close` is ignored while the turn waits
                     // on its background jobs: nothing nudges it any more, so
                     // nothing else keeps `last_activity` fresh. The job-wait
-                    // deadline bounds it instead (#271).
+                    // deadline bounds it instead (#271). Once the final
+                    // message has gone out the turn no longer waits, so the
+                    // reaper's close below applies to it like any silent turn.
                     Some(Command::Close)
                         if kind == SessionKind::SingleShot && turn.waiting_on_jobs() =>
                     {
@@ -1316,13 +1352,15 @@ async fn drain_session(
                 if turn.job_wait_deadline.is_some() =>
             {
                 if turn.job_wait_expired(tokio::time::Instant::now()) {
-                    close_after_job_wait(
+                    exhaust_job_wait(
                         pool,
                         session_id,
                         &mut handle,
                         &mut turn,
                         turn_timers,
                         false,
+                        &last_activity,
+                        &clock,
                         events_notify,
                     )
                     .await;
@@ -1568,6 +1606,14 @@ const NUDGE_TEXT: &str = "You ended your turn without calling `report_outcome`. 
      for this stage is finished, call `report_outcome` now. If you are still waiting on \
      background work, say so briefly and end your turn; you will be woken when it finishes.";
 
+/// What the daemon writes on stdin to a single-shot turn whose job-wait budget
+/// has run out while it was still waiting on background work (#414).
+pub(crate) const JOB_WAIT_FINAL_TEXT: &str = "Your time limit for waiting on background work in this \
+     turn has been reached. Stop the background jobs you started, and do not start new \
+     work or wait for anything again. Call `report_outcome` now with what you have: say \
+     what is finished, and name each check or job that did not finish. If you end your \
+     turn without calling `report_outcome`, the turn closes with no report.";
+
 /// How long to keep reading output after killing a lingering process group,
 /// before giving up on a stream something outside the group still holds.
 const KILL_SETTLE: Duration = Duration::from_secs(5);
@@ -1584,8 +1630,9 @@ pub struct TurnTimers {
     /// How many nudges before a turn that never reports is closed.
     pub max_nudges: u32,
     /// How long a turn that ended without reporting may wait on its own
-    /// background jobs (as the CLI reports them) before it is closed. While
-    /// it waits, it is not nudged (#271).
+    /// background jobs (as the CLI reports them), in total, before it is sent
+    /// one final message asking it to report (#414); a second report-less end
+    /// then closes it. While it waits, it is not nudged (#271).
     pub job_wait_limit: Duration,
 }
 
@@ -1613,8 +1660,15 @@ struct SingleShotTurn {
     /// A clean `result` arrived with no report, and stdin is still open.
     waiting_for_report: bool,
     nudges_sent: u32,
-    /// Closed after never reporting, nudges exhausted.
+    /// The turn is being closed for never reporting: its nudges ran out, it
+    /// ended again after its final job-wait message, or that message could
+    /// not be queued. Set only by the drain.
     gave_up: bool,
+    /// The final job-wait message was queued on the turn's input. Set only by
+    /// the drain, once; from then on the turn is neither given another wait
+    /// nor nudged, and its next report-less end closes it. In memory only: a
+    /// resumed or retried run starts its own drain without it.
+    final_message_sent: bool,
     /// The last time anything was drained from the process, or a nudge sent.
     last_event_at: tokio::time::Instant,
     /// When a process whose stdin the daemon closed gets killed if still alive.
@@ -1671,6 +1725,7 @@ impl Default for SingleShotTurn {
             waiting_for_report: false,
             nudges_sent: 0,
             gave_up: false,
+            final_message_sent: false,
             last_event_at: tokio::time::Instant::now(),
             grace_deadline: None,
             grace_cause: None,
@@ -1710,7 +1765,8 @@ enum GraceCause {
     Completed,
     /// The turn ended with an error `result`.
     Errored,
-    /// The turn never reported and ran out of nudges.
+    /// The turn never reported: it ran out of nudges, it ended again after its
+    /// final job-wait message, or that message could not be delivered.
     NoReport,
     /// The idle reaper closed a turn that had gone silent mid-turn.
     Reaped,
@@ -1758,7 +1814,8 @@ impl SingleShotTurn {
             _ => {}
         }
         // The agent is working again after a report-less `result`: woken by a
-        // background job's notification, or answering a nudge. Until its next
+        // background job's notification, or answering a nudge or the final
+        // job-wait message. Until its next
         // `result` it isn't waiting, so it mustn't be nudged mid-turn by a
         // long silent tool call — a nudge there would be queued behind the
         // turn and start another one after it reports. A hung turn is still
@@ -1839,15 +1896,18 @@ impl SingleShotTurn {
     fn should_nudge(&self) -> bool {
         self.waiting_for_report
             && !self.gave_up
+            && !self.final_message_sent
             && self.grace_deadline.is_none()
             && !self.waiting_on_jobs()
     }
 
     /// The turn ended without reporting and the CLI says background work is
-    /// still pending (#271): it is waiting on it, not silent.
+    /// still pending (#271): it is waiting on it, not silent. Never once its
+    /// final message has been sent: it gets no further wait.
     fn waiting_on_jobs(&self) -> bool {
         self.waiting_for_report
             && !self.gave_up
+            && !self.final_message_sent
             && self.grace_deadline.is_none()
             && self.background_pending
     }
@@ -1946,48 +2006,101 @@ fn job_wait_entered_message(
     )
 }
 
-/// The exhaustion note's text: the turn's total wait budget ran out while it
-/// waited, or earlier waits had already used it up before this one began.
-fn job_wait_exhausted_message(
-    turn: &SingleShotTurn,
-    limit: Duration,
-    already_used_up: bool,
-) -> String {
-    let when = if already_used_up {
-        "had already been used up by its earlier waits"
-    } else {
-        "was exhausted while it waited"
-    };
+/// The final-message note's text: the turn's total wait budget ran out while
+/// it waited, or earlier waits had already used it up before this one began.
+/// Sending means the message was handed to the live input path, not that the
+/// agent has read it.
+fn job_wait_final_message(turn: &SingleShotTurn, limit: Duration, already_used_up: bool) -> String {
     format!(
         "the turn ended without an accepted report and was still waiting ({}) when the \
-         turn's job-wait budget of {} (a total per turn) {when}; closing it",
+         turn's job-wait budget of {} (a total per turn) {}; sent it one final message asking \
+         it to stop its background jobs and report now. It gets no further wait or nudge, and \
+         another end without an accepted report closes the turn",
         describe_background_work(&turn.background_jobs, turn.background_pending),
-        describe_limit(limit)
+        describe_limit(limit),
+        job_wait_ran_out(already_used_up),
     )
 }
 
-/// Closes a turn whose job-wait limit ran out, the way an exhausted nudge
-/// count closes one: `gave_up`, a `no_report` note, stdin closed, grace armed.
-async fn close_after_job_wait(
+/// The `no_report` note's text when the final message could not be queued.
+fn job_wait_undeliverable_message(
+    turn: &SingleShotTurn,
+    limit: Duration,
+    already_used_up: bool,
+    err: &AdapterError,
+) -> String {
+    format!(
+        "the turn ended without an accepted report and was still waiting ({}) when the \
+         turn's job-wait budget of {} (a total per turn) {}; the final message asking it to \
+         report could not be delivered because the process's input channel was gone ({err}); \
+         closing it",
+        describe_background_work(&turn.background_jobs, turn.background_pending),
+        describe_limit(limit),
+        job_wait_ran_out(already_used_up),
+    )
+}
+
+fn job_wait_ran_out(already_used_up: bool) -> &'static str {
+    if already_used_up {
+        "had already been used up by its earlier waits"
+    } else {
+        "was exhausted while it waited"
+    }
+}
+
+/// The turn's job-wait budget is spent while it is still waiting: give it one
+/// last chance to report (#414). The final message is queued once, here, and
+/// `final_message_sent` records it. The turn then stops waiting, so the
+/// accounting in `update_job_wait` folds the wait and disarms the deadline,
+/// and it is neither nudged nor given another wait; stdin stays open, and the
+/// next report-less end closes it (see `drain_session`). The idle clock is
+/// refreshed as a nudge refreshes it, so the reaper does not close the turn
+/// the moment it is no longer waiting.
+///
+/// If the message cannot be queued, the process's input is gone: close the
+/// turn the way an exhausted nudge count closes one (`gave_up`, a `no_report`
+/// note, stdin closed, grace armed).
+#[allow(clippy::too_many_arguments)]
+async fn exhaust_job_wait(
     pool: &SqlitePool,
     session_id: &str,
     handle: &mut AgentHandle,
     turn: &mut SingleShotTurn,
     turn_timers: &TurnTimers,
     already_used_up: bool,
+    last_activity: &Mutex<ActivityStamp>,
+    clock: &IdleClock,
     events_notify: &Notify,
 ) {
-    // The note is built before `gave_up` makes the turn stop waiting on jobs.
-    let message = job_wait_exhausted_message(turn, turn_timers.job_wait_limit, already_used_up);
-    turn.gave_up = true;
-    turn.job_wait_deadline = None;
-    tracing::warn!(
-        session_id,
-        "single-shot turn still waiting on background jobs at the limit; closing it"
-    );
-    append_session_note(pool, session_id, "no_report", &message, events_notify).await;
-    handle.close_stdin();
-    turn.arm_grace(turn_timers.grace, GraceCause::NoReport);
+    let limit = turn_timers.job_wait_limit;
+    match handle.send(JOB_WAIT_FINAL_TEXT) {
+        Ok(()) => {
+            let note = job_wait_final_message(turn, limit, already_used_up);
+            turn.final_message_sent = true;
+            turn.update_job_wait(tokio::time::Instant::now(), limit);
+            *last_activity.lock().await = clock.now();
+            tracing::warn!(
+                session_id,
+                "single-shot turn still waiting on background jobs at the limit; \
+                 sent its final message"
+            );
+            append_session_note(pool, session_id, "job_wait_final", &note, events_notify).await;
+        }
+        Err(err) => {
+            let note = job_wait_undeliverable_message(turn, limit, already_used_up, &err);
+            turn.gave_up = true;
+            turn.update_job_wait(tokio::time::Instant::now(), limit);
+            tracing::error!(
+                session_id,
+                %err,
+                "single-shot turn still waiting on background jobs at the limit, and its \
+                 final message could not be delivered; closing it"
+            );
+            append_session_note(pool, session_id, "no_report", &note, events_notify).await;
+            handle.close_stdin();
+            turn.arm_grace(turn_timers.grace, GraceCause::NoReport);
+        }
+    }
 }
 
 /// The run's final `status` and `end_reason` once its process is gone.
@@ -4012,17 +4125,24 @@ mod tests {
         pool: &SqlitePool,
         session_id: &str,
     ) -> chocofactory_core::models::Session {
-        crate::test_support::wait_until(
-            &format!("session {session_id} to leave active"),
-            || async {
-                let run = sessions::get(pool, session_id).await.unwrap().unwrap();
-                if run.status != SessionStatus::Active {
-                    Ok(run)
-                } else {
-                    Err(format!("status {:?}", run.status))
-                }
-            },
-        )
+        wait_until_final_because(pool, session_id, "to leave active").await
+    }
+
+    /// [`wait_until_final`], naming what the session was expected to do, so a
+    /// timeout says which rule failed to close it.
+    async fn wait_until_final_because(
+        pool: &SqlitePool,
+        session_id: &str,
+        expected: &str,
+    ) -> chocofactory_core::models::Session {
+        crate::test_support::wait_until(&format!("session {session_id} {expected}"), || async {
+            let run = sessions::get(pool, session_id).await.unwrap().unwrap();
+            if run.status != SessionStatus::Active {
+                Ok(run)
+            } else {
+                Err(format!("status {:?}", run.status))
+            }
+        })
         .await
     }
 
@@ -4194,6 +4314,38 @@ mod tests {
             t.background_jobs = vec![a_job()];
             t.background_pending = true;
         })
+    }
+
+    /// Timers for the final-message tests: a 300 ms job-wait budget and no
+    /// nudge in reach unless a test asks for one.
+    fn final_timers() -> TurnTimers {
+        TurnTimers {
+            job_wait_limit: StdDuration::from_millis(300),
+            ..fast_timers(3)
+        }
+    }
+
+    /// The text of each user frame the fixture's `echo_turn` repeated back,
+    /// parsed out of the stream-json line the daemon wrote.
+    async fn echoed_prompts(pool: &SqlitePool, session_id: &str) -> Vec<String> {
+        events::list_for_session(pool, session_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event_type == EventType::AssistantMessage)
+            .filter_map(|e| {
+                let text = e.payload["text"].as_str()?.to_string();
+                text.strip_prefix("turn text: ").map(str::to_string)
+            })
+            .map(|frame| {
+                let frame: Value = serde_json::from_str(&frame).expect("a stream-json frame");
+                frame
+                    .pointer("/message/content/0/text")
+                    .and_then(Value::as_str)
+                    .expect("a text block")
+                    .to_string()
+            })
+            .collect()
     }
 
     #[test]
@@ -4523,6 +4675,59 @@ mod tests {
         assert_eq!(rank(&reported_only, verified), (Exited, Some(Lingered)));
     }
 
+    /// Once the final message is sent the turn gets no wait, no expiry and no
+    /// nudge, whatever stale pending state or deadline it still carries.
+    #[test]
+    fn a_final_message_disables_wait_expiry_and_nudges() {
+        let limit = StdDuration::from_secs(10);
+        let t0 = tokio::time::Instant::now();
+        let late = t0 + limit;
+        let ended = |pending: bool| {
+            let mut turn = SingleShotTurn::default();
+            turn.observe(&omp_level(pending));
+            turn.observe(&clean_end());
+            turn
+        };
+
+        // Waiting with a deadline that has passed: unflagged, it waits and
+        // expires; flagged, none of waiting, expiry or nudging holds.
+        let mut turn = ended(true);
+        assert!(matches!(
+            turn.update_job_wait(t0, limit),
+            JobWaitChange::Entered { .. }
+        ));
+        assert!(turn.waiting_on_jobs() && turn.job_wait_expired(late));
+        turn.final_message_sent = true;
+        assert!(!turn.waiting_on_jobs(), "no wait after the final message");
+        assert!(!turn.job_wait_expired(late), "no expiry either");
+        assert!(!turn.should_nudge());
+
+        // Admission: pending work with no wait in progress enters a wait
+        // unflagged, and does nothing (no start, no deadline, no charge)
+        // flagged.
+        let mut unflagged = ended(true);
+        assert!(matches!(
+            unflagged.update_job_wait(t0, limit),
+            JobWaitChange::Entered { .. }
+        ));
+        let mut flagged = ended(true);
+        flagged.final_message_sent = true;
+        assert_eq!(
+            flagged.update_job_wait(late, limit),
+            JobWaitChange::NoChange
+        );
+        assert_eq!(flagged.job_wait_started_at, None);
+        assert_eq!(flagged.job_wait_deadline, None);
+        assert_eq!(flagged.job_wait_spent, StdDuration::ZERO);
+
+        // The nudge guard is its own: with nothing pending the turn is
+        // nudgeable until the flag is set.
+        let mut quiet = ended(false);
+        assert!(quiet.should_nudge());
+        quiet.final_message_sent = true;
+        assert!(!quiet.should_nudge());
+    }
+
     /// The signal, not the list, decides whether the turn is waiting: pending
     /// work with no identities waits (named Claude jobs too), the list alone
     /// does not.
@@ -4669,10 +4874,11 @@ mod tests {
         };
         let second = job_wait_entered_message(&turn, limit, remaining, now);
         assert!(second.contains("6s of it left"), "{second}");
-        let during = job_wait_exhausted_message(&turn, limit, false);
+        let during = job_wait_final_message(&turn, limit, false);
         assert!(during.contains("was exhausted while it waited"), "{during}");
         assert!(during.contains("job list unavailable"), "{during}");
-        let on_entry = job_wait_exhausted_message(&turn, limit, true);
+        assert!(during.contains("a total per turn"), "{during}");
+        let on_entry = job_wait_final_message(&turn, limit, true);
         assert!(
             on_entry.contains("had already been used up by its earlier waits"),
             "{on_entry}"
@@ -4709,6 +4915,12 @@ mod tests {
         assert_eq!(
             named_level(true).payload()["message"],
             "1 background job(s) running: d"
+        );
+        let final_note = job_wait_final_message(&named, limit, false);
+        assert!(
+            final_note.contains("1 background job(s) running: d")
+                && !final_note.contains("job list unavailable"),
+            "{final_note}"
         );
     }
 
@@ -4825,26 +5037,76 @@ mod tests {
         );
     }
 
-    /// The same pending work, never woken: bounded by the existing wait
-    /// budget, closing the turn as no-report.
+    /// The same pending work, never woken: the budget ends with one final
+    /// message, which the fixture reads and answers with another end that
+    /// still says work is awaited and no report. That second end closes the
+    /// turn while the process is held open: no reaper, no nudge, no fallback.
     #[tokio::test]
-    async fn omp_pending_work_that_never_wakes_closes_at_the_budget() {
+    async fn omp_a_reportless_final_answer_closes_while_awaiting() {
         let dir = TempDir::new();
-        let script =
-            crate::test_support::OmpScript::new(&dir.0, omp_wake_steps(json!(true), false), &[]);
+        let mut steps = omp_wake_steps(json!(true), false)
+            .as_array()
+            .unwrap()
+            .clone();
+        steps.extend([
+            json!({"op": "agent_start"}),
+            json!({"op": "assistant", "text": "no report, still waiting"}),
+            json!({"op": "agent_end", "terminal": false, "awaiting": true}),
+            json!({"op": "sleep", "seconds": 60}),
+        ]);
+        let script = crate::test_support::OmpScript::new(&dir.0, json!(steps), &[]);
         let timers = TurnTimers {
             job_wait_limit: StdDuration::from_millis(400),
             ..fast_timers(3)
         };
         let (pool, session_id, _manager) =
             start_omp_single_shot(&dir.0, &script, timers, chrono::Duration::hours(1)).await;
-        let run = wait_until_final(&pool, &session_id).await;
-        assert_eq!(run.status, SessionStatus::Exited);
-        assert_eq!(run.end_reason, Some(SessionEndReason::NoReport));
-        let kinds = session_notes(&pool, &session_id).await;
-        assert!(kinds.iter().any(|k| k == "job_wait"), "{kinds:?}");
-        assert!(kinds.iter().any(|k| k == "no_report"), "{kinds:?}");
-        assert!(!kinds.iter().any(|k| k == "nudge"), "{kinds:?}");
+        // The final message is a second prompt with the exact text; only then
+        // does the fixture answer.
+        script.wait_prompts(2).await;
+        script
+            .wait_log(&format!("prompt_in:{JOB_WAIT_FINAL_TEXT}"))
+            .await;
+        script.release("wake");
+        let run = wait_until_final_because(
+            &pool,
+            &session_id,
+            "to close on the report-less final answer",
+        )
+        .await;
+        assert_eq!(
+            (run.status, run.end_reason),
+            (SessionStatus::Exited, Some(SessionEndReason::NoReport))
+        );
+        let notes = note_events(&pool, &session_id).await;
+        let kinds: Vec<_> = notes
+            .iter()
+            .map(|e| e.payload["kind"].as_str().unwrap())
+            .collect();
+        for (kind, count) in [("job_wait", 1), ("job_wait_final", 1), ("no_report", 1)] {
+            assert_eq!(
+                kinds.iter().filter(|k| **k == kind).count(),
+                count,
+                "{kinds:?}"
+            );
+        }
+        assert!(!kinds.contains(&"nudge"), "{kinds:?}");
+        let message = |kind: &str| {
+            notes
+                .iter()
+                .find(|e| e.payload["kind"] == kind)
+                .unwrap()
+                .payload["message"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(
+            message("job_wait_final").contains("pending background work; job list unavailable"),
+            "{}",
+            message("job_wait_final")
+        );
+        assert_eq!(script.prompts_received(), 2, "one final message, no more");
     }
 
     /// Settled with nothing signalled pending (a named-service shape): the
@@ -4904,14 +5166,16 @@ mod tests {
         );
     }
 
-    /// The issue's third case: a job that never ends is bounded by the
-    /// job-wait limit. The job runs in a session of its own, as Claude Code's
-    /// Bash tool runs it, so the group kill does not reach it: the sweep that
-    /// follows the kill does.
+    /// A job that never ends is bounded by the job-wait limit: the turn gets
+    /// one final message, and a second end with the job still listed and no
+    /// report closes it at once. The job runs in a session of its own, as
+    /// Claude Code's Bash tool runs it, so the group kill does not reach it:
+    /// the sweep that follows the kill does.
     #[tokio::test]
-    async fn a_hung_job_closes_the_turn_as_no_report_at_the_limit() {
+    async fn a_reportless_final_answer_closes_with_jobs_pending() {
         let dir = TempDir::new();
         let child_pid_path = dir.0.join("child.pid");
+        let release = dir.0.join("release");
         let binary = script_binary(
             &dir.0,
             json!([
@@ -4919,17 +5183,24 @@ mod tests {
                 {"op": "spawn_escaped", "setsid": true, "pid_file": child_pid_path},
                 {"op": "raw", "line": one_job()},
                 {"op": "result"},
+                {"op": "wait_file", "path": release},
+                {"op": "echo_turn"},
+                {"op": "text", "text": "the gate is still running"},
+                {"op": "result"},
                 {"op": "sleep", "seconds": 60},
             ]),
         );
-        let timers = TurnTimers {
-            job_wait_limit: StdDuration::from_millis(300),
-            ..fast_timers(3)
-        };
-        let (pool, session_id, _manager) = start_single_shot(binary, timers).await;
+        let (pool, session_id, _manager) = start_single_shot(binary, final_timers()).await;
 
         let child_pid = read_pid_when_written(&child_pid_path).await;
-        let run = wait_until_final(&pool, &session_id).await;
+        wait_for_note(&pool, &session_id, "job_wait_final").await;
+        std::fs::write(&release, "").unwrap();
+        let run = wait_until_final_because(
+            &pool,
+            &session_id,
+            "to close on the report-less final answer",
+        )
+        .await;
         assert_eq!(run.status, SessionStatus::Exited);
         assert_eq!(run.end_reason, Some(SessionEndReason::NoReport));
         assert_eq!(
@@ -4937,6 +5208,7 @@ mod tests {
             vec![
                 "background_jobs",
                 "job_wait",
+                "job_wait_final",
                 "no_report",
                 "lingered",
                 "leftovers_killed"
@@ -4946,7 +5218,158 @@ mod tests {
         let message = notes[2].payload["message"].as_str().unwrap();
         assert!(message.contains("hung gate"), "{message}");
         assert!(message.contains("background job"), "{message}");
+        let second_end = notes[3].payload["message"].as_str().unwrap();
+        assert!(second_end.contains("ended again"), "{second_end}");
+        assert_eq!(
+            echoed_prompts(&pool, &session_id).await,
+            [JOB_WAIT_FINAL_TEXT]
+        );
         wait_until_gone(child_pid).await;
+    }
+
+    /// With the job list already empty, or a rejected report in between, a
+    /// second report-less end after the final message closes the turn all the
+    /// same: neither "nothing is pending" nor a failed report call is an
+    /// answer.
+    #[tokio::test]
+    async fn a_reportless_final_answer_closes_without_pending_jobs() {
+        for rejected_report in [false, true] {
+            let dir = TempDir::new();
+            let release = dir.0.join("release");
+            let mut steps = vec![
+                json!({"op": "read_turn"}),
+                json!({"op": "raw", "line": one_job()}),
+                json!({"op": "result"}),
+                json!({"op": "wait_file", "path": release}),
+                json!({"op": "echo_turn"}),
+            ];
+            if rejected_report {
+                steps.push(json!({"op": "report", "outcome": "done", "is_error": true}));
+            }
+            steps.extend([
+                json!({"op": "raw", "line": no_jobs()}),
+                json!({"op": "text", "text": "nothing is running"}),
+                json!({"op": "result"}),
+                json!({"op": "sleep", "seconds": 60}),
+            ]);
+            let binary = script_binary(&dir.0, json!(steps));
+            let (pool, session_id, _manager) = start_single_shot(binary, final_timers()).await;
+
+            wait_for_note(&pool, &session_id, "job_wait_final").await;
+            std::fs::write(&release, "").unwrap();
+            let run = wait_until_final_because(
+                &pool,
+                &session_id,
+                &format!(
+                    "to close on the report-less final answer (rejected report: {rejected_report})"
+                ),
+            )
+            .await;
+            assert_eq!(
+                (run.status, run.end_reason),
+                (SessionStatus::Exited, Some(SessionEndReason::NoReport)),
+                "rejected report: {rejected_report}"
+            );
+            let kinds = session_notes(&pool, &session_id).await;
+            assert_eq!(
+                kinds[..5],
+                [
+                    "background_jobs",
+                    "job_wait",
+                    "job_wait_final",
+                    "background_jobs",
+                    "no_report"
+                ],
+                "the list emptied before the second end: {kinds:?}"
+            );
+            assert!(!kinds.contains(&"nudge".to_string()), "{kinds:?}");
+        }
+    }
+
+    /// An agent that reports and ends cleanly after the final message
+    /// completes the turn, escaped job and all: the cleanup is verified, so
+    /// the grace kill does not make it `Lingered`.
+    #[tokio::test]
+    async fn claude_job_wait_final_report_completes() {
+        let dir = TempDir::new();
+        let job_pid_file = dir.0.join("job.pid");
+        let binary = script_binary(
+            &dir.0,
+            json!([
+                {"op": "read_turn"},
+                escaped_job(&job_pid_file),
+                {"op": "raw", "line": one_job()},
+                {"op": "result"},
+                {"op": "echo_turn"},
+                {"op": "report", "outcome": "done"},
+                {"op": "text", "text": "stopped the gate"},
+                {"op": "result"},
+                {"op": "sleep", "seconds": 60},
+            ]),
+        );
+        let (pool, session_id, _manager) =
+            start_leftovers(binary, final_timers(), chrono::Duration::hours(1), None).await;
+        let job = read_pid_when_written(&job_pid_file).await;
+        let run =
+            wait_until_final_because(&pool, &session_id, "to complete after the report").await;
+        assert_eq!(
+            (run.status, run.end_reason),
+            (SessionStatus::Idle, None),
+            "{:?}",
+            session_notes(&pool, &session_id).await
+        );
+        assert_eq!(run.cleanup, Some(SessionCleanup::Verified));
+        wait_until_gone(job).await;
+        let kinds = session_notes(&pool, &session_id).await;
+        assert_eq!(
+            kinds[..3],
+            ["background_jobs", "job_wait", "job_wait_final"],
+            "{kinds:?}"
+        );
+        assert_eq!(kinds.iter().filter(|k| *k == "job_wait_final").count(), 1);
+        assert!(!kinds.contains(&"no_report".to_string()), "{kinds:?}");
+        assert_eq!(
+            echoed_prompts(&pool, &session_id).await,
+            [JOB_WAIT_FINAL_TEXT]
+        );
+    }
+
+    /// After the final message nothing nudges, even once the job list
+    /// empties: the pending state that kept the nudge off is gone, so only
+    /// the final-message flag does.
+    #[tokio::test]
+    async fn no_nudge_after_job_wait_final() {
+        let dir = TempDir::new();
+        let release = dir.0.join("release");
+        let binary = script_binary(
+            &dir.0,
+            json!([
+                {"op": "read_turn"},
+                {"op": "raw", "line": one_job()},
+                {"op": "result"},
+                {"op": "wait_file", "path": release},
+                {"op": "raw", "line": no_jobs()},
+                // Several nudge periods (150 ms each) of silence.
+                {"op": "sleep", "seconds": 1.0},
+                {"op": "echo_turn"},
+                {"op": "report", "outcome": "done"},
+                {"op": "text", "text": "done"},
+                {"op": "result"},
+            ]),
+        );
+        let (pool, session_id, _manager) = start_single_shot(binary, final_timers()).await;
+        wait_for_note(&pool, &session_id, "job_wait_final").await;
+        std::fs::write(&release, "").unwrap();
+
+        let run = wait_until_final(&pool, &session_id).await;
+        let kinds = session_notes(&pool, &session_id).await;
+        assert!(!kinds.contains(&"nudge".to_string()), "{kinds:?}");
+        assert_eq!(kinds.iter().filter(|k| *k == "job_wait_final").count(), 1);
+        assert_eq!(
+            echoed_prompts(&pool, &session_id).await,
+            [JOB_WAIT_FINAL_TEXT]
+        );
+        assert_eq!((run.status, run.end_reason), (SessionStatus::Idle, None));
     }
 
     /// Once the list empties, the nudge clock starts from that moment.
@@ -4988,7 +5411,8 @@ mod tests {
     }
 
     /// Output during the wait (a sub-agent's text, a changed list) never
-    /// moves the deadline.
+    /// moves the deadline: the final message goes out about one budget after
+    /// the wait began, not after the last event.
     #[tokio::test]
     async fn events_during_the_wait_do_not_push_the_deadline_back() {
         let dir = TempDir::new();
@@ -5009,7 +5433,12 @@ mod tests {
                 steps.push(json!({"op": "raw", "line": two_jobs}));
             }
         }
-        steps.push(json!({"op": "sleep", "seconds": 60}));
+        steps.extend([
+            json!({"op": "echo_turn"}),
+            json!({"op": "text", "text": "still running"}),
+            json!({"op": "result"}),
+            json!({"op": "sleep", "seconds": 60}),
+        ]);
         let binary = script_binary(&dir.0, serde_json::Value::Array(steps));
         let timers = TurnTimers {
             job_wait_limit: StdDuration::from_secs(1),
@@ -5031,7 +5460,7 @@ mod tests {
             .unwrap();
         let closed = notes
             .iter()
-            .find(|e| e.payload["kind"] == "no_report")
+            .find(|e| e.payload["kind"] == "job_wait_final")
             .unwrap();
         let waited = closed.created_at - started.created_at;
         assert!(
@@ -5055,7 +5484,12 @@ mod tests {
         for _ in 0..20000 {
             steps.push(json!({"op": "text", "text": "x", "parent": "toolu_agent"}));
         }
-        steps.push(json!({"op": "sleep", "seconds": 60}));
+        steps.extend([
+            json!({"op": "echo_turn"}),
+            json!({"op": "text", "text": "still running"}),
+            json!({"op": "result"}),
+            json!({"op": "sleep", "seconds": 60}),
+        ]);
         let binary = script_binary(&dir.0, serde_json::Value::Array(steps));
         let timers = TurnTimers {
             job_wait_limit: StdDuration::from_millis(100),
@@ -5065,17 +5499,20 @@ mod tests {
 
         let run = wait_until_final(&pool, &session_id).await;
         assert_eq!(run.end_reason, Some(SessionEndReason::NoReport));
-        // The no_report note must land before the flood is over: events
-        // stored after it prove the close didn't wait for the flood's end.
+        // The final note must land before the flood is over: flood events
+        // stored after it prove the dispatch didn't wait for the flood's end.
         let all = events::list_for_session(&pool, &session_id).await.unwrap();
         let at = all
             .iter()
-            .position(|e| e.payload["kind"] == "no_report")
+            .position(|e| e.payload["kind"] == "job_wait_final")
             .unwrap();
-        let later = all.len() - at - 1;
+        let later = all[at + 1..]
+            .iter()
+            .filter(|e| e.payload["parent_tool_use_id"] == "toolu_agent")
+            .count();
         assert!(
             later > 100,
-            "the close waited for the flood to end ({later})"
+            "the final message waited for the flood to end ({later} flood events after it)"
         );
     }
 
@@ -5173,6 +5610,48 @@ mod tests {
 
         let run = wait_until_final(&pool, &session_id).await;
         assert_eq!(run.end_reason, Some(SessionEndReason::Reaped));
+    }
+
+    /// A turn that never answers the final message is no longer waiting on its
+    /// jobs, so the idle reaper closes it like any silent turn.
+    #[tokio::test]
+    async fn the_idle_reaper_closes_after_job_wait_final() {
+        let dir = TempDir::new();
+        let binary = script_binary(
+            &dir.0,
+            json!([
+                {"op": "read_turn"},
+                {"op": "raw", "line": one_job()},
+                {"op": "result"},
+                {"op": "sleep", "seconds": 60},
+            ]),
+        );
+        let (pool, session_id, manager) = start_with_reaper_ready(binary, final_timers()).await;
+        wait_for_note(&pool, &session_id, "job_wait_final").await;
+        let log = match manager.sessions.lock().await.get(&session_id) {
+            Some(SessionSlot::Live(live)) => Arc::clone(&live.signals.close_log),
+            _ => panic!("the session is live"),
+        };
+
+        reap_once(&manager).await;
+
+        let decisions = crate::test_support::wait_until("the reaper's decision", || async {
+            let decisions = log.decisions();
+            if decisions.is_empty() {
+                Err("no decision yet".to_string())
+            } else {
+                Ok(decisions)
+            }
+        })
+        .await;
+        assert_eq!(decisions, [CloseDecision::Closed]);
+        let run = wait_until_final_because(&pool, &session_id, "to be reaped").await;
+        assert_eq!(
+            (run.status, run.end_reason),
+            (SessionStatus::Exited, Some(SessionEndReason::Reaped))
+        );
+        let kinds = session_notes(&pool, &session_id).await;
+        assert!(!kinds.contains(&"no_report".to_string()), "{kinds:?}");
     }
 
     /// A sub-agent calling `report_outcome` does not complete the main
@@ -7442,7 +7921,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_escaped_job_is_killed_when_the_job_wait_limit_closes_the_turn() {
+    async fn an_escaped_job_is_killed_when_the_turn_ends_again_after_the_final_message() {
         let timers = TurnTimers {
             job_wait_limit: StdDuration::from_millis(300),
             ..fast_timers(3)
@@ -7450,6 +7929,8 @@ mod tests {
         let (pool, id) = assert_escaped_job_is_killed(
             vec![
                 json!({"op": "raw", "line": one_job()}),
+                json!({"op": "result"}),
+                json!({"op": "echo_turn"}),
                 json!({"op": "result"}),
                 json!({"op": "sleep", "seconds": 60}),
             ],
@@ -7459,6 +7940,12 @@ mod tests {
         .await;
         let run = sessions::get(&pool, &id).await.unwrap().unwrap();
         assert_eq!(run.end_reason, Some(SessionEndReason::NoReport));
+        let kinds = session_notes(&pool, &id).await;
+        let position = |kind: &str| kinds.iter().position(|k| k == kind).unwrap();
+        assert!(
+            position("job_wait_final") < position("no_report"),
+            "the final message comes before the close: {kinds:?}"
+        );
     }
 
     #[tokio::test]
@@ -7773,8 +8260,9 @@ mod tests {
         assert!(!good_notes.contains(&"leftovers_unchecked".to_string()));
     }
 
-    /// Entering a wait with the per-turn budget already spent closes the turn
-    /// at once: no deadline, no `job_wait` note, a message that says why.
+    /// Entering a wait with the per-turn budget already spent sends the final
+    /// message at once: no deadline, no `job_wait` note, a message that says
+    /// why. A second report-less end then closes the turn.
     #[tokio::test]
     async fn a_wait_entered_with_no_budget_left_closes_the_turn() {
         let dir = TempDir::new();
@@ -7783,6 +8271,8 @@ mod tests {
             json!([
                 {"op": "read_turn"},
                 {"op": "raw", "line": one_job()},
+                {"op": "result"},
+                {"op": "echo_turn"},
                 {"op": "result"},
                 {"op": "sleep", "seconds": 60},
             ]),
@@ -7797,8 +8287,15 @@ mod tests {
         assert_eq!(run.end_reason, Some(SessionEndReason::NoReport));
         let notes = session_notes(&pool, &session_id).await;
         assert!(!notes.contains(&"job_wait".to_string()), "{notes:?}");
-        let message = note_message(&pool, &session_id, "no_report").await.unwrap();
+        assert_eq!(notes.iter().filter(|k| *k == "job_wait_final").count(), 1);
+        let message = note_message(&pool, &session_id, "job_wait_final")
+            .await
+            .unwrap();
         assert!(message.contains("already been used up"), "{message}");
+        assert_eq!(
+            echoed_prompts(&pool, &session_id).await,
+            [JOB_WAIT_FINAL_TEXT]
+        );
     }
 
     /// A grace-site kill that finds nothing alive and sweeps nothing does not
@@ -8742,9 +9239,17 @@ mod tests {
             {"op": "init"},
         ]);
         let mut steps = vec![json!({"op": "read_turn"})];
-        for _ in 0..4 {
+        // Two waits of 0.8 s fit the 2 s budget; the third has 0.4 s left and
+        // is cut short by the final message, which the fixture reads later.
+        for _ in 0..3 {
             steps.extend(block.as_array().unwrap().clone());
         }
+        steps.extend([
+            json!({"op": "echo_turn"}),
+            json!({"op": "text", "text": "gave up the gate"}),
+            json!({"op": "result"}),
+            json!({"op": "sleep", "seconds": 60}),
+        ]);
         let binary = script_binary(&dir.0, json!(steps));
         let timers = TurnTimers {
             nudge_after: StdDuration::from_secs(3600),
@@ -8752,9 +9257,37 @@ mod tests {
             ..fast_timers(3)
         };
         let (pool, session_id, _manager) = start_single_shot(binary, timers).await;
+        wait_for_note(&pool, &session_id, "job_wait_final").await;
         let run = wait_until_final(&pool, &session_id).await;
         assert_eq!(run.end_reason, Some(SessionEndReason::NoReport));
-        let message = note_message(&pool, &session_id, "no_report").await.unwrap();
+        let notes: Vec<_> = note_events(&pool, &session_id)
+            .await
+            .into_iter()
+            .filter(|e| e.payload["kind"] != "background_jobs")
+            .collect();
+        let kinds: Vec<_> = notes
+            .iter()
+            .map(|e| e.payload["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds[..5],
+            [
+                "job_wait",
+                "job_wait",
+                "job_wait",
+                "job_wait_final",
+                "no_report"
+            ],
+            "{kinds:?}"
+        );
+        let third = notes[2].payload["message"].as_str().unwrap();
+        assert!(
+            third.contains("of it left") && !third.contains("2s of it left"),
+            "the third wait gets only what is left: {third}"
+        );
+        let message = note_message(&pool, &session_id, "job_wait_final")
+            .await
+            .unwrap();
         assert!(message.contains("a total per turn"), "{message}");
     }
 
@@ -10674,8 +11207,9 @@ mod tests {
 
     /// Opt-in probe against the real `claude` (a few cents on haiku): a
     /// turn that starts a background `sleep` and a foreground `nohup`ed
-    /// python, ends without reporting, and is closed at the job-wait limit.
-    /// Both must be gone afterwards.
+    /// python, ends without reporting, gets the final job-wait message at the
+    /// limit and (having no report tool) ends without reporting again, so it
+    /// is closed as `NoReport`. Both must be gone afterwards.
     ///
     /// `CHOCOFACTORY_REAL_CLAUDE_TESTS=1 cargo test -p chocofactoryd
     /// the_real_claude_turns_leftovers_are_killed -- --ignored --nocapture`
@@ -12225,6 +12759,183 @@ mod tests {
             (SessionStatus::Exited, Some(SessionEndReason::NoReport)),
             "never reported, never reaped: {run:?}"
         );
+    }
+
+    /// A `Hand` turn that ended report-less with work pending and no budget
+    /// left, so the drain's first act is the final message.
+    async fn exhausted_hand(pool: &SqlitePool, clock: &TestClock) -> (Arc<SessionManager>, Hand) {
+        let timers = TurnTimers {
+            job_wait_limit: StdDuration::ZERO,
+            nudge_after: StdDuration::from_secs(3600),
+            grace: StdDuration::from_secs(60),
+            ..fast_timers(3)
+        };
+        let manager = manager_with_timers(
+            pool,
+            clock,
+            chrono::Duration::minutes(IDLE_LIMIT_MINUTES),
+            "unused".to_string(),
+            timers,
+        );
+        let hand = Hand::new(
+            &manager,
+            seed_another(pool, SessionKind::SingleShot).await,
+            SessionKind::SingleShot,
+        )
+        .await;
+        hand.events_tx.send(named_level(true)).unwrap();
+        hand.events_tx.send(clean_end()).unwrap();
+        (manager, hand)
+    }
+
+    /// The final message cannot be queued because the agent's input channel
+    /// is closed: the turn is closed for never reporting, with the real error
+    /// in the note, no success note, and the ordinary no-report grace armed.
+    #[tokio::test]
+    async fn job_wait_final_send_error_closes_without_a_success_note() {
+        let pool = connect_in_memory().await.unwrap();
+        let clock = TestClock::new();
+        let (manager, mut hand) = exhausted_hand(&pool, &clock).await;
+        // Nothing reads the agent's input any more.
+        let (_unused, closed) = mpsc::unbounded_channel();
+        hand.stdin_rx = closed;
+        let (mut handle, signals) = hand.parts.take().unwrap();
+        let mut turn = SingleShotTurn::default();
+        turn.observe(&named_level(true));
+        turn.observe(&clean_end());
+        let limit = manager.turn_timers.job_wait_limit;
+        assert_eq!(
+            turn.update_job_wait(tokio::time::Instant::now(), limit),
+            JobWaitChange::ExhaustedOnEntry
+        );
+
+        exhaust_job_wait(
+            &pool,
+            &hand.session_id,
+            &mut handle,
+            &mut turn,
+            &manager.turn_timers,
+            true,
+            &signals.last_activity,
+            &signals.clock,
+            &Notify::new(),
+        )
+        .await;
+
+        assert!(turn.gave_up, "an undeliverable message closes the turn");
+        assert!(!turn.final_message_sent);
+        assert_eq!(turn.job_wait_deadline, None);
+        assert_eq!(turn.grace_cause, Some(GraceCause::NoReport));
+        assert!(turn.grace_deadline.is_some());
+        assert_eq!(
+            session_notes(&pool, &hand.session_id).await,
+            ["no_report"],
+            "no success note for a message nobody could receive"
+        );
+        let message = note_message(&pool, &hand.session_id, "no_report")
+            .await
+            .unwrap();
+        assert!(message.contains("input channel was gone"), "{message}");
+        assert!(message.contains("already exited"), "{message}");
+    }
+
+    /// Queued is not read: the message is handed over, then the process ends
+    /// without ever answering. A clean exit is `NoReport` (the end the turn
+    /// would have had anyway), a crash is anonymous, and neither completes the
+    /// turn or invents a second give-up note.
+    #[tokio::test]
+    async fn job_wait_final_dispatch_then_eof_does_not_complete() {
+        for crash in [false, true] {
+            let pool = connect_in_memory().await.unwrap();
+            let clock = TestClock::new();
+            let (manager, mut hand) = exhausted_hand(&pool, &clock).await;
+            let pid = hand.parts.as_ref().unwrap().0.pid().unwrap();
+            hand.start_drain(&manager, &pool);
+            wait_for_note(&pool, &hand.session_id, "job_wait_final").await;
+            // The message was queued on the agent's input; nobody read it.
+            assert_eq!(hand.stdin_rx.try_recv().as_deref(), Ok(JOB_WAIT_FINAL_TEXT));
+            if crash {
+                // SAFETY: signals the hand's own child.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            }
+            let session_id = hand.session_id.clone();
+            let run = hand.finish(&pool).await;
+            let expected = if crash {
+                (SessionStatus::Exited, None)
+            } else {
+                (SessionStatus::Exited, Some(SessionEndReason::NoReport))
+            };
+            assert_eq!((run.status, run.end_reason), expected, "crash: {crash}");
+            let kinds = session_notes(&pool, &session_id).await;
+            assert_eq!(
+                kinds.iter().filter(|k| *k == "job_wait_final").count(),
+                1,
+                "{kinds:?}"
+            );
+            assert!(!kinds.contains(&"no_report".to_string()), "{kinds:?}");
+        }
+    }
+
+    /// Dispatching the final message refreshes the idle clock, so the reaper
+    /// does not close the turn the instant it stops waiting; once it has been
+    /// silent for the allowance again, the reaper owns the close, and a late
+    /// report-less end does not relabel it as a give-up.
+    #[tokio::test]
+    async fn the_final_prompt_refreshes_idle_and_does_not_relabel_a_reaped_close() {
+        let pool = connect_in_memory().await.unwrap();
+        let clock = TestClock::new();
+        let timers = TurnTimers {
+            job_wait_limit: StdDuration::from_millis(300),
+            nudge_after: StdDuration::from_secs(3600),
+            grace: StdDuration::from_secs(60),
+            ..fast_timers(3)
+        };
+        let manager = manager_with_timers(
+            &pool,
+            &clock,
+            chrono::Duration::minutes(IDLE_LIMIT_MINUTES),
+            "unused".to_string(),
+            timers,
+        );
+        let mut hand = Hand::new(
+            &manager,
+            seed_another(&pool, SessionKind::SingleShot).await,
+            SessionKind::SingleShot,
+        )
+        .await;
+        hand.events_tx.send(named_level(true)).unwrap();
+        hand.events_tx.send(clean_end()).unwrap();
+        hand.start_drain(&manager, &pool);
+        wait_for_note(&pool, &hand.session_id, "job_wait").await;
+
+        // Stale while waiting: the drain ignores the reaper.
+        clock.advance(minutes(31));
+        manager.reap_idle_sessions().await;
+        assert_eq!(
+            hand.close_decisions(1).await,
+            [CloseDecision::IgnoredPendingJobs]
+        );
+
+        // The budget runs out; the dispatch refreshed activity, so a pass now
+        // queues no close.
+        wait_for_note(&pool, &hand.session_id, "job_wait_final").await;
+        manager.reap_idle_sessions().await;
+        assert_eq!(hand.close_requests(), 1, "the dispatch refreshed idle");
+
+        // Silent for the allowance again: the reaper closes it.
+        clock.advance(minutes(31));
+        manager.reap_idle_sessions().await;
+        assert_eq!(
+            hand.close_decisions(2).await,
+            [CloseDecision::IgnoredPendingJobs, CloseDecision::Closed]
+        );
+
+        // A report-less end now is not a give-up: the reaper's close stands.
+        hand.events_tx.send(clean_end()).unwrap();
+        let run = hand.finish(&pool).await;
+        assert_reaped(&run);
+        let kinds = session_notes(&pool, &run.id).await;
+        assert!(!kinds.contains(&"no_report".to_string()), "{kinds:?}");
     }
 
     /// The reaper's log line says what it did: a request that was sent, or

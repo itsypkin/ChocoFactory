@@ -64,9 +64,14 @@ and `choco task list --status stuck` finds every stuck task.
 - `no_report`: the turn did not produce an accepted `report_outcome` call
   followed by a later clean end of the agent's run. Usually it never called
   `report_outcome` and was nudged, or waited on pending background work for
-  60 minutes in total across all its waits (the `session_note` says what it
-  waited on; omp names no jobs, so for omp it says "pending background work;
-  job list unavailable"). It can also be a report that was accepted while the
+  60 minutes in total across all its waits, was sent a final message to stop
+  and report (a `job_wait_final` `session_note`, which says what it waited on;
+  omp names no jobs, so for omp it says "pending background work; job list
+  unavailable"), and ended again without an accepted report. A final message
+  that could not be handed over (the process's input was already gone) also
+  ends `no_report`, with a note and no `job_wait_final`. A turn that never
+  answers the final message is not `no_report`: the idle timeout reaps it as
+  silent. It can also be a report that was accepted while the
   process then ended cleanly with no later clean end: an accepted report in
   the history alone is not an applicable outcome, so read the last events
   before retrying. (A later run that errored or was aborted is not

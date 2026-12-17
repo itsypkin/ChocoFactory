@@ -37,8 +37,10 @@ Read this while watching a task, when its behaviour surprises you.
   entry). A turn that goes quiet
   without reporting is nudged, then closed, unless its CLI says background
   work it started is still pending (Claude Code and omp): then it is not
-  nudged, and is closed once its waits add up to 60 minutes in total for the
-  turn (a later wait gets only what is left, never a fresh 60 minutes). Work
+  nudged. Once its waits add up to 60 minutes in total for the turn (a later
+  wait gets only what is left, never a fresh 60 minutes), it gets one final
+  message to stop its jobs and report, with no further nudge or wait; it is
+  closed only if it ends again without reporting. Work
   the CLI does not signal as pending, such as a named omp service, gets the
   ordinary nudges. In `revising`, the coder decides
   which PR comments are new by comparing their times with its last commit,

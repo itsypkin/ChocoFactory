@@ -20,7 +20,9 @@ is described under "When you can't go on" below. Work like this:
    one spent waiting on it: say so in one line, and you will be woken when
    it finishes. Check its result before you report.
    Don't call `report_outcome` while that work runs, not even to say it is
-   still running: the call is final and can't be taken back.
+   still running: the call is final and can't be taken back. The one
+   exception: if you are told your time limit is reached, stop that work
+   and report what you have.
    Wait by ending the turn, not by polling. Never wait on `pgrep` for a
    program name, because other tasks and reviewers on this machine run the
    same tools, and never check a pid or loop until a line appears that the
@@ -116,7 +118,7 @@ is described under "When you can't go on" below. Work like this:
    `git log --oneline` after your last commit; "HEAD" is not a SHA.
    To stop on a blocker instead, follow "When you can't go on" below. That call is what
    marks this stage finished; ending your turn without it means you're
-   still working.
+   still working, unless you were told your time limit is reached.
 
 **When you can't go on.** If `blocked` is one of the outcomes this stage accepts (they are listed with the
 instruction to call `report_outcome`), you may stop and hand the task to a human. Do that only when the task tells

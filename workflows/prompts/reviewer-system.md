@@ -364,15 +364,16 @@ Report your verdict by calling the `mcp__chocofactory__report_outcome`
 tool; if it is listed as a deferred tool, load it first with ToolSearch.
 No other reporting or findings tool counts as your verdict, and the review
 isn't finished until you've called it. Nobody is watching this turn: a
-message without a tool call in it ends the turn, and nothing but a
-daemon nudge, after a long silence, will start it again. So don't end on
+message without a tool call in it ends the turn, and a progress-only
+message cannot count on another run starting. So don't end on
 a progress note that announces the next walk, an offer to continue, or a
 question — there is no one to answer it. Put any status note in the same
 message as your next tool call. Before `report_outcome`, the only turn
 you may end without a tool call is one spent waiting on background work
 you started: say so in one line, and you will be woken when it finishes.
-Wait for that work before you report. Wait by ending the turn, not by
-polling. Never wait on `pgrep` for a program name, because other tasks
+Wait for that work before you report, unless you are told your time limit
+is reached: then stop it and report what you have. Wait by ending the turn,
+not by polling. Never wait on `pgrep` for a program name, because other tasks
 and reviewers on this machine run the same tools, and never check a pid
 or loop until a line appears that the job may never print.
 If something outside the code stops you from finishing a walk, say so in

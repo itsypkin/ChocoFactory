@@ -735,8 +735,9 @@ pub enum EventType {
     /// (`session_id` set). Payload is `{"kind", "message"}`, where `kind` is:
     /// - `"nudge"`: asked a turn that ended without calling `report_outcome`
     ///   to report;
-    /// - `"no_report"`: closed a turn that never reported (nudges used up, or
-    ///   its total job-wait limit ran out);
+    /// - `"no_report"`: closed a turn that never reported: its nudges were
+    ///   used up, it ended again without an accepted report after its final
+    ///   job-wait message, or that message could not be delivered;
     /// - `"lingered"`: once the grace period after the turn ended (it
     ///   reported, errored, was closed for never reporting, or was closed by
     ///   the idle reaper) ran out, choco tried to SIGKILL what the turn may
@@ -744,9 +745,14 @@ pub enum EventType {
     ///   started). The note says what the check before the kill saw, or that
     ///   it could not check, and whether the group signal was sent or
     ///   refused; it does not say anything died;
-    /// - `"job_wait"`: the turn ended without reporting while background jobs
-    ///   run, so it is not nudged until they finish or its total job-wait
-    ///   limit runs out;
+    /// - `"job_wait"`: the turn ended without reporting while background work
+    ///   is pending, so it is not nudged until that finishes or its total
+    ///   job-wait limit runs out;
+    /// - `"job_wait_final"`: the turn's total job-wait limit ran out (or was
+    ///   already used up) while it was still waiting, and one final message
+    ///   asking it to stop its background jobs and report was handed to its
+    ///   input. It gets no further wait or nudge. Dispatch is recorded, not
+    ///   receipt;
     /// - `"background_jobs"`: the CLI's list of running background jobs
     ///   changed;
     /// - `"resume"`: a retry resumed the interrupted turn's conversation;
