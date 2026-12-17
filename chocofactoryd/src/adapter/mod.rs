@@ -586,7 +586,7 @@ impl fmt::Display for AdapterError {
         match self {
             AdapterError::Spawn(err) => write!(f, "failed to spawn agent process: {err}"),
             AdapterError::ProcessExited => {
-                write!(f, "cannot send: agent process has already exited")
+                write!(f, "cannot send: the agent's input channel is closed")
             }
         }
     }

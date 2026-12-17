@@ -1034,9 +1034,12 @@ impl SessionManager {
 ///    is sent one final message (`JOB_WAIT_FINAL_TEXT`) telling it to stop its
 ///    background work and report what it has; from then on it is neither given
 ///    another wait nor nudged, and the idle reaper treats it like any silent
-///    turn. If it ends again without an accepted report, it is closed the same
-///    way as an exhausted nudge count, and the run ends `NoReport`; if the
-///    message cannot be queued, it is closed that way at once. A start by the
+///    turn. If the live turn ends again without an accepted report (and no
+///    close, such as the reaper's, is already under way), it is closed the
+///    same way as an exhausted nudge count, and the run ends `NoReport`; a
+///    process that exits before answering ends as it would have, and one that
+///    stays silent is reaped. If the message cannot be queued, the turn is
+///    closed that way at once. A start by the
 ///    main agent ends a wait, running time spends none of the budget, and a
 ///    later wait gets only what is left.
 /// 3. A `result` with `is_error` closes stdin and applies the grace rule; the
@@ -1232,6 +1235,11 @@ async fn drain_session(
                             handle.close_stdin();
                             turn.arm_grace(turn_timers.grace, GraceCause::NoReport);
                         }
+                        TurnStep::WaitingForReport if turn.final_message_sent => tracing::info!(
+                            session_id,
+                            "single-shot turn ended again without reporting, but its close is \
+                             already under way; the existing close stands"
+                        ),
                         TurnStep::WaitingForReport => tracing::info!(
                             session_id,
                             "single-shot turn ended without reporting; leaving it open"
@@ -1631,8 +1639,9 @@ pub struct TurnTimers {
     pub max_nudges: u32,
     /// How long a turn that ended without reporting may wait on its own
     /// background jobs (as the CLI reports them), in total, before it is sent
-    /// one final message asking it to report (#414); a second report-less end
-    /// then closes it. While it waits, it is not nudged (#271).
+    /// one final message asking it to report (#414); if the live turn ends again
+    /// without a report it is then closed. While it waits, it is not nudged
+    /// (#271).
     pub job_wait_limit: Duration,
 }
 
@@ -1666,8 +1675,9 @@ struct SingleShotTurn {
     gave_up: bool,
     /// The final job-wait message was queued on the turn's input. Set only by
     /// the drain, once; from then on the turn is neither given another wait
-    /// nor nudged, and its next report-less end closes it. In memory only: a
-    /// resumed or retried run starts its own drain without it.
+    /// nor nudged, and its next report-less end closes it unless a close is
+    /// already armed. In memory only: a resumed or retried run starts its own
+    /// drain without it.
     final_message_sent: bool,
     /// The last time anything was drained from the process, or a nudge sent.
     last_event_at: tokio::time::Instant,
@@ -2014,11 +2024,12 @@ fn job_wait_final_message(turn: &SingleShotTurn, limit: Duration, already_used_u
     format!(
         "the turn ended without an accepted report and was still waiting ({}) when the \
          turn's job-wait budget of {} (a total per turn) {}; sent it one final message asking \
-         it to stop its background jobs and report now. It gets no further wait or nudge, and \
-         another end without an accepted report closes the turn",
+         it to stop its background jobs and report now. It gets no further wait or nudge; if \
+         it ends again without an accepted report while the turn is still open, the turn is \
+         closed",
         describe_background_work(&turn.background_jobs, turn.background_pending),
         describe_limit(limit),
-        job_wait_ran_out(already_used_up),
+        job_wait_ran_out(turn, already_used_up),
     )
 }
 
@@ -2036,15 +2047,19 @@ fn job_wait_undeliverable_message(
          closing it",
         describe_background_work(&turn.background_jobs, turn.background_pending),
         describe_limit(limit),
-        job_wait_ran_out(already_used_up),
+        job_wait_ran_out(turn, already_used_up),
     )
 }
 
-fn job_wait_ran_out(already_used_up: bool) -> &'static str {
-    if already_used_up {
-        "had already been used up by its earlier waits"
-    } else {
+/// How the budget ran out. Entry with nothing left names earlier waits only
+/// if there were some: a turn whose limit is zero never waited.
+fn job_wait_ran_out(turn: &SingleShotTurn, already_used_up: bool) -> &'static str {
+    if !already_used_up {
         "was exhausted while it waited"
+    } else if turn.job_wait_spent.is_zero() {
+        "had already been used up"
+    } else {
+        "had already been used up by its earlier waits"
     }
 }
 
@@ -2053,7 +2068,8 @@ fn job_wait_ran_out(already_used_up: bool) -> &'static str {
 /// `final_message_sent` records it. The turn then stops waiting, so the
 /// accounting in `update_job_wait` folds the wait and disarms the deadline,
 /// and it is neither nudged nor given another wait; stdin stays open, and the
-/// next report-less end closes it (see `drain_session`). The idle clock is
+/// next report-less end closes it unless a close is already armed (see
+/// `drain_session`). The idle clock is
 /// refreshed as a nudge refreshes it, so the reaper does not close the turn
 /// the moment it is no longer waiting.
 ///
@@ -4883,6 +4899,13 @@ mod tests {
             on_entry.contains("had already been used up by its earlier waits"),
             "{on_entry}"
         );
+        // A turn that never waited was not used up by waits it never had.
+        let mut never_waited = SingleShotTurn::default();
+        never_waited.observe(&omp_level(true));
+        never_waited.observe(&clean_end());
+        let none = job_wait_final_message(&never_waited, StdDuration::ZERO, true);
+        assert!(none.contains("had already been used up"), "{none}");
+        assert!(!none.contains("earlier waits"), "{none}");
 
         // Start / settle: the cleared level says what the CLI reported, not
         // that no job exists.
@@ -5175,6 +5198,7 @@ mod tests {
     async fn a_reportless_final_answer_closes_with_jobs_pending() {
         let dir = TempDir::new();
         let child_pid_path = dir.0.join("child.pid");
+        let _job_guard = crate::test_support::KillPidFileOnDrop(child_pid_path.clone());
         let release = dir.0.join("release");
         let binary = script_binary(
             &dir.0,
@@ -5225,6 +5249,8 @@ mod tests {
             [JOB_WAIT_FINAL_TEXT]
         );
         wait_until_gone(child_pid).await;
+        // Verified gone: nothing left for the guard to signal.
+        std::fs::remove_file(&child_pid_path).unwrap();
     }
 
     /// With the job list already empty, or a rejected report in between, a
@@ -5293,6 +5319,7 @@ mod tests {
     async fn claude_job_wait_final_report_completes() {
         let dir = TempDir::new();
         let job_pid_file = dir.0.join("job.pid");
+        let _job_guard = crate::test_support::KillPidFileOnDrop(job_pid_file.clone());
         let binary = script_binary(
             &dir.0,
             json!([
@@ -5320,6 +5347,8 @@ mod tests {
         );
         assert_eq!(run.cleanup, Some(SessionCleanup::Verified));
         wait_until_gone(job).await;
+        // Verified gone: nothing left for the guard to signal.
+        std::fs::remove_file(&job_pid_file).unwrap();
         let kinds = session_notes(&pool, &session_id).await;
         assert_eq!(
             kinds[..3],
@@ -7619,6 +7648,8 @@ mod tests {
     ) -> (SqlitePool, String, u32) {
         let dir = TempDir::new();
         let job_pid_file = dir.0.join("job.pid");
+        // The escaped job outlives a failing test otherwise (600 s).
+        let _job_guard = crate::test_support::KillPidFileOnDrop(job_pid_file.clone());
         let mut steps = vec![json!({"op": "read_turn"}), escaped_job(&job_pid_file)];
         steps.extend(extra_steps);
         let idle = match action {
@@ -7646,6 +7677,8 @@ mod tests {
         // The job was signalled and the last check no longer saw it, so the
         // cleanup is verified whichever way the turn ended.
         assert_eq!(run.cleanup, Some(SessionCleanup::Verified));
+        // Verified gone: nothing left for the guard to signal.
+        std::fs::remove_file(&job_pid_file).unwrap();
         (pool, session_id, job)
     }
 
@@ -8293,6 +8326,10 @@ mod tests {
             .await
             .unwrap();
         assert!(message.contains("already been used up"), "{message}");
+        assert!(
+            !message.contains("earlier waits"),
+            "no wait came first: {message}"
+        );
         assert_eq!(
             echoed_prompts(&pool, &session_id).await,
             [JOB_WAIT_FINAL_TEXT]
@@ -12765,8 +12802,17 @@ mod tests {
     /// A `Hand` turn that ended report-less with work pending and no budget
     /// left, so the drain's first act is the final message.
     async fn exhausted_hand(pool: &SqlitePool, clock: &TestClock) -> (Arc<SessionManager>, Hand) {
+        hand_with_limit(pool, clock, StdDuration::ZERO).await
+    }
+
+    /// [`exhausted_hand`] with a job-wait budget of `limit`.
+    async fn hand_with_limit(
+        pool: &SqlitePool,
+        clock: &TestClock,
+        limit: StdDuration,
+    ) -> (Arc<SessionManager>, Hand) {
         let timers = TurnTimers {
-            job_wait_limit: StdDuration::ZERO,
+            job_wait_limit: limit,
             nudge_after: StdDuration::from_secs(3600),
             grace: StdDuration::from_secs(60),
             ..fast_timers(3)
@@ -12789,55 +12835,144 @@ mod tests {
         (manager, hand)
     }
 
-    /// The final message cannot be queued because the agent's input channel
-    /// is closed: the turn is closed for never reporting, with the real error
-    /// in the note, no success note, and the ordinary no-report grace armed.
+    /// The final message is sent while a wait is running (4 s of a 10 s
+    /// budget spent) or as the budget is already used up on entry. Delivered
+    /// or not, the wait is folded and its deadline cleared by the send itself,
+    /// before any later event. Undeliverable: the turn is closed for never
+    /// reporting, the note says the input channel is closed (not that the
+    /// process exited), there is no success note, and the ordinary no-report
+    /// grace is armed.
     #[tokio::test]
-    async fn job_wait_final_send_error_closes_without_a_success_note() {
+    async fn exhausting_the_wait_folds_it_whether_or_not_the_message_is_delivered() {
+        for (deliverable, on_entry) in [(true, false), (false, false), (false, true)] {
+            let what = format!("deliverable: {deliverable}, on entry: {on_entry}");
+            let pool = connect_in_memory().await.unwrap();
+            let clock = TestClock::new();
+            let limit = if on_entry {
+                StdDuration::ZERO
+            } else {
+                StdDuration::from_secs(10)
+            };
+            let (manager, mut hand) = hand_with_limit(&pool, &clock, limit).await;
+            if !deliverable {
+                // Nothing reads the agent's input any more.
+                let (_unused, closed) = mpsc::unbounded_channel();
+                hand.stdin_rx = closed;
+            }
+            let (mut handle, signals) = hand.parts.take().unwrap();
+            let mut turn = SingleShotTurn::default();
+            turn.observe(&named_level(true));
+            turn.observe(&clean_end());
+            // A running wait began four seconds ago; an exhausted entry is now.
+            let entered = if on_entry {
+                tokio::time::Instant::now()
+            } else {
+                tokio::time::Instant::now() - StdDuration::from_secs(4)
+            };
+            let change = turn.update_job_wait(entered, limit);
+            if on_entry {
+                assert_eq!(change, JobWaitChange::ExhaustedOnEntry, "{what}");
+            } else {
+                assert!(matches!(change, JobWaitChange::Entered { .. }), "{what}");
+                assert!(turn.job_wait_deadline.is_some(), "{what}");
+            }
+
+            exhaust_job_wait(
+                &pool,
+                &hand.session_id,
+                &mut handle,
+                &mut turn,
+                &manager.turn_timers,
+                on_entry,
+                &signals.last_activity,
+                &signals.clock,
+                &Notify::new(),
+            )
+            .await;
+
+            assert_eq!(turn.job_wait_deadline, None, "{what}");
+            assert_eq!(turn.job_wait_started_at, None, "{what}");
+            if on_entry {
+                assert!(turn.job_wait_spent < StdDuration::from_secs(1), "{what}");
+            } else {
+                assert!(
+                    turn.job_wait_spent >= StdDuration::from_secs(4),
+                    "the elapsed wait is folded at once: {what}: {:?}",
+                    turn.job_wait_spent
+                );
+            }
+            assert!(!turn.waiting_on_jobs(), "{what}");
+            if deliverable {
+                assert!(turn.final_message_sent, "{what}");
+                assert!(!turn.gave_up, "{what}");
+                assert_eq!(turn.grace_deadline, None, "{what}");
+                assert_eq!(
+                    hand.stdin_rx.try_recv().as_deref(),
+                    Ok(JOB_WAIT_FINAL_TEXT),
+                    "{what}"
+                );
+                assert_eq!(
+                    session_notes(&pool, &hand.session_id).await,
+                    ["job_wait_final"],
+                    "{what}"
+                );
+                continue;
+            }
+            assert!(
+                turn.gave_up,
+                "an undeliverable message closes the turn: {what}"
+            );
+            assert!(!turn.final_message_sent, "{what}");
+            assert_eq!(turn.grace_cause, Some(GraceCause::NoReport), "{what}");
+            assert!(turn.grace_deadline.is_some(), "{what}");
+            assert_eq!(
+                session_notes(&pool, &hand.session_id).await,
+                ["no_report"],
+                "no success note for a message nobody could receive: {what}"
+            );
+            let message = note_message(&pool, &hand.session_id, "no_report")
+                .await
+                .unwrap();
+            assert!(message.contains("input channel was gone"), "{message}");
+            assert!(message.contains("input channel is closed"), "{message}");
+            assert!(
+                !message.contains("already exited"),
+                "a closed channel does not say the process exited: {message}"
+            );
+            let ran_out = if on_entry {
+                "had already been used up"
+            } else {
+                "was exhausted while it waited"
+            };
+            assert!(message.contains(ran_out), "{message}");
+        }
+    }
+
+    /// Through the real drain: the final message cannot be queued and the
+    /// process then dies uncleanly. The run still ends `NoReport` (the
+    /// give-up outranks an anonymous exit), with the failure noted and no
+    /// success note.
+    #[tokio::test]
+    async fn an_undeliverable_final_message_ends_no_report_when_the_process_dies() {
         let pool = connect_in_memory().await.unwrap();
         let clock = TestClock::new();
-        let (manager, mut hand) = exhausted_hand(&pool, &clock).await;
-        // Nothing reads the agent's input any more.
+        let (manager, mut hand) =
+            hand_with_limit(&pool, &clock, StdDuration::from_millis(100)).await;
         let (_unused, closed) = mpsc::unbounded_channel();
         hand.stdin_rx = closed;
-        let (mut handle, signals) = hand.parts.take().unwrap();
-        let mut turn = SingleShotTurn::default();
-        turn.observe(&named_level(true));
-        turn.observe(&clean_end());
-        let limit = manager.turn_timers.job_wait_limit;
+        let pid = hand.parts.as_ref().unwrap().0.pid().unwrap();
+        hand.start_drain(&manager, &pool);
+        wait_for_note(&pool, &hand.session_id, "no_report").await;
+        // SAFETY: signals the hand's own child.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        let session_id = hand.session_id.clone();
+        let run = hand.finish(&pool).await;
         assert_eq!(
-            turn.update_job_wait(tokio::time::Instant::now(), limit),
-            JobWaitChange::ExhaustedOnEntry
+            (run.status, run.end_reason),
+            (SessionStatus::Exited, Some(SessionEndReason::NoReport))
         );
-
-        exhaust_job_wait(
-            &pool,
-            &hand.session_id,
-            &mut handle,
-            &mut turn,
-            &manager.turn_timers,
-            true,
-            &signals.last_activity,
-            &signals.clock,
-            &Notify::new(),
-        )
-        .await;
-
-        assert!(turn.gave_up, "an undeliverable message closes the turn");
-        assert!(!turn.final_message_sent);
-        assert_eq!(turn.job_wait_deadline, None);
-        assert_eq!(turn.grace_cause, Some(GraceCause::NoReport));
-        assert!(turn.grace_deadline.is_some());
-        assert_eq!(
-            session_notes(&pool, &hand.session_id).await,
-            ["no_report"],
-            "no success note for a message nobody could receive"
-        );
-        let message = note_message(&pool, &hand.session_id, "no_report")
-            .await
-            .unwrap();
-        assert!(message.contains("input channel was gone"), "{message}");
-        assert!(message.contains("already exited"), "{message}");
+        let kinds = session_notes(&pool, &session_id).await;
+        assert!(!kinds.contains(&"job_wait_final".to_string()), "{kinds:?}");
     }
 
     /// Queued is not read: the message is handed over, then the process ends
@@ -12880,13 +13015,18 @@ mod tests {
     /// Dispatching the final message refreshes the idle clock, so the reaper
     /// does not close the turn the instant it stops waiting; once it has been
     /// silent for the allowance again, the reaper owns the close, and a late
-    /// report-less end does not relabel it as a give-up.
+    /// report-less end does not relabel it as a give-up (nor log that the turn
+    /// is being left open). The budget runs out on a paused tokio clock the
+    /// test advances itself, so no real time can pass between the first
+    /// reaper pass and the deadline.
     #[tokio::test]
     async fn the_final_prompt_refreshes_idle_and_does_not_relabel_a_reaped_close() {
+        let log = LogBuf::default();
+        let _capture = log.capture();
         let pool = connect_in_memory().await.unwrap();
         let clock = TestClock::new();
         let timers = TurnTimers {
-            job_wait_limit: StdDuration::from_millis(300),
+            job_wait_limit: StdDuration::from_secs(600),
             nudge_after: StdDuration::from_secs(3600),
             grace: StdDuration::from_secs(60),
             ..fast_timers(3)
@@ -12919,7 +13059,10 @@ mod tests {
 
         // The budget runs out; the dispatch refreshed activity, so a pass now
         // queues no close.
+        tokio::time::pause();
+        tokio::time::advance(StdDuration::from_secs(601)).await;
         wait_for_note(&pool, &hand.session_id, "job_wait_final").await;
+        tokio::time::resume();
         manager.reap_idle_sessions().await;
         assert_eq!(hand.close_requests(), 1, "the dispatch refreshed idle");
 
@@ -12937,6 +13080,17 @@ mod tests {
         assert_reaped(&run);
         let kinds = session_notes(&pool, &run.id).await;
         assert!(!kinds.contains(&"no_report".to_string()), "{kinds:?}");
+        let logged = log.text();
+        assert_eq!(
+            logged.matches("the existing close stands").count(),
+            1,
+            "{logged}"
+        );
+        assert_eq!(
+            logged.matches("leaving it open").count(),
+            1,
+            "only the first end leaves the turn open: {logged}"
+        );
     }
 
     /// The reaper's log line says what it did: a request that was sent, or

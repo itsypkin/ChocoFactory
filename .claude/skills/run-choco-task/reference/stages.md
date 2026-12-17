@@ -39,8 +39,10 @@ Read this while watching a task, when its behaviour surprises you.
   work it started is still pending (Claude Code and omp): then it is not
   nudged. Once its waits add up to 60 minutes in total for the turn (a later
   wait gets only what is left, never a fresh 60 minutes), it gets one final
-  message to stop its jobs and report, with no further nudge or wait; it is
-  closed only if it ends again without reporting. Work
+  message to stop its jobs and report, with no further nudge or wait. It is
+  closed as `no_report` if the live turn ends again without reporting; a
+  silent process is reaped by the idle timeout, and a process that exits is
+  closed by that exit. Work
   the CLI does not signal as pending, such as a named omp service, gets the
   ordinary nudges. In `revising`, the coder decides
   which PR comments are new by comparing their times with its last commit,

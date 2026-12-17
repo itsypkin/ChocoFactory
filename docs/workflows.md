@@ -255,20 +255,25 @@ applicable outcome:
   already used up when a wait would begin), the turn is not closed: choco
   sends it one final message saying its time limit is reached, asking it to
   stop its background jobs and call `report_outcome` with what it has, and a
-  `job_wait_final` `session_note` records that the message was handed to the
-  agent's input (not that the agent read it). From then on the turn gets no
+  `job_wait_final` `session_note` (listed by `choco task events`, not shown in
+  `choco task status`) records that the message was handed to the agent's
+  input (not that the agent read it). From then on the turn gets no
   further wait and no nudge, even if the CLI stops signalling pending work. If
-  it reports and ends cleanly, it completes like any turn. If it ends again
-  without an accepted report (with or without work still pending, or after a
-  rejected report), it is closed as `no_report` with a second `session_note`
-  and the task is marked `stuck`. If the final message cannot be handed over
-  because the process's input is already gone, the turn is closed as
-  `no_report` at once, without a `job_wait_final` note. If the agent never
-  answers at all, the idle timeout closes it like any silent turn (it is
-  `reaped`, not `no_report`). Before the total is used up, when the CLI no
-  longer signals pending work the nudge rule above applies again. An empty
-  job list is not evidence that nothing is pending: for omp the notes say
-  "pending background work; job list unavailable".
+  it reports and ends cleanly, it completes like any turn. If the live turn
+  ends again without an accepted report (with or without work still pending,
+  or after a rejected report), it is closed as `no_report` with a second
+  `session_note` and the task is marked `stuck`; a close that is already
+  under way, such as an idle close, keeps its own reason. If the final
+  message cannot be handed over because the process's input is already gone,
+  the turn is closed as `no_report` at once, without a `job_wait_final` note.
+  If the process stays alive and answers nothing, the idle timeout closes it
+  like any silent turn (`reaped`, not `no_report`). If the process exits
+  before answering, the run ends as it would have without the message: a
+  clean exit with no report is `no_report` with no second note, and a crash is
+  an ordinary exit. Before the total is used up, when the CLI no longer
+  signals pending work the nudge rule above applies again. An empty job list
+  is not evidence that nothing is pending: for omp the notes say "pending
+  background work; job list unavailable".
 - Limit: only work the CLI actually signals as pending is protected. A named
   omp background service can stay live while omp reports nothing pending and
   has settled. That turn follows the ordinary silence rule: after five minutes

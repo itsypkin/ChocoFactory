@@ -219,10 +219,19 @@ fn no_final_end() -> Vec<Value> {
 
 async fn assert_applied_once(run: &WakeRun) {
     assert_applied_with_prompts(run, 1).await;
+    // The session closed stdin and the child went away.
+    run.script.wait_log("eof").await;
+    let kinds = run.notes().await;
+    for unwanted in ["nudge", "no_report", "lingered"] {
+        assert!(!kinds.iter().any(|k| k == unwanted), "{kinds:?}");
+    }
 }
 
-/// [`assert_applied_once`] for a wake that also got `prompts` prompts in all
-/// (the initial one, plus any the daemon sent while it waited).
+/// What every applied wake shows, however its process then went away:
+/// the stage routed on one tool outcome, with the captured summary, and the
+/// fixture got `prompts` prompts in all (the initial one, plus any the daemon
+/// sent while it waited). The engine advances only once the session has
+/// settled, so the closed task and an idle session are what end the process.
 async fn assert_applied_with_prompts(run: &WakeRun, prompts: usize) {
     wait_until_stage(&run.pool, &run.task_id, "bounced").await;
     let outcome = wait_until_turn_outcome_event(&run.pool, &run.task_id).await;
@@ -249,10 +258,15 @@ async fn assert_applied_with_prompts(run: &WakeRun, prompts: usize) {
         prompts,
         "no nudge or extra prompt"
     );
-    // The session closed stdin and the child went away.
-    run.script.wait_log("eof").await;
+    let session = run.session().await;
+    assert_eq!(
+        (session.status, session.end_reason),
+        (SessionStatus::Idle, None),
+        "{}",
+        run.describe().await
+    );
     let kinds = run.notes().await;
-    for unwanted in ["nudge", "no_report", "lingered"] {
+    for unwanted in ["nudge", "no_report"] {
         assert!(!kinds.iter().any(|k| k == unwanted), "{kinds:?}");
     }
 }

@@ -746,13 +746,14 @@ pub enum EventType {
     ///   it could not check, and whether the group signal was sent or
     ///   refused; it does not say anything died;
     /// - `"job_wait"`: the turn ended without reporting while background work
-    ///   is pending, so it is not nudged until that finishes or its total
-    ///   job-wait limit runs out;
+    ///   is pending, so it is not nudged while that lasts (nudging resumes if
+    ///   the CLI stops signalling pending work before the total job-wait
+    ///   limit runs out; no nudge is sent once it has);
     /// - `"job_wait_final"`: the turn's total job-wait limit ran out (or was
     ///   already used up) while it was still waiting, and one final message
     ///   asking it to stop its background jobs and report was handed to its
-    ///   input. It gets no further wait or nudge. Dispatch is recorded, not
-    ///   receipt;
+    ///   input. It gets no further wait and no nudge, even if the CLI stops
+    ///   signalling pending work. Dispatch is recorded, not receipt;
     /// - `"background_jobs"`: the CLI's list of running background jobs
     ///   changed;
     /// - `"resume"`: a retry resumed the interrupted turn's conversation;
