@@ -3092,7 +3092,7 @@ mod tests {
         let script = std::env::temp_dir().join(format!("choco-fake-{}.sh", uuid::Uuid::new_v4()));
         crate::test_support::write_executable(
             &script,
-            &format!(
+            format!(
                 "#!/bin/sh\nread line\ncat <<'EOF'\n{}\nEOF\n",
                 lines.join("\n")
             ),
