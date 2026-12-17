@@ -327,6 +327,52 @@ mod tests {
         );
     }
 
+    /// #419: the chosen servers and blocked MCP tools are the workflow's
+    /// alone, whether it sets them or not.
+    #[test]
+    fn mcp_policy_comes_from_the_workflow_definition_not_task_config() {
+        use crate::mcp_policy::{McpDeny, McpPolicy, McpServer};
+        let task_config = json!({"roles":{"reviewer":{
+            "mcp_servers": {"task": {"type": "http", "url": "https://task.example"}},
+            "disallowed_mcp_tools": ["task/tool"],
+        }}});
+        let resolve_with = |mcp: McpPolicy| {
+            let mut def = role_def(Some("cli"), Some("model"));
+            def.mcp = mcp;
+            resolve(
+                "reviewer",
+                &def,
+                &GlobalConfig::default(),
+                &task_config,
+                "/cwd".into(),
+                true,
+                StageReport::default(),
+                "p",
+            )
+            .unwrap()
+            .role_config
+            .mcp
+        };
+        let workflow = McpPolicy {
+            servers: Some(
+                [(
+                    "wf".to_string(),
+                    McpServer::Http {
+                        url: "https://wf.example".into(),
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            denied_tools: Some(vec![McpDeny {
+                server: "wf".into(),
+                tool: None,
+            }]),
+        };
+        assert_eq!(resolve_with(workflow.clone()), workflow);
+        assert!(resolve_with(McpPolicy::default()).is_unset());
+    }
+
     /// #67: `sandboxed` is passed straight through, not resolved against
     /// any of the three layers (it's not part of `RoleDef`/task config/
     /// global config at all — it's `definition.worktree`, a workflow-wide

@@ -17227,6 +17227,84 @@ async fn create_task_pointing_a_memory_role_at_omp_in_its_config_creates_the_tas
     );
 }
 
+/// #419: both MCP keys are Claude-only, even when empty. A workflow that loads
+/// for claude is refused where a task override, or the workflow itself, picks
+/// omp, naming the key; nothing starts omp, and no task row is written.
+#[tokio::test]
+async fn an_omp_role_with_either_mcp_key_is_refused_at_load_and_at_create() {
+    let pool = connect_in_memory().await.unwrap();
+    let dir = tempdir();
+    let (registry, marker) = claude_and_omp_registry(&dir);
+    let project_id = projects::create(&pool, "demo", None).await.unwrap().id;
+    let engine = engine_with_registry(pool.clone(), registry, &dir, None);
+    let to_omp = json!({"roles": {"coder": {"cli": "omp"}}});
+    let refusal = |key: &str| {
+        format!("role 'coder' sets '{key}', which is only supported for cli: claude (not cli: omp)")
+    };
+    for (line, key) in [
+        (
+            "    mcp_servers: { s: { type: http, url: 'https://h.example' } }\n",
+            "mcp_servers",
+        ),
+        ("    mcp_servers: {}\n", "mcp_servers"),
+        (
+            "    disallowed_mcp_tools: [s/read]\n",
+            "disallowed_mcp_tools",
+        ),
+        ("    disallowed_mcp_tools: []\n", "disallowed_mcp_tools"),
+    ] {
+        let flow = write_cli_workflow(&dir, "flow.yaml", &format!("    cli: claude\n{line}"));
+        let (def, _) = load_workflow_file(&flow, engine.registry()).unwrap();
+        let err = crate::adapter::check_task_config_roles(
+            &to_omp,
+            &def,
+            &crate::global_config::GlobalConfig::default(),
+            engine.registry(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, refusal(key), "{line}");
+        let created = engine
+            .create_task_from(
+                &project_id,
+                WorkflowRef::File(flow),
+                "T",
+                "go",
+                to_omp.clone(),
+                None,
+                &[],
+            )
+            .await;
+        assert!(
+            matches!(&created, Err(CreateTaskError::RoleRejected(m)) if *m == refusal(key)),
+            "{line}: {created:?}"
+        );
+
+        let omp_flow = write_cli_workflow(&dir, "omp.yaml", &format!("    cli: omp\n{line}"));
+        let err = load_workflow_file(&omp_flow, engine.registry()).unwrap_err();
+        assert!(
+            matches!(&err, WorkflowDefError::RoleRejected(m) if *m == refusal(key)),
+            "{line}: {err:?}"
+        );
+    }
+    assert!(
+        tasks::list(&pool, Some(&project_id), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!marker.exists(), "omp must not have been started");
+    // Controls: no policy loads and creates for omp; the same keys are fine on claude.
+    let plain = write_cli_workflow(&dir, "plain.yaml", "    cli: omp\n");
+    assert!(load_workflow_file(&plain, engine.registry()).is_ok());
+    let claude = write_cli_workflow(
+        &dir,
+        "claude.yaml",
+        "    cli: claude\n    mcp_servers: {}\n",
+    );
+    assert!(load_workflow_file(&claude, engine.registry()).is_ok());
+}
+
 /// The global config isn't visible to any earlier check; a memory role routed
 /// to omp by it is accepted at the turn-start check too: omp is spawned (the
 /// marker wrapper ran) and the project's memory store folder exists.
