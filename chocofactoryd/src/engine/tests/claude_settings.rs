@@ -344,6 +344,35 @@ async fn omp_with_claude_settings_edited_in_after_create_parks_the_turn() {
     assert!(!env.omp_marker.exists(), "omp was never started");
 }
 
+/// #419 at turn start: a role with an (empty) `mcp_servers` whose `cli` the
+/// global config switches to omp after create is parked, naming the key. The
+/// omp binary is never run.
+#[tokio::test]
+async fn an_mcp_role_switched_to_omp_by_config_after_create_parks_the_turn() {
+    let env = env().await;
+    let yaml = gated("").replace("    cli: claude\n", "    mcp_servers: {}\n");
+    fs::write(&env.global, "roles:\n  coder:\n    cli: claude\n").unwrap();
+    let task = env.create(&yaml, json!({})).await.unwrap();
+    fs::write(&env.global, "roles:\n  coder:\n    cli: omp\n").unwrap();
+    let _ = env.engine.send_message_or_resume(&task.id, "go").await;
+    let after = env.task(&task.id).await;
+    assert_eq!(after.status, "stuck");
+    let reason = after.stuck_reason.unwrap();
+    assert!(
+        reason.contains(
+            "role 'coder' sets 'mcp_servers', which is only supported for cli: claude (not cli: omp)"
+        ),
+        "{reason}"
+    );
+    assert!(
+        sessions::list_for_task(&env.pool, &task.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!env.omp_marker.exists(), "omp was never started");
+}
+
 /// A role `env` that is not a mapping, edited into config.yaml after create:
 /// the turn parks at start, with nothing spawned and the value not echoed.
 #[tokio::test]
