@@ -200,9 +200,9 @@ command in step 3 and the pre-merge check in step 4.
   closed and the task goes `stuck`; look at its events before retrying. That
   does not apply to a turn waiting on background jobs it has signalled: the
   idle timeout leaves it alone, and the job-wait limit (one hour by default)
-  bounds it instead, by sending it one final message to report. After that
-  message the turn is no longer waiting, so the idle timeout applies to it
-  again like any silent turn.
+  bounds it instead: when the budget runs out, choco attempts one final
+  message asking it to report. That message is attempted, not guaranteed, and
+  the other existing end paths still apply as before.
 
 ## 2. Write the spec
 

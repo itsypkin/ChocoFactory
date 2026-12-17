@@ -1030,18 +1030,16 @@ impl SessionManager {
 ///    applies, and the run ends `NoReport`. While the CLI signals background
 ///    work as pending (claude from its running jobs, omp from
 ///    `awaitingAsyncWork`), the turn is not nudged and the idle reaper leaves
-///    it alone (#271). Once the waits add up to `job_wait_limit` in total, it
-///    is sent one final message (`JOB_WAIT_FINAL_TEXT`) telling it to stop its
-///    background work and report what it has; from then on it is neither given
-///    another wait nor nudged, and the idle reaper treats it like any silent
-///    turn: no output for the idle timeout gets it closed (`Reaped`), and
-///    output of any kind keeps it open. If the live turn ends again without
-///    an accepted report (and no close, such as the reaper's, is already
-///    under way), it is closed the same way as an exhausted nudge count, and
-///    the run ends `NoReport`; a process that exits on its own before
-///    answering follows the normal exit ranking (a clean exit with no report
-///    is `NoReport` too, a crash is an anonymous `Exited`). If the message
-///    cannot be queued, the turn is closed that way at once. A start by the
+///    it alone (#271). Once the waits add up to `job_wait_limit` in total, an
+///    attempt is made to send it one final message (`JOB_WAIT_FINAL_TEXT`)
+///    telling it to stop its background work and report what it has; after
+///    that attempt it is neither given another wait nor nudged. An accepted
+///    report then a clean end completes the turn; another end without an
+///    accepted report closes it the same way as an exhausted nudge count, and
+///    the run ends `NoReport`. The final message is attempted, not
+///    guaranteed: the other existing end paths still apply as before (the idle
+///    reaper, a clean exit before answering, a pending-clear at the deadline
+///    instant, and the usual ranking of end reasons). A start by the
 ///    main agent ends a wait, running time spends none of the budget, and a
 ///    later wait gets only what is left.
 /// 3. A `result` with `is_error` closes stdin and applies the grace rule; the

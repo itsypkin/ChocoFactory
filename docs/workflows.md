@@ -252,30 +252,18 @@ applicable outcome:
   reporting gets only what is left, never a fresh 60 minutes. The deadline
   the note shows is what remains of that budget if the turn keeps waiting;
   it is not a promise to close then. When the total is used up (or was
-  already used up when a wait would begin), the turn is not closed: choco
-  tries to send it one final message saying its time limit is reached, asking it to
-  stop its background jobs and call `report_outcome` with what it has, and a
-  `job_wait_final` `session_note` (listed by `choco task events`, not shown in
-  `choco task status`) records that the message was handed to the agent's
-  input (not that the agent read it). Once it is handed over the turn gets no
-  further wait and no nudge, even if the CLI stops signalling pending work. If
-  it reports and ends cleanly, it completes like any turn. If the live turn
-  ends again without an accepted report (with or without work still pending,
-  or after a rejected report) and no close is already under way, it is closed
-  as `no_report` with a second `session_note` and the task is marked `stuck`;
-  a close that is already under way, such as an idle close, keeps its own
-  reason. If the final message cannot be handed over because the agent's
-  input channel is closed, the turn is closed as `no_report` at once, without
-  a `job_wait_final` note. The idle timeout still applies after the message:
-  a process that has produced no output of any kind for the whole idle
-  timeout is closed like any silent turn (`reaped`, not `no_report`), and
-  output, answering or not, keeps that clock fresh. A process that exits on
-  its own before answering, with no close under way, ends as an ordinary exit
-  would have without the message: a clean exit with no report is `no_report`
-  with no second note, and a crash is an ordinary exit. Before the final
-  message is handed over, when the CLI no longer signals pending work the
-  nudge rule above applies again (if the pending signal clears just as the
-  budget runs out, no final message is sent). An empty job list
+  already used up when a wait would begin), choco attempts to send the turn
+  one final message saying its time limit is reached, asking it to stop its
+  background jobs and call `report_outcome` with what it has, and a
+  `job_wait_final` `session_note` marks it (listed by `choco task events`, not shown in
+  `choco task status`). After that message the turn gets no further wait and
+  no nudge. If it reports (the report is accepted) and then ends cleanly, it
+  completes like any turn. If it ends again without an accepted report, it is
+  closed as `no_report` with a second `session_note` and the task is marked
+  `stuck`. The final message is attempted, not guaranteed: the other existing
+  end paths still apply as before (the idle reaper, a clean exit before
+  answering, a pending-clear at the deadline instant, and the usual ranking of
+  end reasons). An empty job list
   is not evidence that nothing is pending: for omp the notes say "pending
   background work; job list unavailable".
 - Limit: only work the CLI actually signals as pending is protected. A named
