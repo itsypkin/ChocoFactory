@@ -1034,12 +1034,14 @@ impl SessionManager {
 ///    is sent one final message (`JOB_WAIT_FINAL_TEXT`) telling it to stop its
 ///    background work and report what it has; from then on it is neither given
 ///    another wait nor nudged, and the idle reaper treats it like any silent
-///    turn. If the live turn ends again without an accepted report (and no
-///    close, such as the reaper's, is already under way), it is closed the
-///    same way as an exhausted nudge count, and the run ends `NoReport`; a
-///    process that exits before answering ends as it would have, and one that
-///    stays silent is reaped. If the message cannot be queued, the turn is
-///    closed that way at once. A start by the
+///    turn: no output for the idle timeout gets it closed (`Reaped`), and
+///    output of any kind keeps it open. If the live turn ends again without
+///    an accepted report (and no close, such as the reaper's, is already
+///    under way), it is closed the same way as an exhausted nudge count, and
+///    the run ends `NoReport`; a process that exits on its own before
+///    answering follows the normal exit ranking (a clean exit with no report
+///    is `NoReport` too, a crash is an anonymous `Exited`). If the message
+///    cannot be queued, the turn is closed that way at once. A start by the
 ///    main agent ends a wait, running time spends none of the budget, and a
 ///    later wait gets only what is left.
 /// 3. A `result` with `is_error` closes stdin and applies the grace rule; the
@@ -5204,7 +5206,7 @@ mod tests {
             &dir.0,
             json!([
                 {"op": "read_turn"},
-                {"op": "spawn_escaped", "setsid": true, "pid_file": child_pid_path},
+                escaped_job(&child_pid_path),
                 {"op": "raw", "line": one_job()},
                 {"op": "result"},
                 {"op": "wait_file", "path": release},
@@ -7670,6 +7672,8 @@ mod tests {
         }
         let run = wait_until_final(&pool, &session_id).await;
         wait_until_gone(job).await;
+        // Verified gone: nothing left for the guard to signal.
+        std::fs::remove_file(&job_pid_file).unwrap();
         let note = note_message(&pool, &session_id, "leftovers_killed")
             .await
             .expect("a leftovers_killed note");
@@ -7677,8 +7681,6 @@ mod tests {
         // The job was signalled and the last check no longer saw it, so the
         // cleanup is verified whichever way the turn ended.
         assert_eq!(run.cleanup, Some(SessionCleanup::Verified));
-        // Verified gone: nothing left for the guard to signal.
-        std::fs::remove_file(&job_pid_file).unwrap();
         (pool, session_id, job)
     }
 
@@ -12238,6 +12240,24 @@ mod tests {
                 .unwrap()
         }
 
+        /// [`Self::finish`] without releasing the clean-exit gate first: the
+        /// process must end some other way, within the load allowance.
+        async fn finish_while_gate_is_held(
+            mut self,
+            pool: &SqlitePool,
+        ) -> chocofactory_core::models::Session {
+            drop(self.events_tx);
+            let drain = self.drain.take().expect("start_drain first");
+            tokio::time::timeout(crate::test_support::LOAD_ALLOWANCE, drain)
+                .await
+                .expect("the process to end while its gate was held")
+                .unwrap();
+            sessions::get(pool, &self.session_id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
         /// How many `Close` requests the real reaper has queued for this
         /// session. Counted when the reaper sends, so an absence is certain
         /// the moment its pass returns.
@@ -12855,10 +12875,11 @@ mod tests {
             };
             let (manager, mut hand) = hand_with_limit(&pool, &clock, limit).await;
             if !deliverable {
-                // Nothing reads the agent's input any more.
-                let (_unused, closed) = mpsc::unbounded_channel();
-                hand.stdin_rx = closed;
+                // Nothing reads the agent's input any more: the real receiver
+                // refuses every send, while the handle keeps its sender.
+                hand.stdin_rx.close();
             }
+            assert_eq!(hand.stdin_rx.sender_strong_count(), 1, "{what}");
             let (mut handle, signals) = hand.parts.take().unwrap();
             let mut turn = SingleShotTurn::default();
             turn.observe(&named_level(true));
@@ -12902,6 +12923,13 @@ mod tests {
                 );
             }
             assert!(!turn.waiting_on_jobs(), "{what}");
+            // A failed send releases the agent's input, as the close does;
+            // a delivered one leaves it open for the answer.
+            assert_eq!(
+                hand.stdin_rx.sender_strong_count(),
+                usize::from(deliverable),
+                "the agent's input is released only when the send failed: {what}"
+            );
             if deliverable {
                 assert!(turn.final_message_sent, "{what}");
                 assert!(!turn.gave_up, "{what}");
@@ -12958,15 +12986,25 @@ mod tests {
         let clock = TestClock::new();
         let (manager, mut hand) =
             hand_with_limit(&pool, &clock, StdDuration::from_millis(100)).await;
-        let (_unused, closed) = mpsc::unbounded_channel();
-        hand.stdin_rx = closed;
+        hand.stdin_rx.close();
         let pid = hand.parts.as_ref().unwrap().0.pid().unwrap();
         hand.start_drain(&manager, &pool);
         wait_for_note(&pool, &hand.session_id, "no_report").await;
+        // The agent's input is released by the close, with the process alive.
+        crate::test_support::wait_until("the drain to release the agent's input", || async {
+            match hand.stdin_rx.sender_strong_count() {
+                0 => Ok(()),
+                n => Err(format!("{n} senders")),
+            }
+        })
+        .await;
         // SAFETY: signals the hand's own child.
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        let killed = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        assert_eq!(killed, 0, "the injected crash was delivered");
         let session_id = hand.session_id.clone();
-        let run = hand.finish(&pool).await;
+        // The clean-exit gate stays shut, so only the kill can end the process
+        // before the grace period (60 s) would.
+        let run = hand.finish_while_gate_is_held(&pool).await;
         assert_eq!(
             (run.status, run.end_reason),
             (SessionStatus::Exited, Some(SessionEndReason::NoReport))
@@ -13016,9 +13054,9 @@ mod tests {
     /// does not close the turn the instant it stops waiting; once it has been
     /// silent for the allowance again, the reaper owns the close, and a late
     /// report-less end does not relabel it as a give-up (nor log that the turn
-    /// is being left open). The budget runs out on a paused tokio clock the
-    /// test advances itself, so no real time can pass between the first
-    /// reaper pass and the deadline.
+    /// is being left open). The test advances the tokio clock itself, past the
+    /// budget, so no real time can pass between the first reaper pass and the
+    /// deadline.
     #[tokio::test]
     async fn the_final_prompt_refreshes_idle_and_does_not_relabel_a_reaped_close() {
         let log = LogBuf::default();
@@ -13059,10 +13097,12 @@ mod tests {
 
         // The budget runs out; the dispatch refreshed activity, so a pass now
         // queues no close.
+        // The clock is paused only for the advance: the database and the
+        // wait helper's own timeout run on real time.
         tokio::time::pause();
         tokio::time::advance(StdDuration::from_secs(601)).await;
-        wait_for_note(&pool, &hand.session_id, "job_wait_final").await;
         tokio::time::resume();
+        wait_for_note(&pool, &hand.session_id, "job_wait_final").await;
         manager.reap_idle_sessions().await;
         assert_eq!(hand.close_requests(), 1, "the dispatch refreshed idle");
 

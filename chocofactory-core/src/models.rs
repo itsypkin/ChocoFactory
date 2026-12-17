@@ -747,8 +747,9 @@ pub enum EventType {
     ///   refused; it does not say anything died;
     /// - `"job_wait"`: the turn ended without reporting while background work
     ///   is pending, so it is not nudged while that lasts (nudging resumes if
-    ///   the CLI stops signalling pending work before the total job-wait
-    ///   limit runs out; no nudge is sent once it has);
+    ///   the CLI stops signalling pending work before the final message is
+    ///   handed over; no nudge is sent after it has been, nor after the turn
+    ///   was closed because it could not be);
     /// - `"job_wait_final"`: the turn's total job-wait limit ran out (or was
     ///   already used up) while it was still waiting, and one final message
     ///   asking it to stop its background jobs and report was handed to its

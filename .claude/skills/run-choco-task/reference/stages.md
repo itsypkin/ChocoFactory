@@ -38,11 +38,13 @@ Read this while watching a task, when its behaviour surprises you.
   without reporting is nudged, then closed, unless its CLI says background
   work it started is still pending (Claude Code and omp): then it is not
   nudged. Once its waits add up to 60 minutes in total for the turn (a later
-  wait gets only what is left, never a fresh 60 minutes), it gets one final
-  message to stop its jobs and report, with no further nudge or wait. It is
-  closed as `no_report` if the live turn ends again without reporting; a
-  silent process is reaped by the idle timeout, and a process that exits is
-  closed by that exit. Work
+  wait gets only what is left, never a fresh 60 minutes), choco tries to send
+  it one final message to stop its jobs and report; once that is handed over
+  it gets no further nudge or wait. If the live turn then ends again without
+  reporting, and no close is already under way, it is closed as `no_report`.
+  A process with no output for the idle timeout is reaped as silent, and a
+  process that exits on its own is ranked as an ordinary exit. If the final
+  message cannot be handed over, the turn is closed as `no_report` at once. Work
   the CLI does not signal as pending, such as a named omp service, gets the
   ordinary nudges. In `revising`, the coder decides
   which PR comments are new by comparing their times with its last commit,
