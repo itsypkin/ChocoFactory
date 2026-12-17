@@ -335,7 +335,8 @@ pub async fn list_for_session(
 /// can change between the final reply and its `result`, and that must not cut
 /// the reply off. So are `execution_started` notes: the main agent starting
 /// another execution after its final text must not erase that text. Other
-/// session notes, `job_wait` included, still end a message.
+/// session notes still end a message, `job_wait` and `job_wait_final` (the
+/// final job-wait message is a new prompt, like a nudge) included.
 ///
 /// Two kinds of row on the session are skipped outright rather than scanned
 /// (#90): a sub-agent's own events (`parent_tool_use_id` set), which are not
@@ -543,9 +544,12 @@ fn ends_a_message(event_type: &str) -> bool {
         | EventType::WorktreeChanged => false,
         // The daemon's own intervention (#90). A nudge is a new prompt to
         // the agent, exactly like `HumanMessage`, so whatever it answered
-        // before the nudge isn't part of the answer that follows it. The
-        // other kinds (a no-report give-up, a lingering kill) park the session,
-        // so no capture ever reads past them.
+        // before the nudge isn't part of the answer that follows it. The same
+        // goes for `job_wait_final`, the daemon's final job-wait message
+        // (#414): it is a new prompt, so it must never join the skip list in
+        // `final_assistant_text_for_session`. The other kinds (a no-report
+        // give-up, a lingering kill) park the session, so no capture ever
+        // reads past them.
         EventType::SessionNote => true,
         // Task-scoped (`session_id` is NULL), so unreachable from this
         // session-scoped query — classified anyway so the match stays total.
@@ -2037,6 +2041,46 @@ mod tests {
                 .await
                 .unwrap(),
             "reply"
+        );
+    }
+
+    /// #414: the final job-wait message is a new prompt, so the answer before
+    /// it isn't part of the answer after it; a transparent note after the
+    /// later text (`background_jobs`) does not cut that text off.
+    #[tokio::test]
+    async fn a_job_wait_final_note_ends_the_previous_answer() {
+        let pool = connect_in_memory().await.unwrap();
+        let session_id = seed_session(&pool).await;
+        let note = |kind: &str| {
+            (
+                EventType::SessionNote,
+                json!({ "kind": kind, "message": "note" }),
+            )
+        };
+        append_all(
+            &pool,
+            &session_id,
+            &[
+                (
+                    EventType::AssistantMessage,
+                    json!({ "text": "earlier: still waiting on the gate" }),
+                ),
+                (EventType::TurnCompleted, json!({ "is_error": false })),
+                note("job_wait_final"),
+                (
+                    EventType::AssistantMessage,
+                    json!({ "text": "later: stopped the gate, nothing finished" }),
+                ),
+                note("background_jobs"),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            final_assistant_text_for_session(&pool, &session_id)
+                .await
+                .unwrap(),
+            "later: stopped the gate, nothing finished"
         );
     }
 

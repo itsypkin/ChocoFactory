@@ -218,6 +218,21 @@ fn no_final_end() -> Vec<Value> {
 }
 
 async fn assert_applied_once(run: &WakeRun) {
+    assert_applied_with_prompts(run, 1).await;
+    // The session closed stdin and the child went away.
+    run.script.wait_log("eof").await;
+    let kinds = run.notes().await;
+    for unwanted in ["nudge", "no_report", "lingered"] {
+        assert!(!kinds.iter().any(|k| k == unwanted), "{kinds:?}");
+    }
+}
+
+/// What every applied wake shows, however its process then went away:
+/// the stage routed on one tool outcome, with the captured summary, and the
+/// fixture got `prompts` prompts in all (the initial one, plus any the daemon
+/// sent while it waited). The engine advances only once the session has
+/// settled, so the closed task and an idle session are what end the process.
+async fn assert_applied_with_prompts(run: &WakeRun, prompts: usize) {
     wait_until_stage(&run.pool, &run.task_id, "bounced").await;
     let outcome = wait_until_turn_outcome_event(&run.pool, &run.task_id).await;
     wait_until_task_status(&run.pool, &run.task_id, "closed").await;
@@ -240,15 +255,86 @@ async fn assert_applied_once(run: &WakeRun) {
     assert_eq!(run.outcomes().await.len(), 1, "one ordinary application");
     assert_eq!(
         run.script.prompts_received(),
-        1,
-        "no nudge or second prompt"
+        prompts,
+        "no nudge or extra prompt"
     );
-    // The session closed stdin and the child went away.
-    run.script.wait_log("eof").await;
+    let session = run.session().await;
+    assert_eq!(
+        (session.status, session.end_reason),
+        (SessionStatus::Idle, None),
+        "{}",
+        run.describe().await
+    );
     let kinds = run.notes().await;
-    for unwanted in ["nudge", "no_report", "lingered"] {
+    for unwanted in ["nudge", "no_report"] {
         assert!(!kinds.iter().any(|k| k == unwanted), "{kinds:?}");
     }
+}
+
+/// The job-wait budget runs out with the agent still awaiting: the daemon
+/// sends one final message, the agent answers it with a report and a clean
+/// end, and that report is applied exactly once.
+#[tokio::test]
+async fn omp_job_wait_final_report_applies_once() {
+    let timers = TurnTimers {
+        job_wait_limit: StdDuration::from_millis(300),
+        ..timers()
+    };
+    let run = start_wake(
+        wake_steps(json!(true), changes_requested(), clean_finish()),
+        timers,
+    )
+    .await;
+    // The wake stays blocked until the final message is observed, as two
+    // separate writes of the fixture: the prompt, then its exact text.
+    run.script.wait_prompts(2).await;
+    run.script
+        .wait_log(&format!(
+            "prompt_in:{}",
+            crate::session::JOB_WAIT_FINAL_TEXT
+        ))
+        .await;
+    assert!(run.outcomes().await.is_empty());
+    run.script.release("wake");
+    assert_applied_with_prompts(&run, 2).await;
+    let kinds = run.notes().await;
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "job_wait_final").count(),
+        1,
+        "{kinds:?}"
+    );
+}
+
+/// The final message is answered with another report-less end: the session
+/// closes as no-report and the stage advances nothing (the task is stuck at
+/// the same stage), where a fake outcome would be a wrongly applied report.
+#[tokio::test]
+async fn omp_a_reportless_final_answer_routes_nothing() {
+    let timers = TurnTimers {
+        job_wait_limit: StdDuration::from_millis(300),
+        grace: StdDuration::from_millis(400),
+        ..timers()
+    };
+    let tail = vec![
+        json!({"op": "assistant", "text": "still waiting, no report"}),
+        json!({"op": "agent_end", "terminal": false, "awaiting": true}),
+        json!({"op": "sleep", "seconds": 60}),
+    ];
+    let mut steps = wake_steps(json!(true), changes_requested(), tail)
+        .as_array()
+        .unwrap()
+        .clone();
+    // `wake_steps` reports after the wake starts; this wake never does.
+    steps.retain(|step| step["op"] != "report");
+    let run = start_wake(json!(steps), timers).await;
+    run.script.wait_prompts(2).await;
+    run.script.release("wake");
+    assert_not_applied(&run, "a report-less final answer").await;
+    let session = run.session().await;
+    assert_eq!(
+        (session.status, session.end_reason),
+        (SessionStatus::Exited, Some(SessionEndReason::NoReport))
+    );
 }
 
 /// A failed or unfinished wake must advance nothing: the task parks at the

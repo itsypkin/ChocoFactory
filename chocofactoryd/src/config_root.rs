@@ -2569,14 +2569,41 @@ Edits here are overwritten. To customise a workflow, copy the built-ins into a r
             assert!(from < at && at < to, "'{p}' must sit in coder step 1");
         }
         assert!(!coder.contains("kill -0"), "no pid polling in coder step 1");
+        // The one exception to waiting: told the time limit is reached, stop
+        // and report, and ending without a report is then not "still working".
+        assert_says(
+            &coder,
+            &[
+                "Don't call `report_outcome` while that work runs, not even to say it is still \
+                 running: the call is final and can't be taken back. The one exception: if you \
+                 are told your time limit is reached, stop that work and report what you have.",
+                "That call is what marks this stage finished; ending your turn without it means \
+                 you're still working, unless you were told your time limit is reached.",
+            ],
+            "coder-system.md time-limit exception",
+        );
         let reviewer = squash(embedded_prompt("reviewer-system.md"));
         assert_says(&reviewer, &phrases, "reviewer-system.md wait rule");
         assert!(
             !reviewer.contains("kill -0"),
             "no pid polling for the reviewer"
         );
+        assert_says(
+            &reviewer,
+            &[
+                "Wait for that work before you report, unless you are told your time limit is \
+                 reached: then stop it and report what you have.",
+                "Nobody is watching this turn: a message without a tool call in it ends the \
+                 turn, and a progress-only message cannot count on another run starting.",
+            ],
+            "reviewer-system.md time-limit exception",
+        );
+        assert!(
+            !reviewer.contains("nothing but a daemon nudge"),
+            "a nudge is not the only way a turn starts again"
+        );
         let (from, to) = (
-            index_of(&reviewer, "Wait for that work before you report."),
+            index_of(&reviewer, "Wait for that work before you report, unless"),
             index_of(&reviewer, "If something outside the code stops you"),
         );
         for p in phrases {

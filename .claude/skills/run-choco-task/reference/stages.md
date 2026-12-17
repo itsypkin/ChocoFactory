@@ -37,8 +37,16 @@ Read this while watching a task, when its behaviour surprises you.
   entry). A turn that goes quiet
   without reporting is nudged, then closed, unless its CLI says background
   work it started is still pending (Claude Code and omp): then it is not
-  nudged, and is closed once its waits add up to 60 minutes in total for the
-  turn (a later wait gets only what is left, never a fresh 60 minutes). Work
+  nudged. Once its waits add up to 60 minutes in total for the turn (a later
+  wait gets only what is left, never a fresh 60 minutes), choco attempts to
+  send it one final message to stop its jobs and report; after that it gets
+  no further nudge or wait. If it reports (accepted) and then ends cleanly,
+  the turn completes; if it ends again without an accepted report, it is
+  closed as `no_report`. The `job_wait_final` note is in `choco task events` when its write succeeded.
+  The final message is attempted, not guaranteed: the other existing end paths
+  still apply as before (the idle reaper, a clean exit before answering, a
+  pending-clear at the deadline instant, and the usual ranking of end
+  reasons). Work
   the CLI does not signal as pending, such as a named omp service, gets the
   ordinary nudges. In `revising`, the coder decides
   which PR comments are new by comparing their times with its last commit,

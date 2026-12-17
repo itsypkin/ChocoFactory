@@ -251,9 +251,19 @@ applicable outcome:
   none of the budget), and a wait that begins after it ended again without
   reporting gets only what is left, never a fresh 60 minutes. The deadline
   the note shows is what remains of that budget if the turn keeps waiting;
-  it is not a promise to close then. When the total is used up the turn is
-  closed as `no_report` with a `session_note`; when the CLI no longer
-  signals pending work the nudge rule above applies again. An empty job list
+  it is not a promise to close then. When the total is used up (or was
+  already used up when a wait would begin), choco attempts to send the turn
+  one final message saying its time limit is reached, asking it to stop its
+  background jobs and call `report_outcome` with what it has, and a
+  `job_wait_final` `session_note` marks it when that note's write succeeded (listed by
+  `choco task events`, not shown in `choco task status`). After that message the turn gets no further wait and
+  no nudge. If it reports (the report is accepted) and then ends cleanly, it
+  completes like any turn. If it ends again without an accepted report, it is
+  closed as `no_report` with a second `session_note` (present only when its
+  write succeeded) and the task is marked `stuck`. The final message is attempted, not guaranteed: the other existing
+  end paths still apply as before (the idle reaper, a clean exit before
+  answering, a pending-clear at the deadline instant, and the usual ranking of
+  end reasons). An empty job list
   is not evidence that nothing is pending: for omp the notes say "pending
   background work; job list unavailable".
 - Limit: only work the CLI actually signals as pending is protected. A named
