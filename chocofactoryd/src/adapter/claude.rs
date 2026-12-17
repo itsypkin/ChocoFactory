@@ -2748,6 +2748,9 @@ mod tests {
         assert_eq!(servers["chocofactory"]["alwaysLoad"], true);
         assert_eq!(servers["chocofactory"]["args"][0], "mcp-serve");
         assert_eq!(fields["disallowed_tools_count"], "1");
+        let tokens: Vec<&str> = fields["disallowed_tools"].split(',').collect();
+        assert_eq!(tokens[tokens.len() - 2], "mcp__notion__notion-delete-page");
+        assert_eq!(tokens[tokens.len() - 1], "mcp__logs");
         assert_eq!(
             fields["disallowed_tools"],
             "ReportFindings,ScheduleWakeup,Monitor,CronCreate,CronDelete,CronList,RemoteTrigger,Skill,Edit,mcp__notion__notion-delete-page,mcp__logs"
