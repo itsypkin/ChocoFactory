@@ -327,3 +327,24 @@ fn parse_deny(text: &str) -> Option<McpDeny> {
         tool: Some(tool.to_string()),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdio_args_are_omitted_when_absent_and_an_array_when_supplied_even_empty() {
+        let stdio = |args| McpServer::Stdio {
+            command: "/bin/c".into(),
+            args,
+        };
+        assert_eq!(
+            stdio(None).to_json(),
+            json!({ "type": "stdio", "command": "/bin/c" })
+        );
+        assert_eq!(
+            stdio(Some(vec![])).to_json(),
+            json!({ "type": "stdio", "command": "/bin/c", "args": [] })
+        );
+    }
+}
