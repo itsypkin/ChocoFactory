@@ -42,7 +42,7 @@ Read this while watching a task, when its behaviour surprises you.
   send it one final message to stop its jobs and report; after that it gets
   no further nudge or wait. If it reports (accepted) and then ends cleanly,
   the turn completes; if it ends again without an accepted report, it is
-  closed as `no_report`. The `job_wait_final` note is in `choco task events`.
+  closed as `no_report`. The `job_wait_final` note is in `choco task events` when its write succeeded.
   The final message is attempted, not guaranteed: the other existing end paths
   still apply as before (the idle reaper, a clean exit before answering, a
   pending-clear at the deadline instant, and the usual ranking of end

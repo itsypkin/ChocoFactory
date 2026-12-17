@@ -65,7 +65,7 @@ and `choco task list --status stuck` finds every stuck task.
   followed by a later clean end of the agent's run. Usually it never called
   `report_outcome` and was nudged, or waited on pending background work for
   60 minutes in total across all its waits, had a final message to stop
-  and report attempted (a `job_wait_final` `session_note`: `choco task events` shows it
+  and report attempted (a `job_wait_final` `session_note`, present only when its write succeeded: `choco task events` shows it
   and `choco task status` does not; it says what the turn waited on, and omp
   names no jobs, so for omp it says "pending background work; job list
   unavailable"), and ended again without an accepted report. The final
