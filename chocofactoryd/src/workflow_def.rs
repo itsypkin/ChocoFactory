@@ -3062,8 +3062,9 @@ stages:
         assert!(err.to_string().contains("entry 3"), "{err}");
     }
 
-    /// `env` and `headers` are refused whatever their value, by serde's own
-    /// unknown-field error naming the key. The secret is never echoed.
+    /// `env` and `headers` are refused whatever their value; on an otherwise
+    /// valid definition serde's unknown-field error names the key. The secret
+    /// is never echoed.
     #[test]
     fn headers_and_env_are_refused_and_never_echoed() {
         for (transport, member) in [

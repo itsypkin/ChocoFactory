@@ -823,9 +823,15 @@ async fn run_stdout_reader(
             }
         }
         if top_level_init && !std::mem::replace(&mut mcp_init_read, true) {
-            for message in mcp_startup_problems(&value, &declared_mcp_servers) {
+            for (name, status) in mcp_startup_problems(&value, &declared_mcp_servers) {
                 // Only the server name and its status, both in the message.
-                tracing::warn!("{message}");
+                // The log gets the name with control characters escaped, so
+                // one startup record stays one line; the event keeps it exact.
+                tracing::warn!(
+                    "{}",
+                    mcp_startup_message(&name.escape_debug().to_string(), status)
+                );
+                let message = mcp_startup_message(name, status);
                 if events_tx.send(AgentEvent::Error { message }).is_err() {
                     return;
                 }
@@ -834,19 +840,29 @@ async fn run_stdout_reader(
     }
 }
 
+fn mcp_startup_message(name: &str, status: &str) -> String {
+    format!("Claude Code reported MCP server '{name}' as '{status}' at startup")
+}
+
 /// What Claude Code's startup `init` says about the servers the role's
-/// workflow declared (#419): one message per declared name it reports as
-/// `failed` or `needs-auth`, the first such entry winning. Reads only each
-/// entry's string `name` and `status`; anything else, an undeclared name
-/// (choco's own included) and every other status is ignored. The message is an
+/// workflow declared (#419): the `(name, status)` of each declared name it
+/// reports as `failed` or `needs-auth`, the first such entry winning. Reads
+/// only each entry's string `name` and `status`; anything else, an undeclared
+/// name (choco's own included) and every other status is ignored. It is an
 /// observation of the startup status, not a diagnosis, and holds no URL,
 /// config or detail from the line.
-fn mcp_startup_problems(init: &Value, declared: &HashSet<String>) -> Vec<String> {
+fn mcp_startup_problems<'a>(
+    init: &'a Value,
+    declared: &HashSet<String>,
+) -> Vec<(&'a str, &'a str)> {
+    if declared.is_empty() {
+        return Vec::new();
+    }
     let Some(entries) = init.get("mcp_servers").and_then(Value::as_array) else {
         return Vec::new();
     };
     let mut reported: HashSet<&str> = HashSet::new();
-    let mut messages = Vec::new();
+    let mut problems = Vec::new();
     for entry in entries {
         let (Some(name), Some(status)) = (
             entry.get("name").and_then(Value::as_str),
@@ -858,12 +874,10 @@ fn mcp_startup_problems(init: &Value, declared: &HashSet<String>) -> Vec<String>
             && matches!(status, "failed" | "needs-auth")
             && reported.insert(name)
         {
-            messages.push(format!(
-                "Claude Code reported MCP server '{name}' as '{status}' at startup"
-            ));
+            problems.push((name, status));
         }
     }
-    messages
+    problems
 }
 
 /// A per-spawn sentinel for the settings check: a variable name
@@ -3179,6 +3193,7 @@ mod tests {
                 Some(json!([
                     entry("failed_one", "failed"),
                     entry("auth_one", "needs-auth"),
+                    entry("two\nlines", "failed"),
                     entry("conn", "connected"),
                     entry("pend", "pending"),
                     entry("dis", "disabled"),
@@ -3204,6 +3219,7 @@ mod tests {
             success_result_line(),
         ];
         let names = [
+            "two\nlines",
             "sub_only",
             "bad_parent",
             "ctrl_only",
@@ -3238,6 +3254,7 @@ mod tests {
         let mut expected = vec![
             "Claude Code reported MCP server 'failed_one' as 'failed' at startup",
             "Claude Code reported MCP server 'auth_one' as 'needs-auth' at startup",
+            "Claude Code reported MCP server 'two\nlines' as 'failed' at startup",
             "Claude Code reported MCP server 'dup' as 'failed' at startup",
             "Claude Code reported MCP server 'flip' as 'failed' at startup",
         ];
@@ -3256,15 +3273,24 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, AgentEvent::SettingsNotApplied { .. }))
         );
-        let warns: Vec<&str> = text.lines().filter(|l| l.contains("WARN")).collect();
-        assert_eq!(warns.len(), expected.len(), "{text}");
-        for message in &expected {
-            let lines: Vec<&&str> = warns.iter().filter(|l| l.contains(message)).collect();
-            assert_eq!(lines.len(), 1, "{message} not logged once in {text}");
-            // The server and its status are the whole record: nothing follows
-            // the message, no field of any kind.
-            assert!(lines[0].ends_with(message), "{}", lines[0]);
-        }
+        // The whole logged payload, after the formatter's own prefix, is the
+        // message and nothing else; a newline in a name is escaped so the
+        // record stays one line.
+        let mut payloads: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("WARN"))
+            .map(|l| l.split_once("adapter::claude: ").expect(l).1)
+            .collect();
+        let mut expected_logged = vec![
+            "Claude Code reported MCP server 'failed_one' as 'failed' at startup",
+            "Claude Code reported MCP server 'auth_one' as 'needs-auth' at startup",
+            "Claude Code reported MCP server 'two\\nlines' as 'failed' at startup",
+            "Claude Code reported MCP server 'dup' as 'failed' at startup",
+            "Claude Code reported MCP server 'flip' as 'failed' at startup",
+        ];
+        payloads.sort();
+        expected_logged.sort();
+        assert_eq!(payloads, expected_logged, "{text}");
         assert!(
             !text.contains("evil.invalid") && !text.contains("tok-419"),
             "{text}"
@@ -3274,6 +3300,28 @@ mod tests {
         for message in &errors {
             assert!(!message.contains("detail-of-"), "{message}");
         }
+    }
+
+    /// The first main `init` ends the observation even when it has no server
+    /// list: a later one that does must not report.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_first_main_init_without_a_list_ends_the_observation() {
+        let lines = [
+            startup_init(json!({"parent_tool_use_id": null}), None),
+            startup_init(json!({}), Some(json!([startup_entry("late", "failed")]))),
+            success_result_line(),
+        ];
+        let (seen, text) = run_startup_transcript(&lines, &["late"]).await;
+        assert_one_successful_completion(&seen);
+        assert!(
+            !seen.iter().any(|e| matches!(
+                e,
+                AgentEvent::Error { .. } | AgentEvent::SettingsNotApplied { .. }
+            )),
+            "{seen:?}"
+        );
+        assert!(!text.contains("WARN"), "{text}");
     }
 
     /// Canonicalisation proven on every platform: the cwd is a symlink the

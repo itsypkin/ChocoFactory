@@ -25,7 +25,7 @@ pub struct McpPolicy {
 }
 
 /// One declared server, serialized as its `--mcp-config` entry. There is no
-/// member for a credential (`env`, `headers` are refused as unknown fields),
+/// member for a credential (`env`, `headers` are not members of any type, so the load fails),
 /// but a URL or an argument is stored as written, so a secret put there would
 /// be too: the docs say never to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

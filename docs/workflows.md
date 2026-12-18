@@ -637,10 +637,11 @@ roles:
   stdio server runs as the daemon's user and inherits the `claude` process's
   environment: the daemon's, as `daemon.env` shaped it, less what choco sets or
   removes for the agent (the effort level, auto-memory).
-- **No secrets in the workflow.** `env` and `headers` on a server are refused
-  as unknown fields, whatever their value (the error reads like
-  ``unknown field `env`, expected `command` or `args` ``, and names the key,
-  not the value), and `args` and URLs are visible in `ps`, so keep secrets out
+- **No secrets in the workflow.** A server has no `env` or `headers`
+  member, so a definition with either fails to load. For an otherwise valid
+  definition serde's error names the key, like
+  ``unknown field `env`, expected `command` or `args` ``; another malformed
+  member can make serde report that one instead. `args` and URLs are visible in `ps`, so keep secrets out
   of them too. A stdio server's token belongs in the
   daemon's launch environment, which the server inherits. By default the daemon
   inherits it from the shell that launched it. With
