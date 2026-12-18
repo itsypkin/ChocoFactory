@@ -77,7 +77,7 @@ impl McpPolicy {
 
     /// Checks what serde can't: a server name is plain, choco's own server
     /// name is reserved, and each blocked tool is plain `server/tool` or
-    /// `server/*`. The server-name errors never quote the name.
+    /// `server/*`. The noncanonical-name error does not echo the rejected key.
     pub fn new(
         servers: Option<IndexMap<String, McpServer>>,
         denied: Option<Vec<String>>,

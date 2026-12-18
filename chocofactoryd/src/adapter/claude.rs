@@ -3272,9 +3272,11 @@ mod tests {
         );
         // The whole log is the records of these warnings and nothing else: every
         // line is one, and what follows the formatter's own prefix is exactly the
-        // message, so a prefix, a field or a continuation line fails the equality.
+        // message, so a prefix, a field, a continuation line or a stray byte such
+        // as a carriage return fails the equality. Records end at the formatter's
+        // own LF only; `lines()` would also strip a `\r` that belongs to the payload.
         let mut payloads: Vec<&str> = text
-            .lines()
+            .split_terminator('\n')
             .map(|l| {
                 assert!(l.contains("WARN"), "not a WARN record: {l:?} in {text}");
                 l.split_once("adapter::claude: ").expect(l).1
