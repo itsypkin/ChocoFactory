@@ -597,7 +597,7 @@ roles:
     mcp_servers:
       notion: { type: http, url: https://mcp.notion.com/mcp }
       logs: { type: stdio, command: /usr/local/bin/logs-mcp, args: [--read-only] }
-    disallowed_mcp_tools: [notion/notion-delete-page]
+    disallowed_mcp_tools: [notion/notion-delete-pages]
 ```
 
 - **`mcp_servers`** is a mapping from a server name to `type: stdio` with a
@@ -609,14 +609,17 @@ roles:
   connect to a server, look for the executable or read the URL. A server name is nonempty ASCII
   letters, digits, `_` and `-`, and any other name is refused when the
   workflow loads. `chocofactory` is choco's own name and is refused. An empty `{}` is allowed and adds
-  nothing. It can't be combined with `inherit_operator_config`.
+  nothing. It can't be combined with `inherit_operator_config`. Choco passes
+  `--permission-mode bypassPermissions` only when the workflow has `worktree: true`,
+  which is off by default. Without it, Claude can refuse these servers' tool calls even
+  though the server is connected, unless the repository's own Claude settings allow them.
 - **`disallowed_mcp_tools`** is a list of `server/tool` or `server/*` entries
   that Claude Code hides from the role, in either mode (an inheriting role may
   use it too). The server and the tool are written as Claude Code exposes
   them, and each is nonempty and made of ASCII letters, digits, `_` and `-`; `*`
   stands only for a whole tool part. Anything else, parentheses, dots and extra slashes
-  included, is refused when the workflow loads. `notion/notion-delete-page`
-  becomes `mcp__notion__notion-delete-page` and `notion/*` becomes
+  included, is refused when the workflow loads. `notion/notion-delete-pages`
+  becomes `mcp__notion__notion-delete-pages` and `notion/*` becomes
   `mcp__notion`, and Claude Code's own matching decides what each covers; choco
   doesn't check that the server or tool exists, so a typo can hide nothing, or
   hide something else that the name happens to match. A

@@ -2938,7 +2938,13 @@ stages:
             .mcp
             .clone();
         assert_eq!(policy.servers.unwrap().len(), 2);
-        assert_eq!(policy.denied_tools.unwrap().len(), 1);
+        let rules: Vec<_> = policy
+            .denied_tools
+            .unwrap()
+            .iter()
+            .map(|deny| deny.claude_rule())
+            .collect();
+        assert_eq!(rules, ["mcp__notion__notion-delete-pages"]);
     }
 
     fn mcp_role(fields: &str) -> Result<RoleDef, WorkflowDefError> {
