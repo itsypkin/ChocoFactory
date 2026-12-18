@@ -601,12 +601,14 @@ roles:
 ```
 
 - **`mcp_servers`** is a mapping from a server name to `type: stdio` with a
-  nonblank `command` (and optional `args`, a list of strings), or `type: http`
-  or `type: sse` with a nonblank `url`. The agent gets these next to choco's own
-  server, and no other MCP server from your setup. Choco doesn't connect to them, look
-  for the executable or read the URL. A server name is nonempty and made of
-  ASCII letters, digits, `_` and `-`, and `chocofactory` is choco's own. An empty `{}` is allowed and
-  adds nothing. It can't be combined with `inherit_operator_config`.
+  `command` (and optional `args`, a list of strings), or `type: http` or
+  `type: sse` with a `url`. The agent gets these next to choco's own server, and
+  no other MCP server from your setup. The definition is read as plain YAML
+  into those shapes, so a missing `type`, `command` or `url`, or a member the
+  type doesn't take, fails the load with serde's own error. Choco doesn't
+  connect to a server, look for the executable or read the URL. `chocofactory`
+  is choco's own name and is refused. An empty `{}` is allowed and adds
+  nothing. It can't be combined with `inherit_operator_config`.
 - **`disallowed_mcp_tools`** is a list of `server/tool` or `server/*` entries
   that Claude Code hides from the role, in either mode (an inheriting role may
   use it too). The server and the tool are written as Claude Code exposes
@@ -635,8 +637,11 @@ roles:
   stdio server runs as the daemon's user and inherits the `claude` process's
   environment: the daemon's, as `daemon.env` shaped it, less what choco sets or
   removes for the agent (the effort level, auto-memory).
-- **No secrets in the workflow.** `env` and `headers` on a server are refused,
-  and `args` and URLs are visible in `ps`. A stdio server's token belongs in the
+- **No secrets in the workflow.** `env` and `headers` on a server are refused
+  as unknown fields, whatever their value (the error reads like
+  ``unknown field `env`, expected `command` or `args` ``, and names the key,
+  not the value), and `args` and URLs are visible in `ps`, so keep secrets out
+  of them too. A stdio server's token belongs in the
   daemon's launch environment, which the server inherits. By default the daemon
   inherits it from the shell that launched it. With
   [`daemon.env`](cli.md#the-daemons-environment), `clear: true` drops all of
@@ -649,7 +654,8 @@ roles:
   Claude Code reuses that login for choco's agents, whatever registration scope
   or task folder. Choco never reads or manages these logins.
 - **Startup warnings.** From the first main `init` of each CLI process, choco
-  adds one `error` event (and one daemon-log warning) per listed server that
+  adds one `error` event (and one daemon-log warning, which names only the
+  server and its status) per listed server that
   Claude Code reports as `failed` or `needs-auth`:
   `Claude Code reported MCP server 'notion' as 'needs-auth' at startup`. It
   says what Claude Code reported, not why. The turn is not failed by it and can

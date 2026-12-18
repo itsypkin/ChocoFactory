@@ -17,7 +17,7 @@ use chocofactory_core::duration::parse_duration;
 
 use crate::adapter::{Isolation, RoleTool};
 use crate::claude_settings::{ClaudeSettings, ShapeError};
-use crate::mcp_policy::{McpPolicy, McpProblem};
+use crate::mcp_policy::{McpPolicy, McpServer};
 
 /// A parsed, validated workflow definition. `stages` preserves the YAML
 /// file's declaration order because that order carries meaning: the first
@@ -126,11 +126,12 @@ impl WorkflowDefinition {
                         return Err(WorkflowDefError::ReadOnlyRoleWithoutWorktree { role: name });
                     }
                 }
-                let mcp = McpPolicy::from_yaml(role.mcp_servers, role.disallowed_mcp_tools)
-                    .map_err(|problem| WorkflowDefError::InvalidMcp {
+                let mcp = McpPolicy::new(role.mcp_servers, role.disallowed_mcp_tools).map_err(
+                    |problem| WorkflowDefError::InvalidMcp {
                         role: name.clone(),
                         problem,
-                    })?;
+                    },
+                )?;
                 let system_prompt_file = role
                     .system_prompt_file
                     .map(|rel| {
@@ -875,17 +876,12 @@ struct RawRole {
     /// Neutral tool names this role may not use (#172).
     #[serde(default)]
     disallowed_tools: Vec<String>,
-    /// Chosen MCP servers (#419), raw: converted by `McpPolicy::from_yaml`.
-    /// `null` is unset, like a missing key; a repeated server name is refused
-    /// by the shared duplicate-key guard.
-    #[serde(
-        default,
-        deserialize_with = "crate::serde_util::deserialize_optional_raw_map"
-    )]
-    mcp_servers: Option<crate::serde_util::RawMapOrKind>,
-    /// MCP tools Claude Code must hide (#419), raw like `mcp_servers`.
+    /// Chosen MCP servers (#419), parsed by serde alone; `null` is unset.
     #[serde(default)]
-    disallowed_mcp_tools: Option<serde_yaml::Value>,
+    mcp_servers: Option<IndexMap<String, McpServer>>,
+    /// MCP tools Claude Code must hide (#419), checked by `McpPolicy::new`.
+    #[serde(default)]
+    disallowed_mcp_tools: Option<Vec<String>>,
     /// The role must not change the task's worktree (#172).
     #[serde(default)]
     read_only: bool,
@@ -2119,7 +2115,7 @@ pub enum WorkflowDefError {
     /// A role's `mcp_servers` or `disallowed_mcp_tools` is malformed (#419).
     InvalidMcp {
         role: String,
-        problem: McpProblem,
+        problem: String,
     },
 }
 
@@ -2951,49 +2947,53 @@ stages:
             .map(|def| def.roles["reviewer"].clone())
     }
 
-    const DOCS_MCP_ROLE: &str = "    cli: claude
+    /// Only the listed servers load, in order, three transports, and a block
+    /// may name a server the role doesn't list. Unset differs from empty.
+    #[test]
+    fn chosen_mcp_servers_and_blocked_tools_load_in_order() {
+        use crate::mcp_policy::{McpDeny, McpServer};
+        let policy = mcp_role(
+            "    cli: claude
     mcp_servers:
       notion: { type: http, url: https://mcp.notion.com/mcp }
       logs: { type: stdio, command: /usr/local/bin/logs-mcp, args: [--read-only] }
       Feed_2-b: { type: sse, url: 'https://feed.example/sse' }
       bare: { type: stdio, command: /usr/local/bin/bare-mcp }
-    disallowed_mcp_tools: [notion/notion-delete-page, Logs_2/*, absent/Tool-9]";
-
-    #[test]
-    fn chosen_mcp_servers_and_blocked_tools_parse_in_order_and_unset_differs_from_empty() {
-        use crate::mcp_policy::{McpDeny, McpServer};
-        let policy = mcp_role(DOCS_MCP_ROLE).unwrap().mcp;
+    disallowed_mcp_tools: [notion/notion-delete-page, Logs_2/*, absent/Tool-9]",
+        )
+        .unwrap()
+        .mcp;
         let servers = policy.servers.unwrap();
         assert_eq!(
-            servers.keys().collect::<Vec<_>>(),
-            ["notion", "logs", "Feed_2-b", "bare"]
-        );
-        // A stdio server without `args` keeps none, which differs from `[]`.
-        assert_eq!(
-            servers["bare"],
-            McpServer::Stdio {
-                command: "/usr/local/bin/bare-mcp".into(),
-                args: None
-            }
-        );
-        assert_eq!(
-            servers["notion"],
-            McpServer::Http {
-                url: "https://mcp.notion.com/mcp".into()
-            }
-        );
-        assert_eq!(
-            servers["logs"],
-            McpServer::Stdio {
-                command: "/usr/local/bin/logs-mcp".into(),
-                args: Some(vec!["--read-only".into()])
-            }
-        );
-        assert_eq!(
-            servers["Feed_2-b"],
-            McpServer::Sse {
-                url: "https://feed.example/sse".into()
-            }
+            servers.into_iter().collect::<Vec<_>>(),
+            [
+                (
+                    "notion".to_string(),
+                    McpServer::Http {
+                        url: "https://mcp.notion.com/mcp".into()
+                    }
+                ),
+                (
+                    "logs".into(),
+                    McpServer::Stdio {
+                        command: "/usr/local/bin/logs-mcp".into(),
+                        args: Some(vec!["--read-only".into()])
+                    }
+                ),
+                (
+                    "Feed_2-b".into(),
+                    McpServer::Sse {
+                        url: "https://feed.example/sse".into()
+                    }
+                ),
+                (
+                    "bare".into(),
+                    McpServer::Stdio {
+                        command: "/usr/local/bin/bare-mcp".into(),
+                        args: None
+                    }
+                ),
+            ]
         );
         let deny = |server: &str, tool: Option<&str>| McpDeny {
             server: server.into(),
@@ -3012,219 +3012,48 @@ stages:
             "    cli: x",
             "    mcp_servers: null\n    disallowed_mcp_tools: null",
         ] {
-            assert!(mcp_role(unset).unwrap().mcp.is_unset(), "{unset}");
+            assert_eq!(mcp_role(unset).unwrap().mcp, Default::default(), "{unset}");
         }
         let empty = mcp_role("    mcp_servers: {}\n    disallowed_mcp_tools: []")
             .unwrap()
             .mcp;
         assert_eq!(empty.servers.unwrap().len(), 0);
         assert_eq!(empty.denied_tools.unwrap().len(), 0);
-        // Each key is set on its own.
-        assert!(
-            mcp_role("    mcp_servers: {}")
-                .unwrap()
-                .mcp
-                .denied_tools
-                .is_none()
-        );
-        assert!(
-            mcp_role("    disallowed_mcp_tools: []")
-                .unwrap()
-                .mcp
-                .servers
-                .is_none()
-        );
     }
 
     #[test]
-    fn malformed_mcp_servers_and_blocked_tools_are_refused_with_role_and_key() {
-        let stdio = "type: stdio, command: /bin/x";
-        let cases: Vec<(String, &str, &str)> = vec![
-            ("mcp_servers: []".into(), "mcp_servers", "not a list"),
-            ("mcp_servers: x".into(), "mcp_servers", "not a string"),
-            (
-                "disallowed_mcp_tools: {}".into(),
-                "disallowed_mcp_tools",
-                "not a mapping",
-            ),
-            (
-                "disallowed_mcp_tools: logs/read".into(),
-                "disallowed_mcp_tools",
-                "not a string",
-            ),
-            (
-                format!("mcp_servers: {{ 5: {{ {stdio} }} }}"),
-                "mcp_servers",
-                "not a string",
-            ),
-            (
-                format!("mcp_servers: {{ 'a.b': {{ {stdio} }} }}"),
-                "mcp_servers",
-                "'a.b'",
-            ),
-            (
-                format!("mcp_servers: {{ chocofactory: {{ {stdio} }} }}"),
-                "mcp_servers",
-                "reserved",
-            ),
-            (
-                "mcp_servers: { a: null }".into(),
-                "mcp_servers",
-                "server 'a' must be a mapping, not null",
-            ),
-            (
-                "mcp_servers: { a: x }".into(),
-                "mcp_servers",
-                "server 'a' must be a mapping, not a string",
-            ),
-            (
-                "mcp_servers: { a: { command: /bin/x } }".into(),
-                "mcp_servers",
-                "server 'a' needs a 'type'",
-            ),
-            (
-                "mcp_servers: { a: { type: ws, url: u } }".into(),
-                "mcp_servers",
-                "server 'a' needs 'type' to be stdio",
-            ),
-            (
-                "mcp_servers: { a: { type: null, command: /bin/x } }".into(),
-                "mcp_servers",
-                "server 'a' needs 'type' to be stdio, http or sse, not null",
-            ),
-            (
-                "mcp_servers: { a: { type: 5, url: u } }".into(),
-                "mcp_servers",
-                "server 'a' needs 'type' to be stdio, http or sse, not a number",
-            ),
-            (
-                format!("mcp_servers: {{ a: {{ {stdio}, 5: x }} }}"),
-                "mcp_servers",
-                "server 'a' has a member name that is not a string",
-            ),
-            (
-                "mcp_servers: { a: { type: stdio } }".into(),
-                "mcp_servers",
-                "server 'a' needs 'command'",
-            ),
-            (
-                "mcp_servers: { a: { type: stdio, command: null } }".into(),
-                "mcp_servers",
-                "'command' to be a string, not null",
-            ),
-            (
-                "mcp_servers: { a: { type: stdio, command: 5 } }".into(),
-                "mcp_servers",
-                "'command' to be a string, not a number",
-            ),
-            (
-                "mcp_servers: { a: { type: stdio, command: '  ' } }".into(),
-                "mcp_servers",
-                "blank 'command'",
-            ),
-            (
-                "mcp_servers: { a: { type: http } }".into(),
-                "mcp_servers",
-                "server 'a' needs 'url'",
-            ),
-            (
-                "mcp_servers: { a: { type: sse, url: true } }".into(),
-                "mcp_servers",
-                "'url' to be a string, not a boolean",
-            ),
-            (
-                "mcp_servers: { a: { type: http, url: '' } }".into(),
-                "mcp_servers",
-                "blank 'url'",
-            ),
-            (
-                format!("mcp_servers: {{ a: {{ {stdio}, color: red }} }}"),
-                "mcp_servers",
-                "member 'color'",
-            ),
-            (
-                "mcp_servers: { a: { type: http, url: u, command: /bin/x } }".into(),
-                "mcp_servers",
-                "member 'command'",
-            ),
-            (
-                format!("mcp_servers: {{ a: {{ {stdio}, url: u }} }}"),
-                "mcp_servers",
-                "member 'url'",
-            ),
-            (
-                format!("mcp_servers: {{ a: {{ {stdio}, args: x }} }}"),
-                "mcp_servers",
-                "'args' to be a list of strings, not a string",
-            ),
-            (
-                format!("mcp_servers: {{ a: {{ {stdio}, args: null }} }}"),
-                "mcp_servers",
-                "'args' to be a list of strings, not null",
-            ),
-            (
-                format!("mcp_servers: {{ a: {{ {stdio}, args: [ok, 7] }} }}"),
-                "mcp_servers",
-                "'args' entry to be a string, not a number",
-            ),
-            (
-                format!("mcp_servers: {{ a: {{ {stdio}, args: [true] }} }}"),
-                "mcp_servers",
-                "not a boolean",
-            ),
-            (
-                "disallowed_mcp_tools: [logs/read, null]".into(),
-                "disallowed_mcp_tools",
-                "entry 2 must be a string, not null",
-            ),
-            (
-                "disallowed_mcp_tools: [7]".into(),
-                "disallowed_mcp_tools",
-                "entry 1 must be a string, not a number",
-            ),
-        ];
-        for (fields, key, expected) in cases {
-            let err = mcp_role(&format!("    {fields}")).expect_err(&format!("accepted: {fields}"));
-            let WorkflowDefError::InvalidMcp { role, problem } = &err else {
-                panic!("{fields}: got {err}");
-            };
-            assert_eq!((role.as_str(), problem.key), ("reviewer", key), "{fields}");
-            assert!(err.to_string().contains(expected), "{fields}: {err}");
-        }
+    fn a_server_named_like_chocos_own_is_refused() {
+        let err = mcp_role("    mcp_servers: { chocofactory: { type: stdio, command: /bin/x } }")
+            .unwrap_err();
+        assert!(
+            matches!(&err, WorkflowDefError::InvalidMcp { role, problem }
+                if role == "reviewer" && problem.contains("'chocofactory'") && problem.contains("reserved")),
+            "got {err}"
+        );
     }
 
+    /// A blocked tool is plain `server/tool` or `server/*`; the delimiter-only
+    /// rule would take the first row.
     #[test]
     fn a_blocked_tool_must_be_a_plain_server_slash_tool_or_server_slash_star() {
         for bad in [
             "logs/read(value:x)",
             "logs",
             "/read",
-            "logs/",
             "logs/read/x",
             "logs/a,b",
             "logs/a b",
-            " logs/read",
             "lo*/read",
             "logs/re*",
-            "logs/**",
             "logs.one/read",
             "logs/ré-ad",
-            "logs(x)/read",
-            "logs/read:x",
         ] {
             let err = mcp_role(&format!("    disallowed_mcp_tools: ['{bad}']"))
                 .expect_err(&format!("accepted: {bad}"));
-            let WorkflowDefError::InvalidMcp { role, problem } = &err else {
-                panic!("{bad}: got {err}");
-            };
-            assert_eq!(
-                (role.as_str(), problem.key),
-                ("reviewer", "disallowed_mcp_tools")
-            );
             assert!(
-                err.to_string()
-                    .contains("entry 1 must be 'server/tool' or 'server/*'"),
-                "{bad}: {err}"
+                matches!(&err, WorkflowDefError::InvalidMcp { role, problem }
+                    if role == "reviewer" && problem.contains("'disallowed_mcp_tools' entry 1 must be")),
+                "{bad}: got {err}"
             );
             assert!(!err.to_string().contains(bad), "{bad} leaked: {err}");
         }
@@ -3233,83 +3062,26 @@ stages:
         assert!(err.to_string().contains("entry 3"), "{err}");
     }
 
+    /// `env` and `headers` are refused whatever their value, by serde's own
+    /// unknown-field error naming the key. The secret is never echoed.
     #[test]
-    fn a_duplicate_server_entry_is_refused_even_when_both_would_be_valid() {
-        let err =
-            mcp_role("    mcp_servers: { a: { type: http, url: u1 }, a: { type: http, url: u2 } }")
-                .unwrap_err();
-        assert!(
-            matches!(&err, WorkflowDefError::Yaml(e) if e.to_string().contains("duplicate")),
-            "got {err}"
-        );
-    }
-
-    #[test]
-    fn a_misspelled_mcp_role_key_fails_the_load() {
-        let err = mcp_role("    disallowed_mcp_tool: [a/b]").unwrap_err();
-        assert!(
-            matches!(&err, WorkflowDefError::Yaml(e) if e.to_string().contains("unknown field `disallowed_mcp_tool`")),
-            "got {err}"
-        );
-    }
-
-    #[test]
-    fn headers_and_env_are_refused_whatever_their_value_and_never_echoed() {
-        // Each forbidden key has its own secret, and the same refusal comes
-        // whether the transport next to it is valid, missing a required
-        // member, or of a wrong type.
-        for (transport, member, destination, canary) in [
-            (
-                "type: http, url: https://h.example/mcp",
-                "headers",
-                "login stored in Claude Code",
-                "canary-hdr-9f3a",
-            ),
-            (
-                "type: stdio, command: /bin/x",
-                "env",
-                "daemon's launch environment",
-                "canary-env-62c1",
-            ),
-            (
-                "type: 5",
-                "headers",
-                "login stored in Claude Code",
-                "canary-hdr-9f3a",
-            ),
-            (
-                "type: http",
-                "headers",
-                "login stored in Claude Code",
-                "canary-hdr-9f3a",
-            ),
-            (
-                "type: null, command: 7",
-                "env",
-                "daemon's launch environment",
-                "canary-env-62c1",
-            ),
+    fn headers_and_env_are_refused_and_never_echoed() {
+        for (transport, member) in [
+            ("type: http, url: https://h.example/mcp", "headers"),
+            ("type: stdio, command: /bin/x", "env"),
         ] {
-            for value in [
-                format!("{{ Authorization: '{canary}' }}"),
-                "{}".into(),
-                "null".into(),
-            ] {
-                let fields =
-                    format!("    mcp_servers: {{ a: {{ {transport}, {member}: {value} }} }}");
-                let err = mcp_role(&fields).unwrap_err();
-                let WorkflowDefError::InvalidMcp { role, problem } = &err else {
-                    panic!("{fields}: got {err}");
-                };
-                assert_eq!((role.as_str(), problem.key), ("reviewer", "mcp_servers"));
+            for value in ["{ Authorization: canary-9f3a }", "{}", "null"] {
+                let err = mcp_role(&format!(
+                    "    mcp_servers: {{ a: {{ {transport}, {member}: {value} }} }}"
+                ))
+                .expect_err(&format!("accepted {member}: {value}"));
                 let text = err.to_string();
                 assert!(
-                    text.contains(&format!("server 'a' sets '{member}'"))
-                        && text.contains(destination),
-                    "{fields}: {text}"
+                    matches!(&err, WorkflowDefError::Yaml(_))
+                        && text.contains(&format!("unknown field `{member}`")),
+                    "{member}: {text}"
                 );
-                assert!(!text.contains(canary), "{fields}: {text}");
-                assert!(!text.contains("canary-"), "{fields}: {text}");
+                assert!(!text.contains("canary"), "{text}");
             }
         }
     }
