@@ -2711,6 +2711,7 @@ mod tests {
       notion: { type: http, url: 'https://mcp.notion.com/mcp' }
       logs: { type: stdio, command: /usr/local/bin/logs-mcp, args: [--read-only] }
       Feed_2-b: { type: sse, url: 'https://feed.example/sse' }
+      bare: { type: stdio, command: /usr/local/bin/bare-mcp }
     disallowed_mcp_tools: [notion/notion-delete-page, logs/*, Feed_2-b/Fetch_Url, notion/notion-delete-page]";
 
     /// choco's own `--mcp-config` entry: the default binary, `mcp-serve` with
@@ -2741,7 +2742,7 @@ mod tests {
                 .keys()
                 .cloned()
                 .collect::<std::collections::BTreeSet<_>>(),
-            ["Feed_2-b", "chocofactory", "logs", "notion"]
+            ["Feed_2-b", "bare", "chocofactory", "logs", "notion"]
                 .map(String::from)
                 .into()
         );
@@ -2756,6 +2757,11 @@ mod tests {
         assert_eq!(
             servers["Feed_2-b"],
             json!({ "type": "sse", "url": "https://feed.example/sse" })
+        );
+        // No `args` given, none sent (not `null`, not `[]`).
+        assert_eq!(
+            servers["bare"],
+            json!({ "type": "stdio", "command": "/usr/local/bin/bare-mcp" })
         );
         // The built-in entry is whole, and the very one a role with no policy
         // gets.
