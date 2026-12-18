@@ -611,8 +611,10 @@ roles:
   workflow loads. `chocofactory` is choco's own name and is refused. An empty `{}` is allowed and adds
   nothing. It can't be combined with `inherit_operator_config`. Choco passes
   `--permission-mode bypassPermissions` only when the workflow has `worktree: true`,
-  which is off by default. Without it, Claude can refuse these servers' tool calls even
-  though the server is connected, unless the repository's own Claude settings allow them.
+  which is off by default. Without it, a connected server does not authorize its tools:
+  Claude Code applies its effective permission rules (the repository's Claude settings,
+  the role's `claude_settings` and any managed policy), and a call that still needs
+  approval can be refused.
 - **`disallowed_mcp_tools`** is a list of `server/tool` or `server/*` entries
   that Claude Code hides from the role, in either mode (an inheriting role may
   use it too). The server and the tool are written as Claude Code exposes
