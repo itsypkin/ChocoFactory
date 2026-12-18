@@ -356,6 +356,7 @@ impl AgentAdapter for OmpAdapter {
         role: &str,
         isolation: &Isolation,
         claude_settings: &crate::claude_settings::ClaudeSettings,
+        mcp: &crate::mcp_policy::McpPolicy,
     ) -> Result<(), String> {
         // First, whatever the isolation: `claude_settings` are Claude Code
         // settings, and omp would silently ignore them (#346).
@@ -363,6 +364,14 @@ impl AgentAdapter for OmpAdapter {
             return Err(format!(
                 "role '{role}' sets claude_settings, which a role on cli omp can't take; claude_settings is only for claude roles"
             ));
+        }
+        // Also whatever the isolation: both MCP keys are Claude-only, and an
+        // empty one is still set (#419).
+        if mcp.servers.is_some() {
+            return Err(unsupported_mcp_key(role, crate::mcp_policy::SERVERS_KEY));
+        }
+        if mcp.denied_tools.is_some() {
+            return Err(unsupported_mcp_key(role, crate::mcp_policy::DENY_KEY));
         }
         let Isolation::Isolated { skills, .. } = isolation else {
             return Ok(());
@@ -411,6 +420,11 @@ impl AgentAdapter for OmpAdapter {
 // ---------------------------------------------------------------------------
 // Spawn pieces
 // ---------------------------------------------------------------------------
+
+/// The refusal of an MCP policy key on an omp role (#419).
+fn unsupported_mcp_key(role: &str, key: &str) -> String {
+    format!("role '{role}' sets '{key}', which is only supported for cli: claude (not cli: omp)")
+}
 
 /// A project id is safe to build a path from only when it is exactly one
 /// plain path component.

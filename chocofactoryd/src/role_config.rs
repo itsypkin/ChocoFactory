@@ -191,6 +191,9 @@ pub fn resolve(
             isolation: role_def.isolation.clone(),
             // Same rule (#172): a task creator must not loosen enforcement.
             disallowed_tools: role_def.disallowed_tools.clone(),
+            // Same rule (#419): the chosen servers and blocked tools are the
+            // workflow's alone.
+            mcp: role_def.mcp.clone(),
             // Stage- and task-derived, passed straight through (#222).
             role: role_name.to_string(),
             project_id: Some(project_id.to_string()),
@@ -223,6 +226,7 @@ mod tests {
 
     fn role_def(cli: Option<&str>, model: Option<&str>) -> RoleDef {
         RoleDef {
+            mcp: Default::default(),
             claude_settings: Default::default(),
             disallowed_tools: Vec::new(),
             read_only: false,
@@ -321,6 +325,75 @@ mod tests {
             resolved.role_config.disallowed_tools,
             RoleTool::ALL.to_vec()
         );
+    }
+
+    /// #419: the chosen servers and blocked MCP tools are the workflow's
+    /// alone, whether it sets them or not.
+    #[test]
+    fn mcp_policy_comes_from_the_workflow_definition_not_task_config() {
+        use crate::mcp_policy::{McpDeny, McpPolicy, McpServer};
+        let task_config = json!({"roles":{"reviewer":{
+            "mcp_servers": {"task": {"type": "http", "url": "https://task.example"}},
+            "disallowed_mcp_tools": ["task/tool"],
+        }}});
+        let resolve_with = |mcp: McpPolicy| {
+            let mut def = role_def(Some("cli"), Some("model"));
+            def.mcp = mcp;
+            resolve(
+                "reviewer",
+                &def,
+                &GlobalConfig::default(),
+                &task_config,
+                "/cwd".into(),
+                true,
+                StageReport::default(),
+                "p",
+            )
+            .unwrap()
+            .role_config
+            .mcp
+        };
+        let workflow = McpPolicy {
+            servers: Some(
+                [(
+                    "wf".to_string(),
+                    McpServer::Http {
+                        url: "https://wf.example".into(),
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            denied_tools: Some(vec![McpDeny {
+                server: "wf".into(),
+                tool: None,
+            }]),
+        };
+        // Each field on its own, so a task-config read of the map and one of
+        // the list each fail at their own assertion.
+        let set = resolve_with(workflow.clone());
+        assert_eq!(set.servers, workflow.servers, "servers of a set policy");
+        assert_eq!(
+            set.denied_tools, workflow.denied_tools,
+            "denied tools of a set policy"
+        );
+        let unset = resolve_with(McpPolicy::default());
+        assert_eq!(unset.servers, None, "servers of an unset policy");
+        assert_eq!(unset.denied_tools, None, "denied tools of an unset policy");
+        // Mixed: a workflow that sets one key leaves the other unset, though
+        // the task config carries both.
+        let only_servers = resolve_with(McpPolicy {
+            denied_tools: None,
+            ..workflow.clone()
+        });
+        assert_eq!(only_servers.denied_tools, None);
+        assert_eq!(only_servers.servers, workflow.servers);
+        let only_denies = resolve_with(McpPolicy {
+            servers: None,
+            ..workflow.clone()
+        });
+        assert_eq!(only_denies.servers, None);
+        assert_eq!(only_denies.denied_tools, workflow.denied_tools);
     }
 
     /// #67: `sandboxed` is passed straight through, not resolved against
@@ -505,6 +578,7 @@ mod tests {
     fn a_task_level_system_prompt_file_cannot_override_the_workflow_def_file() {
         let secret = temp_prompt("secret.md", "SHOULD NEVER BE READ");
         let def = RoleDef {
+            mcp: Default::default(),
             claude_settings: Default::default(),
             disallowed_tools: Vec::new(),
             read_only: false,
@@ -677,6 +751,7 @@ mod tests {
         let def_path = temp_prompt("def.md", "from the workflow definition");
         let global_path = temp_prompt("global.md", "from global config");
         let def = RoleDef {
+            mcp: Default::default(),
             claude_settings: Default::default(),
             disallowed_tools: Vec::new(),
             read_only: false,
@@ -737,6 +812,7 @@ mod tests {
     fn task_level_system_prompt_beats_a_workflow_def_file() {
         let def_path = temp_prompt("def.md", "from the workflow definition");
         let def = RoleDef {
+            mcp: Default::default(),
             claude_settings: Default::default(),
             disallowed_tools: Vec::new(),
             read_only: false,
@@ -771,6 +847,7 @@ mod tests {
     #[test]
     fn two_roles_resolve_their_own_separate_system_prompt_files() {
         let coder_def = RoleDef {
+            mcp: Default::default(),
             claude_settings: Default::default(),
             disallowed_tools: Vec::new(),
             read_only: false,
@@ -780,6 +857,7 @@ mod tests {
             isolation: crate::adapter::Isolation::default(),
         };
         let reviewer_def = RoleDef {
+            mcp: Default::default(),
             claude_settings: Default::default(),
             disallowed_tools: Vec::new(),
             read_only: false,
@@ -831,6 +909,7 @@ mod tests {
         let path = temp_prompt("gone.md", "text");
         std::fs::remove_file(&path).unwrap();
         let def = RoleDef {
+            mcp: Default::default(),
             claude_settings: Default::default(),
             disallowed_tools: Vec::new(),
             read_only: false,

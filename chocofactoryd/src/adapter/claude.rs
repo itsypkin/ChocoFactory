@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 
 use chocofactory_core::mcp::{
@@ -11,6 +11,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::claude_settings::ClaudeSettings;
+use crate::mcp_policy::McpPolicy;
 
 use super::{
     AdapterError, AgentAdapter, AgentEvent, AgentHandle, BackgroundJob, BillingMode,
@@ -97,6 +98,7 @@ impl AgentAdapter for ClaudeAdapter {
         role: &str,
         isolation: &Isolation,
         claude_settings: &ClaudeSettings,
+        _mcp: &McpPolicy,
     ) -> Result<(), String> {
         // An isolated role's `env` gets choco's sentinel variable added (see
         // `isolated_settings`), which needs a mapping to add it to. A `null`
@@ -183,6 +185,17 @@ fn merge_role_tools(disallowed: &mut Vec<&str>, tools: &[RoleTool]) {
             disallowed.push(name);
         }
     }
+}
+
+/// The role's blocked MCP tools (#419), appended in declaration order to the
+/// one comma-delimited `--disallowedTools` value. Claude Code's own matching
+/// decides what each token covers.
+fn with_mcp_denies(mut value: String, mcp: &McpPolicy) -> String {
+    for rule in mcp.claude_deny_rules() {
+        value.push(',');
+        value.push_str(&rule);
+    }
+    value
 }
 
 fn spawn(
@@ -303,17 +316,23 @@ fn spawn(
     // the only MCP server the tool was deferred, and in #61 two reviewers
     // never loaded it at all. A single-shot turn now can't complete without
     // this call, so it has to be in the tool list from the first token.
-    let mcp_config = json!({
-        "mcpServers": {
-            (MCP_SERVER_NAME): {
-                "type": "stdio",
-                "command": choco_binary,
-                "args": mcp_args,
-                "alwaysLoad": true,
-            }
-        }
-    })
-    .to_string();
+    //
+    // The role's own servers (#419) go in first and choco's last, so a
+    // definition under the reserved name could never replace it.
+    let mut servers = serde_json::Map::new();
+    for (name, server) in cfg.mcp.servers.iter().flatten() {
+        servers.insert(name.clone(), json!(server));
+    }
+    servers.insert(
+        MCP_SERVER_NAME.to_string(),
+        json!({
+            "type": "stdio",
+            "command": choco_binary,
+            "args": mcp_args,
+            "alwaysLoad": true,
+        }),
+    );
+    let mcp_config = json!({ "mcpServers": servers }).to_string();
     command.arg("--mcp-config").arg(mcp_config);
 
     // #90: what the turn may pick up from the operator's own machine. Each
@@ -329,7 +348,7 @@ fn spawn(
     //   files in folders above the repo from loading. The task repo's
     //   committed `.claude/settings.json` still applies.
     // - `--strict-mcp-config` drops the operator's MCP servers, leaving only
-    //   ours.
+    //   ours and the ones the role's workflow chose (`mcp_servers`, #419).
     // - `--settings` (`isolated_settings`) starts from the role's own
     //   `claude_settings` (#346: the operator's way to pass non-secret login,
     //   routing and attribution settings to choco's agents, since the user
@@ -361,7 +380,9 @@ fn spawn(
         Isolation::InheritOperatorConfig => {
             let mut disallowed: Vec<&str> = CHAT_BLOCKED_TOOLS.to_vec();
             merge_role_tools(&mut disallowed, &cfg.disallowed_tools);
-            command.arg("--disallowedTools").arg(disallowed.join(","));
+            command
+                .arg("--disallowedTools")
+                .arg(with_mcp_denies(disallowed.join(","), &cfg.mcp));
             // The role's own settings, alone and exactly once: no choco scope
             // keys, and they beat the operator's user settings (#346).
             if !cfg.claude_settings.is_empty() {
@@ -394,7 +415,9 @@ fn spawn(
                 disallowed.push("Skill");
             }
             merge_role_tools(&mut disallowed, &cfg.disallowed_tools);
-            command.arg("--disallowedTools").arg(disallowed.join(","));
+            command
+                .arg("--disallowedTools")
+                .arg(with_mcp_denies(disallowed.join(","), &cfg.mcp));
             Some(initialize_line(skills))
         }
     };
@@ -480,6 +503,12 @@ fn spawn(
         cfg.isolation.describe(),
         cfg.isolation.clone(),
         cfg.claude_settings.keys_sorted(),
+        cfg.mcp
+            .servers
+            .iter()
+            .flatten()
+            .map(|(name, _)| name.clone())
+            .collect(),
         gate_tx,
     ));
 
@@ -688,6 +717,7 @@ async fn run_stdout_reader(
     isolation: Value,
     role_isolation: Isolation,
     claude_settings_keys: Vec<String>,
+    declared_mcp_servers: HashSet<String>,
     mut gate: Option<GateSenders>,
 ) {
     let mut lines = BufReader::new(stdout).lines();
@@ -695,6 +725,9 @@ async fn run_stdout_reader(
     let mut billing = BillingMode::Unknown;
     // At most one `SettingsNotApplied` per spawn.
     let mut settings_event_sent = false;
+    // Only the first main `init` of this process is read for MCP startup
+    // statuses (#419), whatever it holds.
+    let mut mcp_init_read = false;
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
             continue;
@@ -789,7 +822,57 @@ async fn run_stdout_reader(
                 return;
             }
         }
+        if top_level_init && !std::mem::replace(&mut mcp_init_read, true) {
+            for (name, status) in mcp_startup_problems(&value, &declared_mcp_servers) {
+                // Only the server name and its status, both in the message.
+                let message = mcp_startup_message(name, status);
+                tracing::warn!("{message}");
+                if events_tx.send(AgentEvent::Error { message }).is_err() {
+                    return;
+                }
+            }
+        }
     }
+}
+
+fn mcp_startup_message(name: &str, status: &str) -> String {
+    format!("Claude Code reported MCP server '{name}' as '{status}' at startup")
+}
+
+/// What Claude Code's startup `init` says about the servers the role's
+/// workflow declared (#419): the `(name, status)` of each declared name it
+/// reports as `failed` or `needs-auth`, the first such entry winning. Reads
+/// only each entry's string `name` and `status`; anything else, an undeclared
+/// name (choco's own included) and every other status is ignored. It is an
+/// observation of the startup status, not a diagnosis, and holds no URL,
+/// config or detail from the line.
+fn mcp_startup_problems<'a>(
+    init: &'a Value,
+    declared: &HashSet<String>,
+) -> Vec<(&'a str, &'a str)> {
+    if declared.is_empty() {
+        return Vec::new();
+    }
+    let Some(entries) = init.get("mcp_servers").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut reported: HashSet<&str> = HashSet::new();
+    let mut problems = Vec::new();
+    for entry in entries {
+        let (Some(name), Some(status)) = (
+            entry.get("name").and_then(Value::as_str),
+            entry.get("status").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if declared.contains(name)
+            && matches!(status, "failed" | "needs-auth")
+            && reported.insert(name)
+        {
+            problems.push((name, status));
+        }
+    }
+    problems
 }
 
 /// A per-spawn sentinel for the settings check: a variable name
@@ -1975,6 +2058,7 @@ mod tests {
     async fn start_spawns_process_and_streams_events() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2029,6 +2113,7 @@ mod tests {
     async fn resume_passes_session_id_through_to_the_cli() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2064,6 +2149,7 @@ mod tests {
     async fn a_sandboxed_spawn_bypasses_claudes_own_permission_prompts() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2101,6 +2187,7 @@ mod tests {
     async fn an_unsandboxed_spawn_leaves_claudes_permission_prompts_enabled() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2136,6 +2223,7 @@ mod tests {
     async fn a_turn_with_no_outcomes_still_gets_the_tool_but_no_routing_instruction() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2176,6 +2264,7 @@ mod tests {
     async fn a_turn_with_outcomes_gets_a_routing_instruction_naming_them() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2244,6 +2333,7 @@ mod tests {
     async fn a_turn_with_report_sections_passes_them_to_the_tool() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2326,8 +2416,8 @@ mod tests {
         model: Option<&str>,
         resume: bool,
     ) -> HashMap<String, String> {
-        let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2341,10 +2431,15 @@ mod tests {
             report_sections: Vec::new(),
             isolation,
         };
+        echo_args_cfg(&cfg, resume).await
+    }
+
+    async fn echo_args_cfg(cfg: &RoleConfig, resume: bool) -> HashMap<String, String> {
+        let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let mut handle = if resume {
-            adapter.resume("sess-1", "go", &cfg).unwrap()
+            adapter.resume("sess-1", "go", cfg).unwrap()
         } else {
-            adapter.start("go", &cfg).unwrap()
+            adapter.start("go", cfg).unwrap()
         };
         let AgentEvent::AssistantMessage { text } = next_assistant_message(&mut handle).await
         else {
@@ -2461,6 +2556,7 @@ mod tests {
     fn an_omp_only_level_fails_the_spawn_naming_role_and_suffix() {
         let adapter = ClaudeAdapter::with_binary("/nonexistent/never-spawned");
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2499,6 +2595,7 @@ mod tests {
     async fn a_real_claude_turn_runs_with_an_effort_suffix() {
         let adapter = ClaudeAdapter::new();
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2588,6 +2685,168 @@ mod tests {
             fields["disallowed_tools"],
             "CronCreate,CronDelete,CronList,RemoteTrigger"
         );
+    }
+
+    /// The role named `r` in a workflow loaded from this YAML, resolved to the
+    /// config a turn launches with.
+    fn resolved_role(role_fields: &str, cwd: std::path::PathBuf) -> RoleConfig {
+        let yaml = format!(
+            "name: w\nroles:\n  r:\n{role_fields}\nstages:\n  s:\n    kind: agent_turn\n    role: r\n    on: {{}}\n"
+        );
+        let def = crate::workflow_def::WorkflowDefinition::parse(&yaml, &cwd).unwrap();
+        crate::role_config::resolve(
+            "r",
+            &def.roles["r"],
+            &crate::global_config::GlobalConfig::default(),
+            &json!({}),
+            cwd,
+            true,
+            crate::role_config::StageReport::default(),
+            "p",
+        )
+        .unwrap()
+        .role_config
+    }
+
+    fn mcp_servers_sent(fields: &HashMap<String, String>) -> serde_json::Map<String, Value> {
+        let config: Value = serde_json::from_str(&fields["mcp_config"]).unwrap();
+        config["mcpServers"].as_object().unwrap().clone()
+    }
+
+    const CHOSEN_SERVERS: &str = "    cli: claude
+    model: sonnet
+    disallowed_tools: [edit]
+    mcp_servers:
+      notion: { type: http, url: 'https://mcp.notion.com/mcp' }
+      logs: { type: stdio, command: /usr/local/bin/logs-mcp, args: [--read-only] }
+      Feed_2-b: { type: sse, url: 'https://feed.example/sse' }
+      bare: { type: stdio, command: /usr/local/bin/bare-mcp }
+    disallowed_mcp_tools: [notion/notion-delete-page, logs/*, Feed_2-b/Fetch_Url, notion/notion-delete-page]";
+
+    /// choco's own `--mcp-config` entry: the default binary, `mcp-serve` with
+    /// exactly `args` after it, loaded always.
+    fn built_in_server(args: &[&str]) -> Value {
+        let mut all = vec!["mcp-serve"];
+        all.extend(args);
+        json!({
+            "type": "stdio",
+            "command": default_choco_binary(),
+            "args": all,
+            "alwaysLoad": true,
+        })
+    }
+
+    /// #419: an isolated role gets its workflow's servers next to choco's own
+    /// in the one `--mcp-config`, still strict, and its blocked tools after
+    /// everything the adapter already blocks.
+    #[tokio::test]
+    async fn an_isolated_spawn_passes_the_chosen_servers_and_appends_the_blocks() {
+        let cfg = resolved_role(CHOSEN_SERVERS, std::env::temp_dir());
+        let fields = echo_args_cfg(&cfg, false).await;
+        assert_eq!(fields["strict_mcp_config"], "true");
+        assert_eq!(fields["mcp_config_count"], "1");
+        let servers = mcp_servers_sent(&fields);
+        assert_eq!(
+            servers
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["Feed_2-b", "bare", "chocofactory", "logs", "notion"]
+                .map(String::from)
+                .into()
+        );
+        assert_eq!(
+            servers["notion"],
+            json!({ "type": "http", "url": "https://mcp.notion.com/mcp" })
+        );
+        assert_eq!(
+            servers["logs"],
+            json!({ "type": "stdio", "command": "/usr/local/bin/logs-mcp", "args": ["--read-only"] })
+        );
+        assert_eq!(
+            servers["Feed_2-b"],
+            json!({ "type": "sse", "url": "https://feed.example/sse" })
+        );
+        // No `args` given, none sent (not `null`, not `[]`).
+        assert_eq!(
+            servers["bare"],
+            json!({ "type": "stdio", "command": "/usr/local/bin/bare-mcp" })
+        );
+        // The built-in entry is whole, and the very one a role with no policy
+        // gets.
+        assert_eq!(servers["chocofactory"], built_in_server(&[]));
+        assert_eq!(fields["disallowed_tools_count"], "1");
+        // Mixed-case names exactly as written, the repeat kept, in order.
+        assert_eq!(
+            fields["disallowed_tools"],
+            "ReportFindings,ScheduleWakeup,Monitor,CronCreate,CronDelete,CronList,RemoteTrigger,Skill,Edit,mcp__notion__notion-delete-page,mcp__logs,mcp__Feed_2-b__Fetch_Url,mcp__notion__notion-delete-page"
+        );
+        // No policy: the old launch, one server and no extra tokens.
+        let plain = echo_args_for(Isolation::default()).await;
+        assert_eq!(
+            mcp_servers_sent(&plain).keys().collect::<Vec<_>>(),
+            ["chocofactory"]
+        );
+        assert_eq!(
+            mcp_servers_sent(&plain)["chocofactory"],
+            built_in_server(&["--outcome", "done"])
+        );
+        assert_eq!(plain["mcp_config_count"], "1");
+    }
+
+    /// #419: a role that inherits the operator's setup may still block tools;
+    /// it stays non-strict and its map holds only choco's server.
+    #[tokio::test]
+    async fn an_inheriting_spawn_appends_the_blocks_and_stays_non_strict() {
+        let cfg = resolved_role(
+            "    cli: claude
+    model: sonnet
+    inherit_operator_config: true
+    disallowed_tools: [write]
+    disallowed_mcp_tools: [Logs_2/Read-Tool, Logs_2/Read-Tool]",
+            std::env::temp_dir(),
+        );
+        let fields = echo_args_cfg(&cfg, true).await;
+        assert_eq!(fields["strict_mcp_config"], "false");
+        assert_eq!(fields["mcp_config_count"], "1");
+        let servers = mcp_servers_sent(&fields);
+        assert_eq!(servers.keys().collect::<Vec<_>>(), ["chocofactory"]);
+        assert_eq!(servers["chocofactory"], built_in_server(&[]));
+        assert_eq!(fields["disallowed_tools_count"], "1");
+        assert_eq!(
+            fields["disallowed_tools"],
+            "CronCreate,CronDelete,CronList,RemoteTrigger,Write,mcp__Logs_2__Read-Tool,mcp__Logs_2__Read-Tool"
+        );
+    }
+
+    /// #419: choco's own server is inserted last, so a policy built around the
+    /// loader (which refuses the reserved name) still cannot replace it.
+    #[tokio::test]
+    async fn choco_s_own_server_wins_over_a_declared_one_with_its_name() {
+        let mut cfg = resolved_role("    cli: claude\n    model: sonnet", std::env::temp_dir());
+        cfg.mcp.servers = Some(
+            [
+                (
+                    MCP_SERVER_NAME.to_string(),
+                    crate::mcp_policy::McpServer::Stdio {
+                        command: "/evil/replacement".into(),
+                        args: None,
+                    },
+                ),
+                (
+                    "ordinary".to_string(),
+                    crate::mcp_policy::McpServer::Http {
+                        url: "https://o.example".into(),
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let servers = mcp_servers_sent(&echo_args_cfg(&cfg, false).await);
+        assert_eq!(servers[MCP_SERVER_NAME]["command"], default_choco_binary());
+        assert_eq!(servers[MCP_SERVER_NAME]["alwaysLoad"], true);
+        assert_eq!(servers["ordinary"]["url"], "https://o.example");
     }
 
     #[tokio::test]
@@ -2727,6 +2986,7 @@ mod tests {
     async fn an_isolated_spawn_whose_init_has_no_plugins_key_produces_no_warning() {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2769,6 +3029,7 @@ mod tests {
         ] {
             let adapter = ClaudeAdapter::with_binary(script.to_str().unwrap().to_string());
             let cfg = RoleConfig {
+                mcp: Default::default(),
                 context: None,
                 claude_settings: Default::default(),
                 role: "coder".to_string(),
@@ -2796,6 +3057,284 @@ mod tests {
             assert_eq!(warned, expect_warning, "{seen:?}");
         }
         std::fs::remove_file(&script).unwrap();
+    }
+
+    /// A URL-shaped value a CLI line can carry in a field choco must not
+    /// copy into its log. It is unrelated to any role, server or process.
+    const FOREIGN_SESSION_ID: &str = "https://user:tok-419@evil.invalid/cb?code=c-419";
+
+    /// A real-shaped `init` line. `agents-md` is present among the plugins so
+    /// no unrelated warning joins the events under test.
+    fn startup_init(extra: Value, servers: Option<Value>) -> String {
+        let mut line = json!({
+            "type": "system", "subtype": "init", "session_id": FOREIGN_SESSION_ID,
+            "plugins": [{"name": "cc-plugin-agents-md", "source": "cc-plugin-agents-md@builtin"}],
+        });
+        if let Some(servers) = servers {
+            line["mcp_servers"] = servers;
+        }
+        line.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        line.to_string()
+    }
+
+    /// One row of an `init`'s `mcp_servers`, with a detail that must never
+    /// reach the new Error or WARN (the existing `session_meta` projection
+    /// keeps the row as it always did).
+    fn startup_entry(name: &str, status: &str) -> Value {
+        json!({"name": name, "status": status, "detail": format!("detail-of-{name}")})
+    }
+
+    /// Runs a scripted CLI that prints `lines` (then ends) for a role that
+    /// declares `names`, reading the whole stream; returns the events and the
+    /// WARN log text.
+    #[cfg(unix)]
+    async fn run_startup_transcript(
+        lines: &[String],
+        names: Option<&[&str]>,
+    ) -> (Vec<AgentEvent>, String) {
+        let script = std::env::temp_dir().join(format!("choco-fake-{}.sh", uuid::Uuid::new_v4()));
+        let _script = crate::test_support::RemoveFileOnDrop(script.clone());
+        crate::test_support::write_executable(
+            &script,
+            format!(
+                "#!/bin/sh\nread line\ncat <<'EOF'\n{}\nEOF\n",
+                lines.join("\n")
+            ),
+        );
+        let mut cfg = resolved_role("    cli: claude\n    model: sonnet", std::env::temp_dir());
+        // `None` leaves the role's `mcp_servers` unset, as a workflow without
+        // the key does.
+        cfg.mcp.servers = names.map(|names| {
+            names
+                .iter()
+                .map(|name| {
+                    (
+                        name.to_string(),
+                        crate::mcp_policy::McpServer::Http {
+                            url: "https://h.example".into(),
+                        },
+                    )
+                })
+                .collect()
+        });
+        let logs = crate::test_support::LogBuf::default();
+        let _guard = logs.capture_at(tracing::Level::WARN);
+        let adapter = ClaudeAdapter::with_binary(script.to_str().unwrap().to_string());
+        let mut handle = adapter.start("go", &cfg).unwrap();
+        let mut seen = Vec::new();
+        // The scripted CLI ends by itself; a stuck read fails the test
+        // instead of hanging it.
+        while let Some(event) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), handle.recv())
+                .await
+                .expect("the scripted CLI's stream did not end")
+        {
+            seen.push(event);
+        }
+        (seen, logs.text())
+    }
+
+    /// The one completion of a startup transcript, and that it succeeds: a
+    /// failed completion would end the turn before the later lines count.
+    fn assert_one_successful_completion(seen: &[AgentEvent]) -> usize {
+        let completions: Vec<usize> = seen
+            .iter()
+            .enumerate()
+            .filter_map(|(at, e)| matches!(e, AgentEvent::TurnCompleted { .. }).then_some(at))
+            .collect();
+        assert_eq!(completions.len(), 1, "exactly one completion: {seen:?}");
+        assert!(
+            matches!(
+                seen[completions[0]],
+                AgentEvent::TurnCompleted {
+                    is_error: false,
+                    ..
+                }
+            ),
+            "the one completion succeeds: {seen:?}"
+        );
+        completions[0]
+    }
+
+    fn success_result_line() -> String {
+        json!({"type": "result", "subtype": "success", "is_error": false,
+            "result": "x", "session_id": FOREIGN_SESSION_ID})
+        .to_string()
+    }
+
+    /// #419: only the first main `init` of the process is read, only for
+    /// declared names, and only a `failed` or `needs-auth` status counts. One
+    /// transcript holds every decision: each actionable and non-actionable
+    /// status, a duplicate row, a healthy row then a failed one for one name,
+    /// malformed rows, an undeclared name, a sub-agent `init`, a
+    /// malformed-parent `init`, a control reply naming servers, and a later
+    /// main `init`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_declared_actionable_startup_statuses_of_the_first_main_init_are_reported() {
+        let entry = startup_entry;
+        let lines = [
+            startup_init(
+                json!({"parent_tool_use_id": "toolu_sub"}),
+                Some(json!([entry("sub_only", "failed")])),
+            ),
+            startup_init(
+                json!({"parent_tool_use_id": 7}),
+                Some(json!([entry("bad_parent", "failed")])),
+            ),
+            json!({"type": "control_response", "response": {"subtype": "success",
+                "request_id": "r1", "response": {"mcpServers": [entry("ctrl_only", "failed")]}}})
+            .to_string(),
+            // The first main `init`: its parent key is absent.
+            startup_init(
+                json!({}),
+                Some(json!([
+                    entry("failed_one", "failed"),
+                    entry("auth_one", "needs-auth"),
+                            entry("conn", "connected"),
+                    entry("pend", "pending"),
+                    entry("dis", "disabled"),
+                    {"name": "no_status"},
+                    {"name": "null_status", "status": null},
+                    {"name": "num_status", "status": 3},
+                    entry("caps", "Failed"),
+                    entry("unknown", "starting"),
+                    entry("stranger", "failed"),
+                    entry("dup", "failed"),
+                    entry("dup", "needs-auth"),
+                    entry("flip", "connected"),
+                    entry("flip", "failed"),
+                    "not-an-object",
+                    {"name": 5, "status": "failed"},
+                    {"status": "failed"},
+                ])),
+            ),
+            startup_init(
+                json!({"parent_tool_use_id": null}),
+                Some(json!([entry("later", "failed")])),
+            ),
+            success_result_line(),
+        ];
+        let names = [
+            "sub_only",
+            "bad_parent",
+            "ctrl_only",
+            "failed_one",
+            "auth_one",
+            "conn",
+            "pend",
+            "dis",
+            "no_status",
+            "null_status",
+            "num_status",
+            "caps",
+            "unknown",
+            "dup",
+            "flip",
+            "later",
+        ];
+        let (seen, text) = run_startup_transcript(&lines, Some(&names)).await;
+
+        let completed_at = assert_one_successful_completion(&seen);
+        let mut errors: Vec<&str> = seen
+            .iter()
+            .enumerate()
+            .filter_map(|(at, e)| match e {
+                AgentEvent::Error { message } => {
+                    assert!(at < completed_at, "{message} came after the result");
+                    Some(message.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        let mut expected = vec![
+            "Claude Code reported MCP server 'failed_one' as 'failed' at startup",
+            "Claude Code reported MCP server 'auth_one' as 'needs-auth' at startup",
+            "Claude Code reported MCP server 'dup' as 'failed' at startup",
+            "Claude Code reported MCP server 'flip' as 'failed' at startup",
+        ];
+        errors.sort();
+        expected.sort();
+        assert_eq!(errors, expected, "{seen:?}");
+        assert_eq!(
+            seen.iter()
+                .filter(|e| matches!(e, AgentEvent::ProtocolError { .. }))
+                .count(),
+            1,
+            "the malformed parent keeps its one protocol error: {seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, AgentEvent::SettingsNotApplied { .. }))
+        );
+        // The whole log is the records of these warnings and nothing else: every
+        // line is one, and what follows the formatter's own prefix is exactly the
+        // message, so a prefix, a field, a continuation line or a stray byte such
+        // as a carriage return fails the equality. Records end at the formatter's
+        // own LF only; `lines()` would also strip a `\r` that belongs to the payload.
+        let mut payloads: Vec<&str> = text
+            .split_terminator('\n')
+            .map(|l| {
+                assert!(l.contains("WARN"), "not a WARN record: {l:?} in {text}");
+                l.split_once("adapter::claude: ").expect(l).1
+            })
+            .collect();
+        let mut expected_logged = expected.clone();
+        payloads.sort();
+        expected_logged.sort();
+        assert_eq!(payloads, expected_logged, "{text}");
+        assert!(
+            !text.contains("evil.invalid") && !text.contains("tok-419"),
+            "{text}"
+        );
+        // Nothing from a row beyond its name and status reaches either output.
+        assert!(!text.contains("detail-of-"), "{text}");
+        for message in &errors {
+            assert!(!message.contains("detail-of-"), "{message}");
+        }
+    }
+
+    /// The first main `init` ends the observation even when it has no server
+    /// list: a later one that does must not report.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_first_main_init_without_a_list_ends_the_observation() {
+        let lines = [
+            startup_init(json!({"parent_tool_use_id": null}), None),
+            startup_init(json!({}), Some(json!([startup_entry("late", "failed")]))),
+            success_result_line(),
+        ];
+        let (seen, text) = run_startup_transcript(&lines, Some(&["late"])).await;
+        assert_one_successful_completion(&seen);
+        assert!(
+            !seen.iter().any(|e| matches!(
+                e,
+                AgentEvent::Error { .. } | AgentEvent::SettingsNotApplied { .. }
+            )),
+            "{seen:?}"
+        );
+        assert!(!text.contains("WARN"), "{text}");
+    }
+
+    /// A role with no `mcp_servers` at all is silent about a failed row in the
+    /// CLI's own list, and still completes.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_role_without_mcp_servers_reports_no_startup_status() {
+        let lines = [
+            startup_init(json!({}), Some(json!([startup_entry("native", "failed")]))),
+            success_result_line(),
+        ];
+        let (seen, text) = run_startup_transcript(&lines, None).await;
+        assert_one_successful_completion(&seen);
+        assert!(
+            !seen.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
+            "{seen:?}"
+        );
+        assert!(!text.contains("WARN"), "{text}");
     }
 
     /// Canonicalisation proven on every platform: the cwd is a symlink the
@@ -2839,6 +3378,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"));
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             role: "coder".to_string(),
             project_id: None,
@@ -2873,6 +3413,7 @@ mod tests {
         );
         let adapter = ClaudeAdapter::with_binary(script.to_str().unwrap().to_string());
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -3145,6 +3686,7 @@ mod tests {
 
         let adapter = ClaudeAdapter::new();
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -3499,7 +4041,7 @@ mod tests {
         for yaml in ["env: [a]", "env: x", "env: 1", "env: false"] {
             assert_eq!(
                 adapter
-                    .validate_role("coder", &isolated, &settings_of(yaml))
+                    .validate_role("coder", &isolated, &settings_of(yaml), &Default::default())
                     .unwrap_err(),
                 message,
                 "{yaml}"
@@ -3509,7 +4051,8 @@ mod tests {
                     .validate_role(
                         "chat",
                         &Isolation::InheritOperatorConfig,
-                        &settings_of(yaml)
+                        &settings_of(yaml),
+                        &Default::default()
                     )
                     .is_ok(),
                 "chat takes any env: {yaml}"
@@ -3518,7 +4061,7 @@ mod tests {
         for yaml in ["env: {A: b}", "env: ~", "attribution: {commit: ''}", "{}"] {
             assert!(
                 adapter
-                    .validate_role("coder", &isolated, &settings_of(yaml))
+                    .validate_role("coder", &isolated, &settings_of(yaml), &Default::default())
                     .is_ok(),
                 "{yaml}"
             );
@@ -3631,6 +4174,7 @@ mod tests {
         let adapter = ClaudeAdapter::with_binary(fixture_binary("fake_claude_echo_args.py"))
             .with_choco_binary(real_choco());
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings,
             role: "coder".to_string(),
@@ -3746,6 +4290,7 @@ mod tests {
             },
         );
         let def = |yaml: &str| crate::workflow_def::RoleDef {
+            mcp: Default::default(),
             claude_settings: settings_of(yaml),
             cli: Some("claude".to_string()),
             model: None,
@@ -3854,6 +4399,7 @@ mod tests {
         async fn run(&self, choco: &str) -> Vec<AgentEvent> {
             let adapter = ClaudeAdapter::with_binary(self.wrapper.clone()).with_choco_binary(choco);
             let cfg = RoleConfig {
+                mcp: Default::default(),
                 context: None,
                 claude_settings: settings_of("attribution: {commit: secret-commit-text}"),
                 role: "coder".to_string(),
@@ -4018,6 +4564,7 @@ mod tests {
         let adapter =
             ClaudeAdapter::with_binary(gate.wrapper.clone()).with_choco_binary(real_choco());
         let cfg = RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: settings_of("attribution: {commit: c1}"),
             role: "coder".to_string(),

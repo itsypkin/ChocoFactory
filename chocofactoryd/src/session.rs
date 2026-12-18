@@ -640,7 +640,12 @@ impl SessionManager {
             .map_err(SessionError::UnknownCli)?
             .clone();
         adapter
-            .validate_role(&session_row.role, &cfg.isolation, &cfg.claude_settings)
+            .validate_role(
+                &session_row.role,
+                &cfg.isolation,
+                &cfg.claude_settings,
+                &cfg.mcp,
+            )
             .map_err(SessionError::RoleRejected)?;
         if let Some(model) = &cfg.model {
             adapter
@@ -3047,6 +3052,7 @@ mod tests {
 
     fn role_config() -> RoleConfig {
         RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -7401,6 +7407,123 @@ mod tests {
             .unwrap();
         assert_eq!(claude.calls().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real omp adapter's validation; every launch goes to a recording
+    /// fake, so a launch that should not happen is recorded and never touches
+    /// the filesystem.
+    struct ValidatingOmp {
+        validator: crate::adapter::OmpAdapter,
+        launches: Arc<crate::recording_adapter::RecordingAdapter>,
+    }
+
+    impl AgentAdapter for ValidatingOmp {
+        fn name(&self) -> &'static str {
+            "omp"
+        }
+        fn validate_role(
+            &self,
+            role: &str,
+            isolation: &crate::adapter::Isolation,
+            claude_settings: &crate::claude_settings::ClaudeSettings,
+            mcp: &crate::mcp_policy::McpPolicy,
+        ) -> Result<(), String> {
+            self.validator
+                .validate_role(role, isolation, claude_settings, mcp)
+        }
+        fn start(
+            &self,
+            prompt: &str,
+            cfg: &RoleConfig,
+        ) -> Result<crate::adapter::AgentHandle, crate::adapter::AdapterError> {
+            self.launches.start(prompt, cfg)
+        }
+        fn resume(
+            &self,
+            session_id: &str,
+            prompt: &str,
+            cfg: &RoleConfig,
+        ) -> Result<crate::adapter::AgentHandle, crate::adapter::AdapterError> {
+            self.launches.resume(session_id, prompt, cfg)
+        }
+    }
+
+    /// #419: a chat whose recorded CLI is omp, resumed with a role config that
+    /// sets an MCP policy (even an empty one), is refused with the recorded
+    /// role and the key before anything is reserved or launched. After each
+    /// refusal the same manager holds no slot for the session, the row is
+    /// idle and nothing was launched; the next relay on that manager, without
+    /// the policy, resumes (`Ok`, one recorded resume of the recorded id).
+    #[tokio::test]
+    async fn chat_resume_on_omp_refuses_an_mcp_policy_before_reserving_or_spawning() {
+        let pool = connect_in_memory().await.unwrap();
+        let launches = recording("omp");
+        let manager = SessionManager::new(
+            pool.clone(),
+            Registry::new(vec![
+                recording("claude"),
+                Arc::new(ValidatingOmp {
+                    validator: crate::adapter::OmpAdapter::with_binary(
+                        "/nonexistent/choco-omp",
+                        PathBuf::from("/nonexistent/choco-omp-state"),
+                    ),
+                    launches: launches.clone(),
+                }),
+            ]),
+            chrono::Duration::hours(1),
+            Arc::new(Notify::new()),
+        );
+        let session_id = idle_chat_session_on(&pool, "omp").await;
+        for (policy, key) in [
+            (
+                crate::mcp_policy::McpPolicy {
+                    servers: Some(Default::default()),
+                    denied_tools: None,
+                },
+                "mcp_servers",
+            ),
+            (
+                crate::mcp_policy::McpPolicy {
+                    servers: None,
+                    denied_tools: Some(Vec::new()),
+                },
+                "disallowed_mcp_tools",
+            ),
+        ] {
+            let cfg = RoleConfig {
+                context: None,
+                mcp: policy,
+                ..role_config()
+            };
+            let err = manager
+                .send_message(&session_id, "hi", &cfg)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, SessionError::RoleRejected(_)), "{err:?}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "role 'chat' sets '{key}', which is only supported for cli: claude (not cli: omp)"
+                )
+            );
+            let row = sessions::get(&pool, &session_id).await.unwrap().unwrap();
+            assert_eq!(row.status, SessionStatus::Idle);
+            assert!(
+                !manager.sessions.lock().await.contains_key(&session_id),
+                "a refused relay for '{key}' left a slot"
+            );
+            assert!(launches.calls().is_empty(), "'{key}' launched omp");
+        }
+        manager
+            .send_message(&session_id, "hi", &role_config())
+            .await
+            .unwrap();
+        assert_eq!(
+            launches.calls(),
+            vec![crate::recording_adapter::RecordedCall::Resume {
+                adapter_session_id: "S9".to_string()
+            }]
+        );
     }
 
     /// What one `turn_usage` row holds, as the scripted fixtures report it.

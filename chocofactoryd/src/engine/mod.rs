@@ -644,7 +644,7 @@ pub(crate) fn load_workflow_file(
             registry
                 .lookup(Some(name), cli)
                 .map_err(WorkflowDefError::UnknownCli)?
-                .validate_role(name, &role.isolation, &role.claude_settings)
+                .validate_role(name, &role.isolation, &role.claude_settings, &role.mcp)
                 .map_err(WorkflowDefError::RoleRejected)?;
             if let Some(model) = &role.model {
                 registry

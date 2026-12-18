@@ -10,6 +10,7 @@ use chocofactory_core::context_tool::ContextBinding;
 use chocofactory_core::models::EventType;
 
 use crate::claude_settings::ClaudeSettings;
+use crate::mcp_policy::McpPolicy;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -74,6 +75,10 @@ pub struct RoleConfig {
     /// The claude adapter passes them in `--settings`; the omp adapter
     /// refuses a non-empty one.
     pub claude_settings: ClaudeSettings,
+    /// The role's chosen MCP servers and blocked MCP tools (#419), from the
+    /// workflow definition only — never task or global config. Claude only:
+    /// the omp adapter refuses a role that sets either.
+    pub mcp: McpPolicy,
     /// What this launch fixes for the `get_context` tool (#369): the task,
     /// the session, the point in history it may read back from and the
     /// daemon's actual address. `None` means no complete binding — the tool
@@ -130,7 +135,7 @@ pub enum Isolation {
     /// operator is the one talking to the agent.
     InheritOperatorConfig,
     /// Only the task repo's own settings and `CLAUDE.md`, only the daemon's
-    /// MCP server, no `ReportFindings`, and no memory unless `memory`.
+    /// MCP server and the ones the role's workflow chose, no `ReportFindings`, and no memory unless `memory`.
     Isolated {
         /// The skills this turn may invoke. Empty means none: the `Skill`
         /// tool itself is removed.
@@ -613,6 +618,7 @@ pub trait AgentAdapter: Send + Sync {
         _role: &str,
         _isolation: &Isolation,
         _claude_settings: &ClaudeSettings,
+        _mcp: &McpPolicy,
     ) -> Result<(), String> {
         Ok(())
     }
@@ -774,7 +780,7 @@ pub fn check_task_config_roles(
         let Ok(adapter) = registry.lookup(Some(name), &cli) else {
             continue;
         };
-        adapter.validate_role(name, &role.isolation, &claude_settings)?;
+        adapter.validate_role(name, &role.isolation, &claude_settings, &role.mcp)?;
         if let Ok(model) = crate::role_config::resolve_model(name, role, global, task_config) {
             adapter.validate_model(name, &model)?;
         }

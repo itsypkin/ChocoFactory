@@ -272,6 +272,16 @@ impl Drop for KillPidFileOnDrop {
     }
 }
 
+/// Removes the file at the path when dropped, so a test that fails or panics
+/// before its cleanup line leaves nothing behind.
+pub(crate) struct RemoveFileOnDrop(pub(crate) std::path::PathBuf);
+
+impl Drop for RemoveFileOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Captures what the code under test logs on this thread, for as long as
 /// the guard [`LogBuf::capture`] returns lives. Every test that asserts on a
 /// log line captures it through here.

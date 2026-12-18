@@ -89,6 +89,7 @@ impl Env {
 
     fn cfg(&self) -> RoleConfig {
         RoleConfig {
+            mcp: Default::default(),
             context: None,
             claude_settings: Default::default(),
             role: "coder".to_string(),
@@ -2113,23 +2114,38 @@ fn validate_role_accepts_memory_and_rejects_pattern_skill_names() {
     };
     assert!(
         adapter
-            .validate_role("coder", &isolated(&["plain-skill"], false), &none)
+            .validate_role(
+                "coder",
+                &isolated(&["plain-skill"], false),
+                &none,
+                &Default::default()
+            )
             .is_ok()
     );
     assert!(
         adapter
-            .validate_role("chat", &Isolation::InheritOperatorConfig, &none)
+            .validate_role(
+                "chat",
+                &Isolation::InheritOperatorConfig,
+                &none,
+                &Default::default()
+            )
             .is_ok()
     );
     assert!(
         adapter
-            .validate_role("coder", &isolated(&[], true), &none)
+            .validate_role("coder", &isolated(&[], true), &none, &Default::default())
             .is_ok()
     );
     for bad in ["a,b", "a*", "a?", "[a]", "a{b}", "a}"] {
         assert_eq!(
             adapter
-                .validate_role("coder", &isolated(&[bad], false), &none)
+                .validate_role(
+                    "coder",
+                    &isolated(&[bad], false),
+                    &none,
+                    &Default::default()
+                )
                 .unwrap_err(),
             format!(
                 "role 'coder' lists skill '{bad}', which omp would read as a pattern; skill \
@@ -2151,7 +2167,8 @@ fn the_default_validate_role_accepts_everything() {
                     skills: vec![],
                     memory: true
                 },
-                &crate::claude_settings::ClaudeSettings::default()
+                &crate::claude_settings::ClaudeSettings::default(),
+                &Default::default()
             )
             .is_ok()
     );
@@ -2176,7 +2193,7 @@ fn omp_refuses_a_role_with_claude_settings_whatever_its_isolation() {
     ] {
         assert_eq!(
             adapter
-                .validate_role("coder", &isolation, &settings)
+                .validate_role("coder", &isolation, &settings, &Default::default())
                 .unwrap_err(),
             expected
         );
@@ -2911,6 +2928,7 @@ fn dump_probe_spawn() {
     let out = std::env::var("CHOCO_PROBE_OUT").unwrap();
     let state = PathBuf::from(&out).with_extension("state");
     let mut cfg = RoleConfig {
+        mcp: Default::default(),
         context: None,
         claude_settings: Default::default(),
         role: "coder".to_string(),
