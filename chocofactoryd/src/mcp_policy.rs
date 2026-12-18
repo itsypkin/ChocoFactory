@@ -3,8 +3,9 @@
 //!
 //! The shape of a server is plain serde: a tagged enum with
 //! `deny_unknown_fields`, so a member a transport doesn't take (`env` and
-//! `headers` included) is refused by serde's own error naming it. This module
-//! adds only the reserved name and the spelling of a blocked tool.
+//! `headers` included) is refused by serde, whose error may name it. This module
+//! adds only the spelling of a server name, the reserved name and the
+//! spelling of a blocked tool.
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,7 @@ pub struct McpPolicy {
 }
 
 /// One declared server, serialized as its `--mcp-config` entry. There is no
-/// member for a credential (`env`, `headers` are not members of any type, so the load fails),
+/// member for a credential (`env` and `headers` are members of no type, so a definition with either fails to load),
 /// but a URL or an argument is stored as written, so a secret put there would
 /// be too: the docs say never to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -74,13 +75,20 @@ impl McpPolicy {
             .collect()
     }
 
-    /// Checks what serde can't: choco's own server name is reserved, and each
-    /// blocked tool is plain `server/tool` or `server/*`. The error never
-    /// quotes a blocked entry.
+    /// Checks what serde can't: a server name is plain, choco's own server
+    /// name is reserved, and each blocked tool is plain `server/tool` or
+    /// `server/*`. The server-name errors never quote the name.
     pub fn new(
         servers: Option<IndexMap<String, McpServer>>,
         denied: Option<Vec<String>>,
     ) -> Result<Self, String> {
+        if servers.iter().flatten().any(|(name, _)| !plain(name)) {
+            return Err(
+                "'mcp_servers' has a server name that is not nonempty ASCII letters, digits, \
+                 '_' and '-'"
+                    .to_string(),
+            );
+        }
         if servers
             .iter()
             .flatten()
@@ -115,15 +123,17 @@ impl McpPolicy {
     }
 }
 
+/// A server or tool name: nonempty ASCII letters, digits, `_` and `-`.
+fn plain(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// `server/tool` or `server/*`: exactly one `/`, plain names, `*` only as
 /// the whole tool part.
 fn parse_deny(text: &str) -> Option<McpDeny> {
-    let plain = |name: &str| {
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    };
     let (server, tool) = text.split_once('/')?;
     if !plain(server) {
         return None;

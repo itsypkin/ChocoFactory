@@ -825,13 +825,8 @@ async fn run_stdout_reader(
         if top_level_init && !std::mem::replace(&mut mcp_init_read, true) {
             for (name, status) in mcp_startup_problems(&value, &declared_mcp_servers) {
                 // Only the server name and its status, both in the message.
-                // The log gets the name with control characters escaped, so
-                // one startup record stays one line; the event keeps it exact.
-                tracing::warn!(
-                    "{}",
-                    mcp_startup_message(&name.escape_debug().to_string(), status)
-                );
                 let message = mcp_startup_message(name, status);
+                tracing::warn!("{message}");
                 if events_tx.send(AgentEvent::Error { message }).is_err() {
                     return;
                 }
@@ -3095,7 +3090,10 @@ mod tests {
     /// declares `names`, reading the whole stream; returns the events and the
     /// WARN log text.
     #[cfg(unix)]
-    async fn run_startup_transcript(lines: &[String], names: &[&str]) -> (Vec<AgentEvent>, String) {
+    async fn run_startup_transcript(
+        lines: &[String],
+        names: Option<&[&str]>,
+    ) -> (Vec<AgentEvent>, String) {
         let script = std::env::temp_dir().join(format!("choco-fake-{}.sh", uuid::Uuid::new_v4()));
         let _script = crate::test_support::RemoveFileOnDrop(script.clone());
         crate::test_support::write_executable(
@@ -3106,7 +3104,9 @@ mod tests {
             ),
         );
         let mut cfg = resolved_role("    cli: claude\n    model: sonnet", std::env::temp_dir());
-        cfg.mcp.servers = Some(
+        // `None` leaves the role's `mcp_servers` unset, as a workflow without
+        // the key does.
+        cfg.mcp.servers = names.map(|names| {
             names
                 .iter()
                 .map(|name| {
@@ -3117,8 +3117,8 @@ mod tests {
                         },
                     )
                 })
-                .collect(),
-        );
+                .collect()
+        });
         let logs = crate::test_support::LogBuf::default();
         let _guard = logs.capture_at(tracing::Level::WARN);
         let adapter = ClaudeAdapter::with_binary(script.to_str().unwrap().to_string());
@@ -3193,8 +3193,7 @@ mod tests {
                 Some(json!([
                     entry("failed_one", "failed"),
                     entry("auth_one", "needs-auth"),
-                    entry("two\nlines", "failed"),
-                    entry("conn", "connected"),
+                            entry("conn", "connected"),
                     entry("pend", "pending"),
                     entry("dis", "disabled"),
                     {"name": "no_status"},
@@ -3219,7 +3218,6 @@ mod tests {
             success_result_line(),
         ];
         let names = [
-            "two\nlines",
             "sub_only",
             "bad_parent",
             "ctrl_only",
@@ -3237,7 +3235,7 @@ mod tests {
             "flip",
             "later",
         ];
-        let (seen, text) = run_startup_transcript(&lines, &names).await;
+        let (seen, text) = run_startup_transcript(&lines, Some(&names)).await;
 
         let completed_at = assert_one_successful_completion(&seen);
         let mut errors: Vec<&str> = seen
@@ -3254,7 +3252,6 @@ mod tests {
         let mut expected = vec![
             "Claude Code reported MCP server 'failed_one' as 'failed' at startup",
             "Claude Code reported MCP server 'auth_one' as 'needs-auth' at startup",
-            "Claude Code reported MCP server 'two\nlines' as 'failed' at startup",
             "Claude Code reported MCP server 'dup' as 'failed' at startup",
             "Claude Code reported MCP server 'flip' as 'failed' at startup",
         ];
@@ -3273,21 +3270,17 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, AgentEvent::SettingsNotApplied { .. }))
         );
-        // The whole logged payload, after the formatter's own prefix, is the
-        // message and nothing else; a newline in a name is escaped so the
-        // record stays one line.
+        // The whole log is the records of these warnings and nothing else: every
+        // line is one, and what follows the formatter's own prefix is exactly the
+        // message, so a prefix, a field or a continuation line fails the equality.
         let mut payloads: Vec<&str> = text
             .lines()
-            .filter(|l| l.contains("WARN"))
-            .map(|l| l.split_once("adapter::claude: ").expect(l).1)
+            .map(|l| {
+                assert!(l.contains("WARN"), "not a WARN record: {l:?} in {text}");
+                l.split_once("adapter::claude: ").expect(l).1
+            })
             .collect();
-        let mut expected_logged = vec![
-            "Claude Code reported MCP server 'failed_one' as 'failed' at startup",
-            "Claude Code reported MCP server 'auth_one' as 'needs-auth' at startup",
-            "Claude Code reported MCP server 'two\\nlines' as 'failed' at startup",
-            "Claude Code reported MCP server 'dup' as 'failed' at startup",
-            "Claude Code reported MCP server 'flip' as 'failed' at startup",
-        ];
+        let mut expected_logged = expected.clone();
         payloads.sort();
         expected_logged.sort();
         assert_eq!(payloads, expected_logged, "{text}");
@@ -3312,13 +3305,31 @@ mod tests {
             startup_init(json!({}), Some(json!([startup_entry("late", "failed")]))),
             success_result_line(),
         ];
-        let (seen, text) = run_startup_transcript(&lines, &["late"]).await;
+        let (seen, text) = run_startup_transcript(&lines, Some(&["late"])).await;
         assert_one_successful_completion(&seen);
         assert!(
             !seen.iter().any(|e| matches!(
                 e,
                 AgentEvent::Error { .. } | AgentEvent::SettingsNotApplied { .. }
             )),
+            "{seen:?}"
+        );
+        assert!(!text.contains("WARN"), "{text}");
+    }
+
+    /// A role with no `mcp_servers` at all is silent about a failed row in the
+    /// CLI's own list, and still completes.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_role_without_mcp_servers_reports_no_startup_status() {
+        let lines = [
+            startup_init(json!({}), Some(json!([startup_entry("native", "failed")]))),
+            success_result_line(),
+        ];
+        let (seen, text) = run_startup_transcript(&lines, None).await;
+        assert_one_successful_completion(&seen);
+        assert!(
+            !seen.iter().any(|e| matches!(e, AgentEvent::Error { .. })),
             "{seen:?}"
         );
         assert!(!text.contains("WARN"), "{text}");

@@ -3032,6 +3032,24 @@ stages:
         );
     }
 
+    /// A server name is plain, like the names a blocked tool uses: a newline in
+    /// one is refused at load, among valid names, and the name isn't echoed.
+    #[test]
+    fn a_server_name_with_a_newline_is_refused() {
+        let err = mcp_role(
+            "    mcp_servers:
+      ok: { type: stdio, command: /bin/x }
+      \"logs\\nnext\": { type: stdio, command: /bin/x }",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, WorkflowDefError::InvalidMcp { role, problem }
+                if role == "reviewer" && problem.contains("server name")),
+            "got {err}"
+        );
+        assert!(!err.to_string().contains("logs"), "{err}");
+    }
+
     /// A blocked tool is plain `server/tool` or `server/*`; the delimiter-only
     /// rule would take the first row.
     #[test]
@@ -3062,9 +3080,9 @@ stages:
         assert!(err.to_string().contains("entry 3"), "{err}");
     }
 
-    /// `env` and `headers` are refused whatever their value; on an otherwise
-    /// valid definition serde's unknown-field error names the key. The secret
-    /// is never echoed.
+    /// `env` and `headers` are refused whatever their value; for the plain
+    /// values tried here serde's unknown-field error names the key (it may
+    /// report another problem for other values). The secret is never echoed.
     #[test]
     fn headers_and_env_are_refused_and_never_echoed() {
         for (transport, member) in [
