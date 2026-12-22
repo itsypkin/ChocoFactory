@@ -3,17 +3,17 @@ worktree: true
 roles:
   coder:
     cli: claude
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     system_prompt_file: prompts/coder-system.md
   reviewer:
     cli: claude
-    model: claude-opus-5-5
+    model: claude-opus-5-6
     system_prompt_file: prompts/reviewer-system.md
     read_only: true
     disallowed_tools: [edit, write, notebook_edit]
   writer:
     cli: claude
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     system_prompt_file: prompts/writer-system.md
     read_only: true
     disallowed_tools: [edit, write, notebook_edit]

@@ -307,7 +307,7 @@ choco task create --project <p> --workflow coding-task-planned \
 - Per-task overrides beat editing shared config:
   `--role-model <role>=<model>`, `--role-system-prompt-file <role>=<path>`,
   `--role-cli <role>=<cli>`. A model may end in an effort level, for example
-  `--role-model coder=claude-sonnet-5-5:xhigh` (`low`, `medium`, `high`,
+  `--role-model coder=claude-sonnet-5-6:xhigh` (`low`, `medium`, `high`,
   `xhigh`, `max`); set effort only this way. See
   [docs/models.md](https://github.com/itsypkin/ChocoFactory/blob/main/docs/models.md#effort-level).
 - After creating, compare the `Base` line in `choco task status` with the

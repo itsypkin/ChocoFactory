@@ -786,7 +786,7 @@ fn review_panel_routes_the_lead_approval_through_describe_pr() {
 
     let writer = &def.roles["writer"];
     assert_eq!(writer.cli.as_deref(), Some("claude"));
-    assert_eq!(writer.model.as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(writer.model.as_deref(), Some("claude-sonnet-5-6"));
     assert_eq!(
         writer
             .system_prompt_file

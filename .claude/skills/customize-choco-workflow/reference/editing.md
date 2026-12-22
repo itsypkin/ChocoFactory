@@ -262,7 +262,7 @@ A second reviewing role and stage:
 roles:
   auditor:
     cli: claude
-    model: claude-opus-5-5
+    model: claude-opus-5-6
     system_prompt_file: prompts/reviewer-system.md
     read_only: true
     disallowed_tools: [edit, write, notebook_edit]

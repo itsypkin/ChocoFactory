@@ -683,7 +683,7 @@ worktree: true
 roles:
   reviewer:
     cli: claude
-    model: claude-opus-5-5
+    model: claude-opus-5-6
     read_only: true
     disallowed_tools: [edit, write, notebook_edit]
 ```
@@ -956,20 +956,20 @@ worktree: true
 roles:
   coder:
     cli: claude
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
   security:
     cli: claude
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     read_only: true
     disallowed_tools: [edit, write, notebook_edit]
   architect:
     cli: claude
-    model: claude-sonnet-5-5
+    model: claude-sonnet-5-6
     read_only: true
     disallowed_tools: [edit, write, notebook_edit]
   lead:
     cli: claude
-    model: claude-opus-5-5
+    model: claude-opus-5-6
     read_only: true
     disallowed_tools: [edit, write, notebook_edit]
 
