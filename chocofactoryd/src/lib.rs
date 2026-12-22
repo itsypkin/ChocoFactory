@@ -11,6 +11,7 @@ pub mod engine;
 pub mod fileref;
 pub mod global_config;
 pub mod mcp_policy;
+pub mod plans;
 pub mod poll;
 pub mod proc_table;
 #[cfg(test)]
