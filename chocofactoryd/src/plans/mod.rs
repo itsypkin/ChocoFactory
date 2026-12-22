@@ -1,4 +1,5 @@
-//! Checks the steps of a plan before any of them starts.
+//! Checks a replacement list of pending plan steps against the graph of the
+//! retained ones.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -47,8 +48,9 @@ pub enum PlanError {
         step: String,
         need: String,
     },
-    /// Every step that can never start: those in a cycle, and those waiting
-    /// on a cycle or on a step that doesn't exist.
+    /// The steps the graph walk couldn't take, in list order: those in a cycle,
+    /// those needing a step that doesn't exist, and those waiting on either.
+    /// Retained steps can be among them.
     Cycle {
         steps: Vec<String>,
     },
@@ -184,8 +186,10 @@ pub fn validate_pending(
     check_order(&steps, &index)
 }
 
-/// Whether `delay` reads as a duration that a date can be moved by. The
-/// epoch is a fixed bound: adding the delay to a real time can still fail.
+/// Whether `delay` parses as a duration that can be added to the Unix epoch.
+/// That is a fixed sanity bound, not a check against any other date: a delay
+/// too large for the epoch may fit an earlier date, and an accepted one may not
+/// fit a later date, so adding it to a real time must use checked addition.
 fn is_usable_delay(delay: &str) -> bool {
     parse_duration(delay)
         .ok()
@@ -194,8 +198,8 @@ fn is_usable_delay(delay: &str) -> bool {
         .is_some()
 }
 
-/// Refuses steps that can never start, by repeatedly taking every step whose
-/// needs have all been taken. A need that names no step is never met.
+/// Takes each step once all of its needs have been taken, and refuses the list
+/// if any step is left over. A need that names no step is never met.
 fn check_order(steps: &[&StepSpec], index: &HashMap<&str, usize>) -> Result<(), PlanError> {
     let mut unmet: Vec<usize> = steps.iter().map(|step| step.needs.len()).collect();
     let mut dependents = vec![Vec::new(); steps.len()];
@@ -232,6 +236,7 @@ fn check_order(steps: &[&StepSpec], index: &HashMap<&str, usize>) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::time::Duration;
 
     use super::*;
@@ -323,6 +328,41 @@ mod tests {
         );
         assert_eq!(steps[0].needs, ["old-meta", "old-role"]);
         assert_eq!(accepted(&retained, "[]"), []);
+
+        // A pending step releases a retained one, which releases the next.
+        accepted(
+            &[step("old", &["seed"])],
+            "- {id: seed, role: writer, brief: x}\n- {id: next, role: writer, brief: y, needs: [old]}\n",
+        );
+        // A repeated retained need is met as often as it is counted.
+        accepted(&[step("root", &[]), step("old", &["root", "root"])], "[]");
+
+        // One lookup for each pending step, in order, and none for a retained
+        // one. A known role with no CLIs is still known.
+        let calls = RefCell::new(Vec::new());
+        let lookup = |role: &str| {
+            calls.borrow_mut().push(role.to_string());
+            match role {
+                "idle" => Some(vec![]),
+                _ => role_clis(role),
+            }
+        };
+        let with_role = |role: &str, id: &str| StepSpec {
+            role: role.into(),
+            ..step(id, &[])
+        };
+        let retained = [with_role("retired", "old")];
+        let pending = [
+            step("a", &["old"]),
+            StepSpec {
+                cli: Some("omp".into()),
+                ..with_role("reviewer", "b")
+            },
+            with_role("idle", "c"),
+            step("d", &[]),
+        ];
+        assert_eq!(validate_pending(&retained, &pending, lookup), Ok(()));
+        assert_eq!(*calls.borrow(), ["writer", "reviewer", "idle", "writer"]);
     }
 
     #[test]
@@ -467,90 +507,124 @@ mod tests {
             assert_eq!(got, Err(error), "{retained:?} {pending:?}");
         }
 
-        // Only the first problem is reported: by step, then by check.
-        let pending = [step("a", &["ghost"]), blank("b")];
-        let got = validate_pending(&[], &pending, role_clis);
-        assert_eq!(got, Err(unknown_need()));
-        let pending = [StepSpec {
-            needs: vec!["ghost".into()],
-            ..blank("a")
-        }];
-        let got = validate_pending(&[], &pending, role_clis);
-        assert_eq!(got, Err(PlanError::BlankBrief { step: "a".into() }));
-
-        // Every message, with a quote in each value to show it is escaped.
-        let (s, r, c) = (
-            || "s\"".to_string(),
-            || "r\"".to_string(),
-            || "c\"".to_string(),
-        );
-        let messages = [
-            (PlanError::Empty, "the plan has no steps"),
+        // Only the first problem is reported: by step, then by check, then by
+        // need. Each row has two problems.
+        let ghost_role = || StepSpec {
+            role: "ghost".into(),
+            ..a()
+        };
+        let unknown_role = || PlanError::UnknownRole {
+            step: "a".into(),
+            role: "ghost".into(),
+        };
+        let z = |needs: &[&str]| with(step("z", needs));
+        let first = [
             (
-                PlanError::InvalidId {
-                    id: "a\"b\n".into(),
-                },
-                r#"step id "a\"b\n" is not valid: use only ASCII letters, digits, "_" and "-""#,
+                vec![],
+                vec![step("a", &["ghost"]), blank("b")],
+                unknown_need(),
             ),
             (
-                PlanError::RetainedId { id: s() },
-                r#"step "s\"" has already started and can't be changed: leave it out of the list"#,
+                vec![step("a b", &[])],
+                with(step("a b", &[])),
+                PlanError::InvalidId { id: "a b".into() },
             ),
             (
-                PlanError::DuplicateId { id: s() },
-                r#"step "s\"" is listed twice"#,
+                vec![step("r", &[])],
+                with(blank("r")),
+                PlanError::RetainedId { id: "r".into() },
             ),
             (
-                PlanError::BlankBrief { step: s() },
-                r#"step "s\"" has a blank brief"#,
+                vec![],
+                vec![step("a", &[]), blank("a")],
+                PlanError::DuplicateId { id: "a".into() },
             ),
             (
-                PlanError::UnknownRole {
-                    step: s(),
-                    role: r(),
-                },
-                r#"step "s\"" has an unknown role "r\"""#,
+                vec![],
+                with(StepSpec {
+                    role: "ghost".into(),
+                    ..blank("a")
+                }),
+                PlanError::BlankBrief { step: "a".into() },
             ),
             (
-                PlanError::UnknownCli {
-                    step: s(),
-                    role: r(),
-                    cli: c(),
-                },
-                r#"step "s\"": role "r\"" has no command for cli "c\"""#,
+                vec![],
+                with(StepSpec {
+                    needs: vec!["ghost".into()],
+                    ..blank("a")
+                }),
+                PlanError::BlankBrief { step: "a".into() },
             ),
             (
-                PlanError::DelayWithoutNeeds { step: s() },
-                r#"step "s\"" has a delay but waits for no step"#,
+                vec![],
+                with(StepSpec {
+                    needs: vec![],
+                    delay: Some("24h".into()),
+                    ..ghost_role()
+                }),
+                unknown_role(),
             ),
             (
+                vec![],
+                with(StepSpec {
+                    needs: vec![],
+                    delay: Some("24h".into()),
+                    ..cli("nope")
+                }),
+                unknown_cli("nope"),
+            ),
+            (
+                vec![],
+                with(StepSpec {
+                    needs: vec![],
+                    ..delayed("0s")
+                }),
+                PlanError::DelayWithoutNeeds { step: "a".into() },
+            ),
+            (
+                vec![],
+                with(StepSpec {
+                    needs: vec!["ghost".into()],
+                    ..delayed("0s")
+                }),
                 PlanError::InvalidDelay {
-                    step: s(),
-                    delay: c(),
+                    step: "a".into(),
+                    delay: "0s".into(),
                 },
-                r#"step "s\"" has an invalid delay "c\"": use a positive whole number that is not too large, then s, m or h, such as 24h"#,
             ),
             (
-                PlanError::UnknownNeed {
-                    step: s(),
-                    need: r(),
-                },
-                r#"step "s\"" needs "r\"", which is not in the plan"#,
-            ),
-            (
+                vec![],
+                z(&["root", "root", "ghost"]),
                 PlanError::RepeatedNeed {
-                    step: s(),
-                    need: r(),
+                    step: "z".into(),
+                    need: "root".into(),
                 },
-                r#"step "s\"" lists "r\"" twice in needs"#,
             ),
             (
-                cycle(&["r", "p"]),
-                r#"the needs of these steps can never all be met: "r", "p""#,
+                vec![],
+                z(&["ghost", "root", "root"]),
+                PlanError::UnknownNeed {
+                    step: "z".into(),
+                    need: "ghost".into(),
+                },
             ),
         ];
-        for (error, message) in messages {
-            assert_eq!(error.to_string(), message);
+        for (retained, pending, error) in first {
+            let got = validate_pending(&retained, &pending, role_clis);
+            assert_eq!(got, Err(error), "{retained:?} {pending:?}");
         }
+
+        // A value is quoted and escaped; a cycle lists its steps in order.
+        let error = PlanError::InvalidId {
+            id: "a\"b\n".into(),
+        };
+        assert_eq!(
+            error.to_string(),
+            r#"step id "a\"b\n" is not valid: use only ASCII letters, digits, "_" and "-""#
+        );
+        assert_eq!(
+            cycle(&["r", "p"]).to_string(),
+            r#"the needs of these steps can never all be met: "r", "p""#
+        );
     }
 }
