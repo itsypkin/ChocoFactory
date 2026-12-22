@@ -72,15 +72,15 @@ Every role runs at effort `high` unless its model string says otherwise. A
 model string may end in `:<level>`, on both CLIs:
 
 ```
---role-model coder=claude-sonnet-5-5:xhigh
+--role-model coder=claude-sonnet-5-6:xhigh
 ```
 
 For a Claude role, choco strips the suffix and runs
-`claude --model claude-sonnet-5-5 --effort xhigh`. The levels are `low`,
+`claude --model claude-sonnet-5-6 --effort xhigh`. The levels are `low`,
 `medium`, `high`, `xhigh` and `max` (the ones `claude --help` lists for
 `--effort`), written exactly like that: `HIGH` is refused. A level only omp
 knows (`off`, `minimal`, `auto`, `inherit`) or one that doesn't exist (a typo
-such as `hihg`, or an empty `claude-opus-5-5:`) is refused, naming the role:
+such as `hihg`, or an empty `claude-opus-5-6:`) is refused, naming the role:
 when the workflow loads, when the daemon starts (a role in `config.yaml` with
 `cli: claude` and a bad level stops it), and when a task is created or reconfigured (`--role-model`, or a
 `--role-cli` that pairs a role with a model from another layer). A value that
@@ -89,15 +89,18 @@ task `stuck` naming the role when the turn starts. Model ids that contain a
 colon themselves, such as Bedrock's `...-v1:0` or an ARN, are kept whole.
 For an omp role see [Thinking level](#cli-omp).
 
-**Cost.** `high` is now the default for every role, so turns are slower and
-cost more than at the `medium` that Opus, Sonnet and Haiku 5.5 roles and omp
-roles ran at before. Put `:medium` on a role to keep the old behaviour.
+Claude Opus 5.6 and Sonnet 5.6 support all five levels and require
+[Claude Code v2.1.354 or later](https://code.claude.com/docs/en/model-config#model-aliases).
+
+**Cost.** choco defaults to `high` for every role. On Opus 5.6, Sonnet 5.6
+and Haiku 5.5, that can take longer and cost more than the model's default
+`medium`. Put `:medium` on a role to select that level explicitly.
 
 **What can override it.** The level reaches claude only as `--effort`.
 choco removes `CLAUDE_CODE_EFFORT_LEVEL` from the daemon's environment before
-starting an agent, because claude lets that variable beat the flag. An
-`effortLevel` setting has no effect on claude 2.1.308 and can't beat the
-flag either. Three things still can: an `env` block in the role's
+starting an agent, because Claude Code lets that variable beat the flag.
+An `effortLevel` setting ranks below the flag. The variable can still
+override the flag if set in an `env` block in the role's
 [`claude_settings`](workflows.md#claude_settings-claude-code-settings-for-chocos-agents)
 that sets `CLAUDE_CODE_EFFORT_LEVEL`; an `env` block that sets
 `CLAUDE_CODE_EFFORT_LEVEL` in the task repo's own committed
@@ -106,6 +109,8 @@ not your user or local ones; see
 [What an agent inherits](workflows.md#what-an-agent-inherits-from-your-claude-setup))
 or in managed policy settings; and, for the chat role, the same `env` value
 in your own user, project or local settings, since chat inherits your setup.
+[Effort limits](https://code.claude.com/docs/en/model-config#organization-effort-limits)
+can also cap the applied level.
 
 ## Using choco with omp
 

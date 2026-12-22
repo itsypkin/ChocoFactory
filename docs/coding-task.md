@@ -20,7 +20,7 @@ ChocoFactory ships two coding workflows: `coding-task`, which takes a spec to a 
 
 Every way back (a rejected internal review, red CI, a `/request-changes` from
 you, a resumed escalation, an answered blocker, a PR that started conflicting with its base) goes through `revising`. The `coder` and the `writer` run on
-`claude-sonnet-5-5` and the `reviewer` on `claude-opus-5-5` by default; see
+`claude-sonnet-5-6` and the `reviewer` on `claude-opus-5-6` by default; see
 [models.md](models.md) to change that.
 
 ## Checking the spec first: `coding-task-planned`

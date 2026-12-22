@@ -2149,7 +2149,7 @@ Edits here are overwritten. To customise a workflow, copy the built-ins into a r
         assert_eq!(def.start_stage(), "spec_check");
         assert_eq!(
             def.roles["planner"].model.as_deref(),
-            Some("claude-opus-5-5")
+            Some("claude-opus-5-6")
         );
 
         let spec_check = &def.stages["spec_check"];
@@ -3214,7 +3214,7 @@ Edits here are overwritten. To customise a workflow, copy the built-ins into a r
             assert_eq!(writer.cli.as_deref(), Some("claude"), "{wf}: writer cli");
             assert_eq!(
                 writer.model.as_deref(),
-                Some("claude-sonnet-5-5"),
+                Some("claude-sonnet-5-6"),
                 "{wf}: writer model"
             );
             assert_eq!(
