@@ -19,8 +19,9 @@ const SESSION_LABEL: &str = "choco.session";
 /// hc's documented exit code for `not_found`.
 const NOT_FOUND: i32 = 3;
 
-/// Shell names. One of these reported in front, with only flags after it and a
-/// `null` status, reads as [`Presence::NoAgent`].
+/// Shell names. One of these as the basename of the reported `argv[0]`, with
+/// only trailing strings starting with `-` and a `null` status, reads as
+/// [`Presence::NoAgent`].
 const SHELLS: [&str; 5] = ["bash", "zsh", "sh", "fish", "dash"];
 
 /// The `key=value` operand that labels a session's tab and finds it again.
@@ -88,7 +89,8 @@ impl std::error::Error for SpaceError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenError {
     pub reason: String,
-    /// The `address` of the receipt, when `hc` printed a readable one.
+    /// The nonblank `address` of the receipt parsed from `hc`'s stdout, if
+    /// there is one.
     pub address: Option<String>,
 }
 
@@ -103,12 +105,14 @@ impl std::error::Error for OpenError {}
 /// What a tab holds now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Presence {
-    /// hc reports the harness's file name as `argv[0]` of the program in front.
+    /// The basename of the `argv[0]` hc reports for the program in front is
+    /// the harness's name.
     Running,
     /// hc reports the tab finished, or finds nothing at the address.
     Gone,
-    /// hc reports a live tab with a `null` status and, in front, a shell name
-    /// with only flags after it.
+    /// hc reports a live tab with a `null` status and, in front, an `argv`
+    /// whose `argv[0]` has a shell's basename and whose trailing strings all
+    /// start with `-`.
     NoAgent,
     /// Couldn't tell, and why. Never to be read as `Gone` or `NoAgent`.
     Unknown(String),
@@ -168,12 +172,13 @@ impl Launcher {
             .ok_or_else(|| SpaceError::Query(format!("herdr-app ls gave space \"{space}\" no id")))
     }
 
-    /// Opens a tab running `request.argv` and returns its address. Success
-    /// means hc acknowledged the tab, not that the program is healthy.
+    /// Asks hc for a tab running `request.argv` and returns the address it
+    /// acknowledged. That does not say the program is running, or is the one
+    /// asked for.
     ///
-    /// Never retries or removes a tab. A timeout signals the `hc` client's
-    /// process group, not the tab; [`Launcher::find`] can locate a tab left
-    /// behind by its label, if hc lists it.
+    /// Never retries or removes a tab. A timeout attempts to signal the `hc`
+    /// client's process group, not the tab; [`Launcher::find`] can locate a
+    /// tab left behind by its label, if hc lists it.
     pub async fn open(&self, request: &OpenRequest<'_>) -> Result<String, OpenError> {
         let failed = |problem: String, address| OpenError {
             reason: format!("hc run: {problem}"),
