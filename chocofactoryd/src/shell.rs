@@ -82,9 +82,9 @@ impl std::fmt::Display for ShellError {
 
 impl std::error::Error for ShellError {}
 
-/// How long to wait, after a timed-out command's process group has been
-/// signalled, for the command to exit and its output to close. Bounded so
-/// that a wait which does not complete cannot take the task down with it.
+/// How long to wait, after a timed-out command, for the command to exit and
+/// its output to close. Bounded so that a wait which does not complete cannot
+/// take the task down with it.
 const REAP_GRACE: Duration = Duration::from_secs(5);
 
 /// Kills a command's whole process group when dropped, unless disarmed.
@@ -287,9 +287,8 @@ pub async fn run(
     run_command(cmd, cwd, timeout).await
 }
 
-/// Runs an already built command in `cwd` to completion, or kills its whole
-/// process group once `timeout` elapses. The command's program, arguments
-/// and environment are the caller's.
+/// Runs an already built command in `cwd` to completion. The command's
+/// program, arguments and environment are the caller's.
 pub(crate) async fn run_command(
     mut cmd: Command,
     cwd: &Path,
