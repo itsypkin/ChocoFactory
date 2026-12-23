@@ -736,6 +736,11 @@ pub(crate) mod tests {
     async fn replacement_preserves_started_work() {
         let pool = connect_in_memory().await.unwrap();
         let id = new_plan(&pool).await;
+        // Another plan at the same revision, reusing the same step IDs.
+        let other = new_plan(&pool).await;
+        let theirs = [step("old-gone", &[]), step("reused", &[])];
+        replace(&pool, &other, 0, &theirs).await.unwrap();
+        let untouched = stored(&pool, &other).await;
         let old = [
             "s-start", "old-gone", "s-run", "s-block", "s-done", "reused",
         ];
@@ -756,8 +761,10 @@ pub(crate) mod tests {
         };
         let positions = async || -> Vec<(String, i64)> {
             sqlx::query_as(
-                "SELECT id, position FROM plan_steps WHERE id NOT LIKE '@%' ORDER BY position",
+                "SELECT id, position FROM plan_steps WHERE plan_id = ? AND id NOT LIKE '@%' \
+                 ORDER BY position",
             )
+            .bind(&id)
             .fetch_all(&pool)
             .await
             .unwrap()
@@ -805,6 +812,7 @@ pub(crate) mod tests {
                 ("reused", 6),
             ])
         );
+        assert_eq!(stored(&pool, &other).await, untouched);
         let running = &after.steps[1];
         assert_eq!(
             *running,
