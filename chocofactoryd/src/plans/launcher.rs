@@ -663,6 +663,8 @@ exit "$code"
             let error = fixture.open(&["sh"]).await.expect_err(reason);
             assert!(error.reason.contains(reason), "{reason}: {error}");
             assert_eq!(error.address.as_deref(), address, "{reason}");
+            // Nothing was said on stderr, so none is reported.
+            assert!(!error.reason.contains("stderr"), "{error}");
         }
 
         // What hc said on stderr is part of the reason.
