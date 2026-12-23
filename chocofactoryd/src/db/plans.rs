@@ -852,6 +852,9 @@ pub(crate) mod tests {
         let pool = connect_in_memory().await.unwrap();
         let project = projects::create(&pool, "demo", None).await.unwrap().id;
         let id = seed(&pool, &project).await.summary.id;
+        // Started, so an edit that wrongly takes the controls with the pending
+        // work doesn't fail for a missing planner before the follower shows it.
+        set_state(&pool, &id, PLANNER_ID, "running").await;
         let first = StepSpec {
             cli: Some("claude".into()),
             ..step("first", &[])
@@ -863,15 +866,14 @@ pub(crate) mod tests {
             id: PLANNER_ID.into(),
             role: "planner-role".into(),
             cli: "claude".into(),
-            state: StepState::Pending,
-            session: None,
-            terminal: None,
-            reason: None,
-            launch_error: None,
+            state: StepState::Running,
+            session: Some("sess-@planner".into()),
+            terminal: Some("term-@planner".into()),
+            reason: Some("reason-@planner".into()),
+            launch_error: Some("launch-@planner".into()),
         };
         assert_eq!((&one.planner, one.follower.as_ref()), (&planner, None));
 
-        set_state(&pool, &id, PLANNER_ID, "running").await;
         set_state(&pool, &id, "first", "running").await;
         let later = StepSpec {
             delay: Some("90m".into()),
@@ -885,7 +887,11 @@ pub(crate) mod tests {
             id: FOLLOWER_ID.into(),
             role: "follower-role".into(),
             cli: "omp".into(),
-            ..planner
+            state: StepState::Pending,
+            session: None,
+            terminal: None,
+            reason: None,
+            launch_error: None,
         };
         assert_eq!(follower, expected);
 
