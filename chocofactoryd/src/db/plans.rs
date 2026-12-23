@@ -701,7 +701,9 @@ pub(crate) mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        let at: DateTime<Utc> = created.parse().unwrap();
+        // Read with its offset: decoding straight to UTC would hide a wrong one.
+        let at = DateTime::parse_from_rfc3339(&created).unwrap();
+        assert_eq!(at.offset().local_minus_utc(), 0, "created at {created}");
         assert!(earliest <= at && at <= latest, "created at {created}");
         assert_eq!(plan.summary.created_at, at);
         assert_eq!(

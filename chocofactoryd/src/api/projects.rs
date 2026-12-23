@@ -127,10 +127,10 @@ pub async fn update(
 
 /// Tasks and plans both reference a project with no `ON DELETE CASCADE`, and
 /// `db::pool::connect` enables `foreign_keys`. [`precheck_delete`] answers 409
-/// for those already there, naming which in a stable shape. A plan committed
-/// after it fails the delete on its foreign key, which [`delete_prechecked`]
-/// also answers with 409; a task committed after it, with no plan, leaves that
-/// failure a 500.
+/// for those already there, naming which in a stable shape. A row committed
+/// after it fails the delete on its foreign key. [`delete_prechecked`] answers
+/// 409 only if its follow-up lookup succeeds and finds a plan, and 500
+/// otherwise: a task with no plan, or a lookup that fails.
 pub async fn delete(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
