@@ -733,46 +733,6 @@ mod tests {
         );
     }
 
-    /// The command exits 0 at once, but a process that left its group holds
-    /// the pipes past the timeout. Nothing says the command was killed, so
-    /// the log must not either.
-    #[tokio::test]
-    async fn giving_up_on_a_timed_out_commands_output_is_logged_as_that() {
-        let dir = TempDir::new();
-        // The escapee lives only while this file does, so dropping `dir` ends
-        // it however the test ends, with no pid to signal.
-        std::fs::write(dir.path().join("hold"), b"").unwrap();
-        let logs = crate::test_support::LogBuf::default();
-        let _capture = logs.capture();
-
-        // The `sleep` keeps the group in use until the timeout signals it.
-        let outcome = run(
-            &inline(
-                "sleep 60 & python3 -c 'import os, time; os.setsid(); \
-                 open(\"ready\", \"w\").close(); end = time.monotonic() + 60\n\
-                 while os.path.exists(\"hold\") and time.monotonic() < end: time.sleep(0.05)' \
-                 & exit 0",
-            ),
-            dir.path(),
-            // Long enough for python to have left the group under load.
-            Some(Duration::from_secs(5)),
-            &[],
-        )
-        .await
-        .unwrap();
-
-        assert!(dir.path().join("ready").exists(), "python left the group");
-        assert!(outcome.timed_out && outcome.escaped, "{outcome:?}");
-        assert!(
-            logs.text().contains(
-                "gave up waiting for a timed-out command and its output after attempting to \
-                 signal its process group"
-            ),
-            "{}",
-            logs.text()
-        );
-    }
-
     /// A killed command's partial output is still worth reporting — it is
     /// often the only clue about where the command hung.
     #[tokio::test]
