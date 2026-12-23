@@ -1,4 +1,6 @@
-//! Runs a workflow stage's command to completion (design §5.2, P2-1).
+//! Runs a command to completion (design §5.2, P2-1): a workflow stage's
+//! command through [`run`], or an already built [`Command`] through
+//! `run_command`.
 //!
 //! Its own module rather than a private helper in `engine.rs` because
 //! P2-2's `poll` stage kind needs exactly this runner, just invoked
@@ -286,6 +288,17 @@ pub async fn run(
     // Layered on the inherited environment; never turned into a string.
     cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
 
+    run_command(cmd, cwd, timeout).await
+}
+
+/// Runs an already built command in `cwd` to completion, or kills its whole
+/// process group once `timeout` elapses. The command's program, arguments
+/// and environment are the caller's.
+pub(crate) async fn run_command(
+    mut cmd: Command,
+    cwd: &Path,
+    timeout: Option<Duration>,
+) -> Result<ShellOutcome, ShellError> {
     cmd.current_dir(cwd)
         // Nothing is ever written to a stage command's stdin, and leaving
         // it inherited would let a command that reads stdin block forever
