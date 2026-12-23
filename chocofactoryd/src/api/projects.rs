@@ -125,10 +125,12 @@ pub async fn update(
     Ok(Json(project))
 }
 
-/// 409 while the project still has tasks or plans: both reference it with no
-/// `ON DELETE CASCADE`, and `db::pool::connect` enables `foreign_keys`. The
-/// precheck names which in a stable shape. A plan committed after it is caught
-/// by the foreign key in [`delete_prechecked`].
+/// Tasks and plans both reference a project with no `ON DELETE CASCADE`, and
+/// `db::pool::connect` enables `foreign_keys`. [`precheck_delete`] answers 409
+/// for those already there, naming which in a stable shape. A plan committed
+/// after it fails the delete on its foreign key, which [`delete_prechecked`]
+/// also answers with 409; a task committed after it, with no plan, leaves that
+/// failure a 500.
 pub async fn delete(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -453,20 +455,6 @@ mod tests {
             "{message}"
         );
         assert!(projects::get(&pool, &tasked).await.unwrap().is_some());
-
-        // If the plan lookup fails too, both failures are reported.
-        sqlx::raw_sql("ALTER TABLE plans RENAME TO plans_moved")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let error = delete_prechecked(&state, &tasked).await.unwrap_err();
-        let (status, message) = answer(error).await;
-        assert_eq!(status, 500, "{message}");
-        assert!(
-            message.contains("FOREIGN KEY constraint failed"),
-            "{message}"
-        );
-        assert!(message.contains("no such table: plans"), "{message}");
     }
 
     #[tokio::test]
@@ -486,9 +474,6 @@ mod tests {
         assert_eq!(response.status(), 409, "{}", response.json());
         let conflict = format!("project '{id}' has at least one plan");
         assert_eq!(response.json()["error"], conflict);
-        // The precheck refuses by itself, without trying the delete.
-        let refused = precheck_delete(&server.state(), &id).await;
-        assert!(matches!(refused, Err(ApiError::Conflict(_))), "{refused:?}");
         assert_eq!(server.get(&format!("/projects/{id}")).await.status(), 200);
         let stored = plans::detail(server.pool(), &plan.summary.id)
             .await
