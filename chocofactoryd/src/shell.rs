@@ -44,16 +44,12 @@ pub struct ShellOutcome {
     pub duration: Duration,
     pub timed_out: bool,
     /// The command timed out, a SIGKILL of its process group was attempted,
-    /// and this module then could not see the command and its output finish:
-    /// either the wait had not completed [`REAP_GRACE`] later (as when
-    /// something that left the group holds the inherited pipes open) or
-    /// reading the output failed, which short-circuits the wait and so proves
-    /// nothing about the child either.
+    /// and this module then did not see the command and its output finish:
+    /// collecting them failed, or had not completed [`REAP_GRACE`] later.
     ///
-    /// Deliberately "could not confirm" rather than "did not exit": the
-    /// conservative reading is the safe one here, because the caller is
-    /// about to follow an `error` edge and retry on top of whatever
-    /// survived. Only ever set alongside `timed_out`.
+    /// Deliberately "did not see it finish" rather than "did not exit":
+    /// neither case says why, and something may still be running. Only ever
+    /// set alongside `timed_out`.
     pub escaped: bool,
 }
 
@@ -86,10 +82,9 @@ impl std::fmt::Display for ShellError {
 
 impl std::error::Error for ShellError {}
 
-/// How long to wait for a killed process group to actually die before
-/// giving up on collecting its output. SIGKILL is not refusable, so this
-/// only matters for a process stuck in uninterruptible I/O — which must
-/// not take the task down with it.
+/// How long to wait, after a timed-out command's process group has been
+/// signalled, for the command to exit and its output to close. Bounded so
+/// that a wait which does not complete cannot take the task down with it.
 const REAP_GRACE: Duration = Duration::from_secs(5);
 
 /// Kills a command's whole process group when dropped, unless disarmed.
@@ -361,24 +356,17 @@ pub(crate) async fn run_command(
                         String::from_utf8_lossy(&output.stderr).into_owned(),
                         false,
                     ),
-                    // The command ran out of time; failing to read what
+                    // The command ran out of time; failing to collect what
                     // it printed loses a diagnostic, not the outcome.
                     Ok(Err(err)) => {
-                        tracing::warn!(%err, "could not read a timed-out command's output");
+                        tracing::warn!(%err, "could not collect a timed-out command's output");
                         (String::new(), String::new(), true)
                     }
                     // SIGKILL was attempted and the wait still hasn't finished.
                     // `wait_with_output` needs EOF on both pipes as well as
-                    // the child's exit, so the reachable cause isn't
-                    // uninterruptible I/O — it's a process that escaped the
-                    // group (`setsid`, `nohup … &`, anything that
-                    // double-forks) and is holding the inherited pipes open
-                    // while still running in the task's working copy. That
-                    // is precisely what the process group exists to
-                    // prevent, so it must not be reported as an ordinary
-                    // timeout: the caller surfaces `escaped` on the
-                    // timeline, because a workflow's `on: error` edge is
-                    // about to start another copy on top of it.
+                    // the child's exit, and this result says neither which is
+                    // missing nor why. Something may still be running, so it
+                    // is reported as `escaped`, not as an ordinary timeout.
                     Err(_elapsed) => {
                         tracing::warn!(
                             grace_secs = REAP_GRACE.as_secs(),
