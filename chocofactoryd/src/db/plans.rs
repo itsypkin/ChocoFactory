@@ -288,7 +288,8 @@ async fn insert_pending(
 }
 
 /// Stores a new plan with its pending planner. The caller has resolved
-/// `space_id`, `cwd` and `planner`; the overrides in `input` are not read.
+/// `space_id`, `cwd` and `planner`, so `input`'s `space`, `role` and `cli` are
+/// not read.
 pub async fn create(
     pool: &SqlitePool,
     input: &CreatePlan,

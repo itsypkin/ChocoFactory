@@ -166,7 +166,8 @@ async fn delete_prechecked(state: &AppState, id: &str) -> Result<StatusCode, Api
         if !foreign_key {
             return Err(err.into());
         }
-        // No plan is ever deleted, so one found now was there for the delete.
+        // No plan is ever deleted, so a plan that blocked the delete is still
+        // there to be found.
         return Err(match plans::has_for_project(&state.pool, id).await {
             Ok(true) => has_a_plan(id),
             Ok(false) => err.into(),
