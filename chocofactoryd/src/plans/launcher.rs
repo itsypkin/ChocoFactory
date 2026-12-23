@@ -19,7 +19,8 @@ const SESSION_LABEL: &str = "choco.session";
 /// hc's documented exit code for `not_found`.
 const NOT_FOUND: i32 = 3;
 
-/// Programs that, with nothing but flags, are a shell waiting at a prompt.
+/// Shell names. One of these reported in front, with only flags after it and a
+/// `null` status, reads as [`Presence::NoAgent`].
 const SHELLS: [&str; 5] = ["bash", "zsh", "sh", "fish", "dash"];
 
 /// The `key=value` operand that labels a session's tab and finds it again.
@@ -52,6 +53,7 @@ impl Default for Launcher {
 #[derive(Debug, Clone, Copy)]
 pub struct OpenRequest<'a> {
     pub space_id: &'a str,
+    /// cwd must be absolute.
     pub cwd: &'a Path,
     /// The `choco.session` label value.
     pub session: &'a str,
@@ -86,7 +88,7 @@ impl std::error::Error for SpaceError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenError {
     pub reason: String,
-    /// The address `hc` printed, when it printed one.
+    /// The `address` of the receipt, when `hc` printed a readable one.
     pub address: Option<String>,
 }
 
@@ -101,11 +103,12 @@ impl std::error::Error for OpenError {}
 /// What a tab holds now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Presence {
-    /// The harness is the program in front.
+    /// hc reports the harness's file name as `argv[0]` of the program in front.
     Running,
-    /// The tab ended or no longer exists.
+    /// hc reports the tab finished, or finds nothing at the address.
     Gone,
-    /// The tab is live with only a shell in it.
+    /// hc reports a live tab with a `null` status and, in front, a shell name
+    /// with only flags after it.
     NoAgent,
     /// Couldn't tell, and why. Never to be read as `Gone` or `NoAgent`.
     Unknown(String),
@@ -114,6 +117,7 @@ pub enum Presence {
 /// What a search by session label found. A snapshot, not a reservation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup {
+    /// hc listed no live tab with the label.
     Absent,
     One {
         address: String,
@@ -167,8 +171,9 @@ impl Launcher {
     /// Opens a tab running `request.argv` and returns its address. Success
     /// means hc acknowledged the tab, not that the program is healthy.
     ///
-    /// Never retries or removes a tab. On a timeout only the `hc` client is
-    /// killed, and [`Launcher::find`] is how a tab it left is found again.
+    /// Never retries or removes a tab. A timeout signals the `hc` client's
+    /// process group, not the tab; [`Launcher::find`] can locate a tab left
+    /// behind by its label, if hc lists it.
     pub async fn open(&self, request: &OpenRequest<'_>) -> Result<String, OpenError> {
         let failed = |problem: String, address| OpenError {
             reason: format!("hc run: {problem}"),
@@ -329,7 +334,8 @@ fn receipt_problem(receipt: &Value) -> Option<&'static str> {
 /// not this session's says nothing about it, not even that it ended.
 fn presence_of(tab: &Value, session: &str, harness: &str) -> Presence {
     if tab["labels"][SESSION_LABEL].as_str() != Some(session) {
-        return Presence::Unknown("the tab is not labelled with this session".to_string());
+        // A reply that describes no tab ends up here too, so claim no more.
+        return Presence::Unknown("hc get did not report this session's label".to_string());
     }
     if tab["state"] == "finished" {
         return Presence::Gone;
@@ -557,6 +563,18 @@ exit "$code"
                 .inspect(&tab("s-2", state, &["claude"], working()))
                 .await;
             assert_unknown(presence, &format!("another session's {state} tab"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_the_label_is_not_called_someone_elses() {
+        let fixture = Fixture::new();
+        for reply in [Value::Null, json!({ "state": "live" })] {
+            assert_eq!(
+                fixture.inspect(&reply).await,
+                Presence::Unknown("hc get did not report this session's label".to_string()),
+                "{reply}"
+            );
         }
     }
 

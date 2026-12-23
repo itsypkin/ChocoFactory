@@ -44,10 +44,10 @@ pub struct ShellOutcome {
     pub duration: Duration,
     pub timed_out: bool,
     /// The command was killed, but this module could not confirm its
-    /// process group actually died — either the group outlived SIGKILL for
-    /// [`REAP_GRACE`] (something escaped it and is holding the inherited
-    /// pipes open) or reading its output failed, which short-circuits the
-    /// wait and so proves nothing about the child either.
+    /// process group actually died — either the wait had not finished
+    /// [`REAP_GRACE`] after SIGKILL (as when something that left the group
+    /// holds the inherited pipes open) or reading its output failed, which
+    /// short-circuits the wait and so proves nothing about the child either.
     ///
     /// Deliberately "could not confirm" rather than "did not exit": the
     /// conservative reading is the safe one here, because the caller is
@@ -381,7 +381,7 @@ pub(crate) async fn run_command(
                     Err(_elapsed) => {
                         tracing::warn!(
                             grace_secs = REAP_GRACE.as_secs(),
-                            "a killed command's process group did not exit; something escaped it and may still be running"
+                            "gave up waiting for a killed command's output; its process group was signalled, and something that left the group may still be running"
                         );
                         (String::new(), String::new(), true)
                     }
@@ -729,6 +729,44 @@ mod tests {
         assert!(
             !marker.exists(),
             "grandchild outlived the timeout and kept working in the task's cwd"
+        );
+    }
+
+    /// A process that left the group holds the pipes past the kill. The log
+    /// claims no more than that the output was not waited for any longer.
+    #[tokio::test]
+    async fn giving_up_on_a_killed_commands_output_is_logged_as_that() {
+        let dir = TempDir::new();
+        let logs = crate::test_support::LogBuf::default();
+        let _capture = logs.capture();
+
+        let outcome = run(
+            &inline(
+                "python3 -c 'import os, time; os.setsid(); \
+                 open(\"pid\", \"w\").write(str(os.getpid())); time.sleep(60)' & sleep 60",
+            ),
+            dir.path(),
+            // Long enough for python to have left the group under load.
+            Some(Duration::from_secs(5)),
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let escapee: i32 = std::fs::read_to_string(dir.path().join("pid"))
+            .expect("python left the group and published its pid")
+            .parse()
+            .unwrap();
+        // SAFETY: the sleeper this test started, which outlasts the test.
+        unsafe { libc::kill(escapee, libc::SIGKILL) };
+
+        assert!(outcome.timed_out && outcome.escaped, "{outcome:?}");
+        assert!(
+            logs.text().contains(
+                "gave up waiting for a killed command's output; its process group was signalled"
+            ),
+            "{}",
+            logs.text()
         );
     }
 
