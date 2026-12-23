@@ -10,7 +10,7 @@ use chocofactory_core::models::Project;
 use serde::{Deserialize, Serialize};
 
 use super::{ApiError, AppState};
-use crate::db::{projects, tasks};
+use crate::db::{plans, projects, tasks};
 use crate::serde_util::deserialize_some;
 
 /// `repo_path` must be an absolute path to a directory that exists on this
@@ -125,30 +125,60 @@ pub async fn update(
     Ok(Json(project))
 }
 
-/// 409 if the project still has tasks, rather than letting the delete hit
-/// `tasks.project_id`'s foreign key (`db::pool::connect` enables
-/// `foreign_keys`, and there's no `ON DELETE CASCADE` on that reference) —
-/// a pre-check here reports the actual reason in a stable, backend-agnostic
-/// shape instead of depending on how sqlx surfaces a FK violation.
+/// 409 while the project still has tasks or plans: both reference it with no
+/// `ON DELETE CASCADE`, and `db::pool::connect` enables `foreign_keys`. The
+/// precheck names which in a stable shape. A plan committed after it is caught
+/// by the foreign key in [`delete_prechecked`].
 pub async fn delete(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    if projects::get(&state.pool, &id).await?.is_none() {
+    precheck_delete(&state, &id).await?;
+    delete_prechecked(&state, &id).await
+}
+
+async fn precheck_delete(state: &AppState, id: &str) -> Result<(), ApiError> {
+    if projects::get(&state.pool, id).await?.is_none() {
         return Err(ApiError::NotFound(format!("no such project '{id}'")));
     }
-    let existing_tasks = tasks::list(&state.pool, Some(&id), None).await?;
+    let existing_tasks = tasks::list(&state.pool, Some(id), None).await?;
     if !existing_tasks.is_empty() {
         return Err(ApiError::Conflict(format!(
             "project '{id}' still has {} task(s)",
             existing_tasks.len()
         )));
     }
-    projects::delete(&state.pool, &id).await?;
+    if plans::has_for_project(&state.pool, id).await? {
+        return Err(has_a_plan(id));
+    }
+    Ok(())
+}
+
+fn has_a_plan(id: &str) -> ApiError {
+    ApiError::Conflict(format!("project '{id}' has at least one plan"))
+}
+
+async fn delete_prechecked(state: &AppState, id: &str) -> Result<StatusCode, ApiError> {
+    if let Err(err) = projects::delete(&state.pool, id).await {
+        let foreign_key = err
+            .as_database_error()
+            .is_some_and(|err| err.is_foreign_key_violation());
+        if !foreign_key {
+            return Err(err.into());
+        }
+        // No plan is ever deleted, so one found now was there for the delete.
+        return Err(match plans::has_for_project(&state.pool, id).await {
+            Ok(true) => has_a_plan(id),
+            Ok(false) => err.into(),
+            Err(lookup) => ApiError::Internal(format!(
+                "{err}; checking project '{id}' for plans also failed: {lookup}"
+            )),
+        });
+    }
     // Whatever the delete returned: removal is idempotent, and the data
     // belongs to a project that is now gone. A failure is reported, not
     // swallowed; the project row stays deleted.
-    if let Err(err) = state.engine.registry().remove_project_data(&id) {
+    if let Err(err) = state.engine.registry().remove_project_data(id) {
         let message = format!("project '{id}' was deleted, but {err}");
         tracing::error!("{message}");
         return Err(ApiError::Internal(message));
@@ -201,9 +231,13 @@ pub async fn init_workflows(
 
 #[cfg(test)]
 mod tests {
+    use axum::response::IntoResponse;
     use serde_json::{Value, json};
 
     use super::super::tests::TestServer;
+    use super::{delete_prechecked, precheck_delete};
+    use crate::api::ApiError;
+    use crate::db::{self, plans, projects, tasks};
 
     async fn new_project(server: &TestServer, name: &str) -> String {
         let created: Value = server
@@ -339,6 +373,125 @@ mod tests {
 
         let response = server.delete(&format!("/projects/{project_id}")).await;
         assert_eq!(response.status(), 409);
+    }
+
+    /// The status and message the handler would answer with.
+    async fn answer(error: ApiError) -> (u16, String) {
+        let response = error.into_response();
+        let status = response.status().as_u16();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        (status, body["error"].as_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn plan_inserted_during_project_delete_is_conflict() {
+        let server = TestServer::start_with_omp().await;
+        let file = server.temp_dir().join("race.db");
+        let pool = db::connect(&file).await.unwrap();
+        let other = db::connect(&file).await.unwrap();
+        let mut state = server.state();
+        state.pool = pool.clone();
+        let id = projects::create(&pool, "raced", None).await.unwrap().id;
+        let store = make_store(&server, &id);
+
+        precheck_delete(&state, &id).await.unwrap();
+        let plan = plans::tests::seed(&other, &id).await;
+        let intact = async || {
+            assert!(projects::get(&pool, &id).await.unwrap().is_some());
+            let stored = plans::detail(&pool, &plan.summary.id).await.unwrap();
+            assert_eq!(stored.as_ref(), Some(&plan));
+            assert!(store.join("mnemopi.db").exists());
+        };
+        let raw = projects::delete(&pool, &id)
+            .await
+            .expect_err("the project was deleted from under its plan");
+        assert!(raw.as_database_error().unwrap().is_foreign_key_violation());
+        intact().await;
+
+        let error = delete_prechecked(&state, &id).await.unwrap_err();
+        let conflict = format!("project '{id}' has at least one plan");
+        assert_eq!(answer(error).await, (409, conflict));
+        intact().await;
+
+        // A refusal that is no foreign key stays itself, plan or not.
+        sqlx::raw_sql(
+            "CREATE TRIGGER keep_raced BEFORE DELETE ON projects WHEN OLD.name = 'raced' \
+             BEGIN SELECT RAISE(ABORT, 'delete refused by trigger'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = delete_prechecked(&state, &id).await.unwrap_err();
+        let (status, message) = answer(error).await;
+        assert_eq!(status, 500, "{message}");
+        assert!(message.contains("delete refused by trigger"), "{message}");
+        intact().await;
+
+        // So does a foreign key that no plan explains.
+        let tasked = projects::create(&pool, "tasked", None).await.unwrap().id;
+        let task = tasks::NewTask {
+            project_id: &tasked,
+            workflow_def: "chat",
+            title: "A task with no runner",
+            config: json!({}),
+            workflow_path: None,
+            workflow_sha256: None,
+            base_ref: None,
+            base_commit: None,
+            closes: &[],
+        };
+        tasks::create(&pool, task).await.unwrap();
+        let error = delete_prechecked(&state, &tasked).await.unwrap_err();
+        let (status, message) = answer(error).await;
+        assert_eq!(status, 500, "{message}");
+        assert!(
+            message.contains("FOREIGN KEY constraint failed"),
+            "{message}"
+        );
+        assert!(projects::get(&pool, &tasked).await.unwrap().is_some());
+
+        // If the plan lookup fails too, both failures are reported.
+        sqlx::raw_sql("ALTER TABLE plans RENAME TO plans_moved")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = delete_prechecked(&state, &tasked).await.unwrap_err();
+        let (status, message) = answer(error).await;
+        assert_eq!(status, 500, "{message}");
+        assert!(
+            message.contains("FOREIGN KEY constraint failed"),
+            "{message}"
+        );
+        assert!(message.contains("no such table: plans"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn existing_plan_keeps_project_data() {
+        let server = TestServer::start_with_omp().await;
+        let id = new_project(&server, "planned").await;
+        let store = make_store(&server, &id);
+        let plan = plans::tests::seed(server.pool(), &id).await;
+        sqlx::query("UPDATE plans SET cancelled = 1")
+            .execute(server.pool())
+            .await
+            .unwrap();
+
+        let response = server.delete(&format!("/projects/{id}")).await;
+        assert_eq!(response.status(), 409, "{}", response.json());
+        let conflict = format!("project '{id}' has at least one plan");
+        assert_eq!(response.json()["error"], conflict);
+        // The precheck refuses by itself, without trying the delete.
+        let refused = precheck_delete(&server.state(), &id).await;
+        assert!(matches!(refused, Err(ApiError::Conflict(_))), "{refused:?}");
+        assert_eq!(server.get(&format!("/projects/{id}")).await.status(), 200);
+        let stored = plans::detail(server.pool(), &plan.summary.id)
+            .await
+            .unwrap();
+        assert!(stored.is_some());
+        assert!(store.join("mnemopi.db").exists());
     }
 
     #[tokio::test]
