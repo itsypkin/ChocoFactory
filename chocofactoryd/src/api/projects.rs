@@ -471,6 +471,8 @@ mod tests {
     #[tokio::test]
     async fn existing_plan_keeps_project_data() {
         let server = TestServer::start_with_omp().await;
+        let missing = server.delete("/projects/does-not-exist").await;
+        assert_eq!(missing.status(), 404, "{}", missing.json());
         let id = new_project(&server, "planned").await;
         let store = make_store(&server, &id);
         let plan = plans::tests::seed(server.pool(), &id).await;
