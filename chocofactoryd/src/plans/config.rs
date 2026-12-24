@@ -181,7 +181,7 @@ pub fn load(repo_path: Option<&str>, pinned_cwd: Option<&str>) -> Result<PlanCon
         Err(err) => {
             let problem = match err {
                 FileRefError::Escapes => "must not be absolute or contain \"..\"",
-                FileRefError::Missing(_) => "does not name an existing file",
+                FileRefError::Missing(_) => "is missing or cannot be read",
             };
             Err(fail(format!("{owner}: prompt path {written:?} {problem}")))
         }
@@ -215,8 +215,7 @@ pub fn load(repo_path: Option<&str>, pinned_cwd: Option<&str>) -> Result<PlanCon
             let argv = command(&owner, words)?;
             if let Some(arg) = argv[1..].iter().find(|arg| is_refused(arg, refused)) {
                 return Err(fail(format!(
-                    "{owner}: the argument {arg:?} is not allowed: it would take over the \
-                     session or make the agent non-interactive"
+                    "{owner}: the argument {arg:?} is not allowed in a role command"
                 )));
             }
             commands.insert(cli, argv);
@@ -568,11 +567,17 @@ roles:
             ),
             (
                 plus("project_prompt_file: gone.md"),
-                &["project_prompt_file", "\"gone.md\" does not name"],
+                &[
+                    "project_prompt_file",
+                    "\"gone.md\" is missing or cannot be read",
+                ],
             ),
             (
                 with("lead.md", "absent.md"),
-                &["role \"lead\"", "\"absent.md\" does not name"],
+                &[
+                    "role \"lead\"",
+                    "\"absent.md\" is missing or cannot be read",
+                ],
             ),
         ];
         let project = Project::new(ONE_ROLE);
