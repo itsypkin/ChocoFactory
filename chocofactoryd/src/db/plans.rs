@@ -805,8 +805,8 @@ pub(crate) mod tests {
         sqlx::raw_sql(sql).execute(pool).await.unwrap();
     }
 
-    /// Puts a row in `state` with the identity, receipt and progress data
-    /// that later writers would leave.
+    /// Puts a row in `state` with every identity, receipt and progress column
+    /// filled, whether or not a real writer would leave that state so.
     async fn set_state(pool: &SqlitePool, plan_id: &str, step_id: &str, state: &str) {
         sqlx::query(
             "UPDATE plan_steps SET state = ?, session_id = 'sess-' || id, \
