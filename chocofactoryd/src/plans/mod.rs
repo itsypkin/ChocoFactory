@@ -1,5 +1,10 @@
 //! Checks a replacement list of pending plan steps against the graph of the
 //! retained ones.
+//!
+//! The [`launcher`] submodule is the internal launcher for the terminal tabs
+//! that plan steps run in.
+
+pub mod launcher;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
