@@ -181,7 +181,9 @@ pub fn load(repo_path: Option<&str>, pinned_cwd: Option<&str>) -> Result<PlanCon
         Err(err) => {
             let problem = match err {
                 FileRefError::Escapes => "must not be absolute or contain \"..\"",
-                FileRefError::Missing(_) => "is missing or cannot be read",
+                FileRefError::Missing(_) => {
+                    "is missing or cannot be read, or could not be confirmed as a regular file"
+                }
             };
             Err(fail(format!("{owner}: prompt path {written:?} {problem}")))
         }
@@ -569,14 +571,14 @@ roles:
                 plus("project_prompt_file: gone.md"),
                 &[
                     "project_prompt_file",
-                    "\"gone.md\" is missing or cannot be read",
+                    "\"gone.md\" is missing or cannot be read, or could not be confirmed as a regular file",
                 ],
             ),
             (
                 with("lead.md", "absent.md"),
                 &[
                     "role \"lead\"",
-                    "\"absent.md\" is missing or cannot be read",
+                    "\"absent.md\" is missing or cannot be read, or could not be confirmed as a regular file",
                 ],
             ),
         ];
