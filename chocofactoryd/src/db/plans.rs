@@ -395,8 +395,8 @@ pub async fn create(
     planner: ControlAssignment<'_>,
 ) -> Result<PlanDetail, StoreError> {
     let id = Uuid::new_v4().to_string();
-    let now = Utc::now();
     let mut tx = pool.begin().await?;
+    let now = Utc::now();
     sqlx::query(
         "INSERT INTO plans (id, project_id, title, prompt, ticket, space_id, cwd, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -974,6 +974,25 @@ pub(crate) mod tests {
         assert_eq!(plan.summary.state, PlanState::Planning);
         assert_eq!(plan.planner.role, "planner-role");
         assert_eq!((plan.follower.as_ref(), plan.steps.len()), (None, 0));
+    }
+
+    #[tokio::test]
+    async fn create_is_timed_after_the_wait_for_a_connection() {
+        let pool = connect_in_memory().await.unwrap();
+        let project = projects::create(&pool, "demo", None).await.unwrap().id;
+        // The pool's only connection.
+        let taken = pool.acquire().await.unwrap();
+        let mut creating = std::pin::pin!(try_create(&pool, &project));
+        let waits = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(creating.as_mut().poll(cx).is_pending())
+        });
+        assert!(waits.await);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let released = Utc::now();
+        drop(taken);
+        let plan = creating.await.unwrap();
+        let created = plan.summary.created_at;
+        assert!(created >= released, "{created} is before {released}");
     }
 
     #[tokio::test]
@@ -1587,9 +1606,11 @@ pub(crate) mod tests {
         claim(&pool, &id, "a", "running", MINE).await;
         exec(
             &pool,
-            "UPDATE plan_steps SET terminal = 'tab-7' WHERE id = 'a'",
+            "UPDATE plan_steps SET terminal = 'tab-7', \
+             first_opened_at = '2026-03-04T05:06:07+00:00' WHERE id = 'a'",
         )
         .await;
+        let opened = json!("2026-03-04T05:06:07+00:00");
         let flags = |plan: &PlanDetail| {
             let summary = &plan.summary;
             (summary.paused, summary.state, summary.revision)
@@ -1597,19 +1618,26 @@ pub(crate) mod tests {
 
         pause(&pool, &id).await.unwrap();
         assert_eq!(flags(&read(&pool, &id).await), (true, PlanState::Paused, 2));
+        let input = ReportBlocked {
+            session: MINE.into(),
+            reason: REASON.into(),
+        };
+        report_blocked(&pool, &id, "a", &input).await.unwrap();
+        assert_eq!(progress(&pool, &id, "a").await[8], opened);
         done(&pool, &id, "a", MINE, TEXT).await.unwrap();
-        assert_eq!(read(&pool, &id).await.summary.revision, 3);
+        assert_eq!(progress(&pool, &id, "a").await[8], opened);
+        assert_eq!(read(&pool, &id).await.summary.revision, 4);
         let edit = [step("b", &["a"]), step("c", &["b"])];
-        replace(&pool, &id, 3, &edit).await.unwrap();
+        replace(&pool, &id, 4, &edit).await.unwrap();
         let now = time("2026-06-01T00:00:00Z");
         let held = detail_at(&pool, &id, now).await.unwrap().unwrap();
-        assert_eq!(held.summary.revision, 4);
+        assert_eq!(held.summary.revision, 5);
         assert_eq!(why(&held, "b"), Some(StepReadiness::Paused));
         assert_eq!(eligible(&held), [""; 0]);
 
         resume(&pool, &id).await.unwrap();
         let resumed = detail_at(&pool, &id, now).await.unwrap().unwrap();
-        assert_eq!(flags(&resumed), (false, PlanState::Active, 5));
+        assert_eq!(flags(&resumed), (false, PlanState::Active, 6));
         assert_eq!(eligible(&resumed), ["b"]);
         assert_eq!(pending(&resumed), edit);
         let a = &resumed.steps[0];
@@ -1714,8 +1742,15 @@ pub(crate) mod tests {
         assert_eq!((why(&plan, "a"), why(&plan, "b")), (None, None));
         assert_eq!(plan.planner.state, StepState::Blocked);
         assert_eq!(plan.summary.blocked_workers, 1);
-        let listed = list(&pool, &plan.summary.project_id).await.unwrap();
-        assert_eq!(listed, [plan.summary]);
+        // A sibling plan counts only its own workers.
+        let project = &plan.summary.project_id;
+        let sibling = seed(&pool, project).await.summary.id;
+        let sibling = replace(&pool, &sibling, 0, &[step("x", &[])])
+            .await
+            .unwrap();
+        assert_eq!(sibling.summary.blocked_workers, 0);
+        let listed = list(&pool, project).await.unwrap();
+        assert_eq!(listed, [plan.summary, sibling.summary]);
 
         // An hour after `a`.
         let input = ReportDone {
