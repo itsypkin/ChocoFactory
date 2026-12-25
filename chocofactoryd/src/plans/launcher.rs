@@ -385,9 +385,11 @@ pub(crate) mod tests {
 
     /// Stands in for `hc` and `herdr-app`: logs its arguments NUL-separated,
     /// then answers from the files named after itself and its first argument.
+    /// Its `HOME` is its own directory, never the one the tests were run with.
     const RECORDER: &str = r#"#!/bin/sh
-[ "$1" = --choco-warm-up ] && exit 0
 dir=${0%/*}
+export HOME="$dir"
+[ "$1" = --choco-warm-up ] && exit 0
 call=${0##*/}.$1
 for arg in "$@"; do printf '%s\000' "$arg"; done >> "$dir/${0##*/}.log"
 pwd -P > "$dir/$call.pwd"

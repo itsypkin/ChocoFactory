@@ -5,8 +5,9 @@
 //! Every write is one transaction whose first statement is a write, so it
 //! holds SQLite's writer lock before it reads anything it decides on.
 //!
-//! A step is launched once: [`claim`] commits it as `starting` before anything
-//! is asked of the terminal, and [`record_launch`] records how that went.
+//! Only a pending step can be claimed for a launch: [`claim`] commits it as
+//! `starting` before anything is asked of the terminal, and [`record_launch`]
+//! records what was learnt of that launch.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -726,8 +727,8 @@ impl<'a> Claim<'a> {
 /// `resolve` gives for its current role and CLI are stored with it. `resolve`
 /// runs inside the transaction, only for a step that can start at `now`.
 ///
-/// A dropped call may or may not have committed. A claim that did leaves a
-/// `starting` row, which only [`crate::plans::launch::reconcile`] settles.
+/// A dropped call may or may not have committed. A claim that did has opened
+/// nothing, and leaves a `starting` row for [`crate::plans::launch::reconcile`].
 pub async fn claim<'a>(
     pool: &SqlitePool,
     plan_id: &str,
@@ -814,7 +815,8 @@ pub enum LaunchOutcome {
 
 /// Records the outcome of the launch of `session`, on a row that still has that
 /// session and is `starting`. Where a report got there first, only a missing
-/// tab address is filled in. No match is not an error: the row has moved on.
+/// tab address is filled in, if the outcome has one. An outcome that matches no
+/// write changes nothing and is not an error.
 /// A pause or cancellation does not stop the record of what happened.
 pub async fn record_launch(
     pool: &SqlitePool,

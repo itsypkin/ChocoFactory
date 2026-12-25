@@ -1,8 +1,10 @@
-//! Opens the tab of a claimed plan step, once, and records what came of it.
+//! Opens the tab of a claimed plan step and records what came of it.
 //!
-//! An open that failed or was interrupted is never repeated: the tab is looked
-//! for by its session label, and unless an agent is seen running in it the step
-//! is left blocked.
+//! A claim gets at most one open attempt. After a failed open, and for a row
+//! that is still `starting` at [`reconcile`], the tab is looked for by its
+//! session label: a `starting` row is recorded running only if an agent is seen
+//! in the tab, and blocked otherwise. A row that a report has moved on keeps
+//! what the report said.
 
 use std::path::Path;
 
@@ -15,10 +17,11 @@ use crate::plans::launcher::{Launcher, Lookup, OpenRequest, Presence};
 const INTERRUPTED: &str = "the launch was interrupted before its result was recorded";
 
 /// Opens a tab for `claim` with `prompt` and records the outcome. A step that
-/// ends up blocked is recorded, not an error.
+/// ends up blocked is recorded, not an error. The prompt is sent as
+/// [`as_argument`] gives it.
 ///
-/// Dropped before the outcome is written, this leaves the row `starting`, and
-/// maybe a tab, for [`reconcile`].
+/// Dropping this may leave a tab and writes no outcome: a row that is still
+/// `starting` stays so, for [`reconcile`].
 pub async fn launch(
     pool: &SqlitePool,
     launcher: &Launcher,
@@ -28,7 +31,8 @@ pub async fn launch(
     let plan = claim.detail();
     let session = claim.session();
     let mut argv = claim.role().argv.to_vec();
-    argv.extend(["--session-id", session, prompt].map(String::from));
+    argv.extend(["--session-id", session].map(String::from));
+    argv.push(as_argument(prompt));
     let request = OpenRequest {
         space_id: &plan.space_id,
         cwd: Path::new(&plan.cwd),
@@ -45,12 +49,25 @@ pub async fn launch(
     plans::record_launch(pool, &plan.summary.id, claim.step_id(), session, &outcome).await
 }
 
+/// `prompt` as an argument that claude and omp both take for a message. As it
+/// stands, one that starts with `-` is read as an option, one that starts with
+/// `@` names a file to omp, and a single word can name a subcommand, which
+/// claude runs even after `--`. A newline in front makes it none of these.
+fn as_argument(prompt: &str) -> String {
+    let misread = prompt.starts_with(['-', '@']) || !prompt.contains(char::is_whitespace);
+    if misread {
+        format!("\n{prompt}")
+    } else {
+        prompt.to_string()
+    }
+}
+
 /// Settles every `starting` step, of every plan, from what its tab shows now.
 /// It opens nothing. No launch may be in flight, as at daemon start: a start
 /// that is still being opened would be settled from under it.
 ///
 /// Stops at the first database error. What was recorded before it stays, and
-/// the rest is still `starting` for another call.
+/// a row that is still `starting` waits for another call.
 pub async fn reconcile(pool: &SqlitePool, launcher: &Launcher) -> Result<(), StoreError> {
     for start in plans::starting(pool).await? {
         let lookup = launcher.find(&start.session, &start.cli).await;
@@ -71,9 +88,10 @@ fn interpret(lookup: Lookup, address: Option<String>, launch_error: String) -> L
         } => {
             let reason = match presence {
                 Presence::Running => return LaunchOutcome::Running { address: found },
-                Presence::NoAgent => {
-                    format!("tab {found} is open but the agent is not running in it")
-                }
+                Presence::NoAgent => format!(
+                    "hc reported a shell in front in tab {found}, \
+                     so the agent is not confirmed running"
+                ),
                 Presence::Gone => format!("hc reported tab {found} finished or not found"),
                 Presence::Unknown(why) => {
                     format!("could not tell whether the agent is running in {found}: {why}")
@@ -100,7 +118,9 @@ fn interpret(lookup: Lookup, address: Option<String>, launch_error: String) -> L
 #[cfg(test)]
 mod tests {
     use std::error::Error as _;
+    use std::ffi::{c_int, c_void};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, LazyLock, Mutex};
     use std::time::Duration;
 
@@ -110,7 +130,10 @@ mod tests {
     };
     use chrono::Utc;
     use serde_json::{Value, json};
+    use sqlx::sqlite::SqlitePoolOptions;
     use uuid::Uuid;
+
+    use libsqlite3_sys::{SQLITE_OK, sqlite3_busy_handler};
 
     use super::*;
     use crate::db::plans::ControlAssignment;
@@ -199,6 +222,26 @@ mod tests {
             connect(&self.fixture.dir.join("plans.db")).await.unwrap()
         }
 
+        /// One connection to the same file, set up as the others are, and a
+        /// flag that goes up when a statement on it finds the file locked.
+        async fn watched(&self) -> (SqlitePool, &'static AtomicBool) {
+            let options = (*self.pool.connect_options()).clone();
+            let pool = SqlitePoolOptions::new().max_connections(1);
+            let pool = pool.connect_with(options).await.unwrap();
+            let blocked: &'static AtomicBool = Box::leak(Box::default());
+            let mut connection = pool.acquire().await.unwrap();
+            let mut handle = connection.lock_handle().await.unwrap();
+            let database = handle.as_raw_handle().as_ptr();
+            let flag = std::ptr::from_ref(blocked).cast_mut().cast();
+            // SAFETY: the connection is locked for this call, and the flag
+            // that `on_busy` is given is never freed.
+            let code = unsafe { sqlite3_busy_handler(database, Some(on_busy), flag) };
+            assert_eq!(code, SQLITE_OK);
+            drop(handle);
+            drop(connection);
+            (pool, blocked)
+        }
+
         async fn claim(&self, step: &str) -> Result<Claim<'static>, StoreError> {
             let resolve = |_: &str, _: Option<&str>| Ok(role());
             plans::claim(&self.pool, &self.plan, step, Utc::now(), resolve).await
@@ -277,6 +320,16 @@ mod tests {
             ]
             .map(String::from)
         }
+    }
+
+    /// SQLite calls this while another connection holds the lock it needs.
+    unsafe extern "C" fn on_busy(blocked: *mut c_void, tries: c_int) -> c_int {
+        // SAFETY: `watched` passes an `AtomicBool` that is never freed.
+        let blocked = unsafe { &*blocked.cast::<AtomicBool>() };
+        blocked.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(10));
+        // Try again, for up to a minute or so.
+        c_int::from(tries < 6000)
     }
 
     /// The refusal of a claim that must not have been given.
@@ -382,24 +435,29 @@ mod tests {
             rig.open(PLANNER_ID).await;
             let revision = rig.detail().await.summary.revision;
             let other = rig.connect().await;
+            let (claimant, blocked) = rig.watched().await;
             let mut writer = other.begin().await.unwrap();
             sqlx::raw_sql(change).execute(&mut *writer).await.unwrap();
 
             let asked = Arc::new(Mutex::new(Vec::new()));
-            let (started, start) = tokio::sync::oneshot::channel();
-            let (pool, plan, seen) = (rig.pool.clone(), rig.plan.clone(), asked.clone());
+            let (plan, seen) = (rig.plan.clone(), asked.clone());
             let claim = tokio::spawn(async move {
-                started.send(()).unwrap();
-                plans::claim(&pool, &plan, "a", Utc::now(), |name, cli| {
+                plans::claim(&claimant, &plan, "a", Utc::now(), |name, cli| {
                     let wanted = (name.to_string(), cli.map(String::from));
                     seen.lock().unwrap().push(wanted);
                     Ok(role())
                 })
                 .await
             });
-            start.await.unwrap();
-            // Time to reach the lock the writer holds.
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // The writer commits only after a statement of the claim has found
+            // the file locked, or the claim is over without having waited.
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !blocked.load(Ordering::SeqCst) && !claim.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the claim neither waited nor ended");
             writer.commit().await.unwrap();
             let result = tokio::time::timeout(Duration::from_secs(60), claim).await;
             let result = result.expect("the claim is stuck").unwrap();
@@ -421,6 +479,31 @@ mod tests {
                 let argv = serde_json::to_string(&*ARGV).unwrap();
                 assert_eq!((&row["cli"], &row["argv"]), (&json!("omp"), &json!(argv)));
             }
+            assert!(blocked.load(Ordering::SeqCst), "the claim never waited");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prompt_is_never_read_as_anything_else() {
+        let steps = ["a", "b", "c", "d", "e"];
+        let prompts = [
+            ("- first, read the brief", "\n- first, read the brief"),
+            ("@notes.md and then build", "\n@notes.md and then build"),
+            ("mcp", "\nmcp"),
+            ("--help", "\n--help"),
+            ("Build - it @ once", "Build - it @ once"),
+        ];
+        let rig = Rig::new(&steps).await;
+        rig.open(FOLLOWER_ID).await;
+        rig.reply("hc.run", "0", json!({ "address": "t49", "state": "live" }));
+        for (step, (prompt, sent)) in steps.into_iter().zip(prompts) {
+            let claim = rig.claim(step).await.unwrap();
+            let session = claim.session().to_string();
+            let launcher = &rig.fixture.launcher;
+            launch(&rig.pool, launcher, claim, prompt).await.unwrap();
+            let log = rig.fixture.log("hc");
+            let end = ["--session-id", &session, sent].map(String::from);
+            assert_eq!(log[log.len() - 3..], end, "{prompt:?}");
         }
     }
 
@@ -663,7 +746,8 @@ mod tests {
                 }
                 _ => {
                     rig.show_tab(step, "t9", &["/bin/zsh", "-l"]).await;
-                    let reason = "tab t9 is open but the agent is not running in it";
+                    let reason = "hc reported a shell in front in tab t9, so the agent is \
+                                  not confirmed running";
                     ("t9", reason.to_string())
                 }
             };

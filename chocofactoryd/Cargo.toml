@@ -34,6 +34,8 @@ uuid = { workspace = true }
 [dev-dependencies]
 chocofactory-test-support = { workspace = true }
 futures-util = { workspace = true }
+# For a test that has to know when a statement waits for SQLite's lock.
+libsqlite3-sys = { version = "0.30", default-features = false }
 reqwest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { workspace = true }

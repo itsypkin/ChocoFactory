@@ -3,7 +3,7 @@
 //!
 //! The [`launcher`] submodule is the internal launcher for the terminal tabs
 //! that plan steps run in, and [`launch`] starts a claimed step with it and
-//! settles the starts that were interrupted.
+//! settles the rows an interrupted start left `starting`.
 
 pub mod config;
 pub mod launch;
