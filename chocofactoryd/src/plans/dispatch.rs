@@ -1127,5 +1127,13 @@ roles:
         let found = failures(&log);
         assert_eq!(found.len(), 16, "{found:?}");
         assert!(found[15].contains("operation=\"read plan\""), "{found:?}");
+
+        // A second request to shut down leaves the first one's instant.
+        request_stop(&world._stop);
+        let first = *world._stop.borrow();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        request_stop(&world._stop);
+        assert_eq!(*world._stop.borrow(), first, "first stop instant");
+        assert!(first.is_some());
     }
 }
