@@ -17,11 +17,16 @@ use crate::plans::launcher::{Launcher, Lookup, OpenRequest, Presence};
 const INTERRUPTED: &str = "the launch was interrupted before its result was recorded";
 
 /// Opens a tab for `claim` with `prompt` and records the outcome. A step that
-/// ends up blocked is recorded, not an error. The prompt is sent as
-/// [`as_argument`] gives it.
+/// ends up blocked is recorded, not an error.
 ///
-/// Dropping this may leave a tab and writes no outcome: a row that is still
-/// `starting` stays so, for [`reconcile`].
+/// `prompt` is passed as it is, as the last argument, and the agent's own
+/// command line reads it: one that starts with `-` is taken for an option, one
+/// that starts with `@` names a file to omp, and a single word can name a
+/// subcommand. The caller has to compose a prompt that is none of these.
+///
+/// Dropping this may leave a tab. A drop before the outcome's commit is sent
+/// records nothing; a commit already sent may still land. [`reconcile`] settles
+/// only a row that is still `starting`.
 pub async fn launch(
     pool: &SqlitePool,
     launcher: &Launcher,
@@ -32,7 +37,7 @@ pub async fn launch(
     let session = claim.session();
     let mut argv = claim.role().argv.to_vec();
     argv.extend(["--session-id", session].map(String::from));
-    argv.push(as_argument(prompt));
+    argv.push(prompt.to_string());
     let request = OpenRequest {
         space_id: &plan.space_id,
         cwd: Path::new(&plan.cwd),
@@ -47,19 +52,6 @@ pub async fn launch(
         }
     };
     plans::record_launch(pool, &plan.summary.id, claim.step_id(), session, &outcome).await
-}
-
-/// `prompt` as an argument that claude and omp both take for a message. As it
-/// stands, one that starts with `-` is read as an option, one that starts with
-/// `@` names a file to omp, and a single word can name a subcommand, which
-/// claude runs even after `--`. A newline in front makes it none of these.
-fn as_argument(prompt: &str) -> String {
-    let misread = prompt.starts_with(['-', '@']) || !prompt.contains(char::is_whitespace);
-    if misread {
-        format!("\n{prompt}")
-    } else {
-        prompt.to_string()
-    }
 }
 
 /// Settles every `starting` step, of every plan, from what its tab shows now.
@@ -484,25 +476,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_prompt_is_never_read_as_anything_else() {
-        let steps = ["a", "b", "c", "d", "e"];
-        let prompts = [
-            ("- first, read the brief", "\n- first, read the brief"),
-            ("@notes.md and then build", "\n@notes.md and then build"),
-            ("mcp", "\nmcp"),
-            ("--help", "\n--help"),
-            ("Build - it @ once", "Build - it @ once"),
-        ];
+    async fn a_prompt_is_passed_unchanged() {
+        let steps = ["a", "b", "c"];
+        let prompts = ["hello", "- a list item", "@notes.md and then build"];
         let rig = Rig::new(&steps).await;
         rig.open(FOLLOWER_ID).await;
         rig.reply("hc.run", "0", json!({ "address": "t49", "state": "live" }));
-        for (step, (prompt, sent)) in steps.into_iter().zip(prompts) {
+        for (step, prompt) in steps.into_iter().zip(prompts) {
             let claim = rig.claim(step).await.unwrap();
             let session = claim.session().to_string();
             let launcher = &rig.fixture.launcher;
             launch(&rig.pool, launcher, claim, prompt).await.unwrap();
             let log = rig.fixture.log("hc");
-            let end = ["--session-id", &session, sent].map(String::from);
+            let end = ["--session-id", &session, prompt].map(String::from);
             assert_eq!(log[log.len() - 3..], end, "{prompt:?}");
         }
     }
