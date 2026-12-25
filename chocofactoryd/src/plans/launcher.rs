@@ -511,16 +511,17 @@ pub(crate) mod tests {
             .await
         }
 
-        fn kill_escaped(&self) {
+        /// Kills the process an `.escape` fake left behind, if there is one.
+        fn kill_escaped(&self) -> bool {
             let file = self.dir.join("escaped");
-            let pid: i32 = std::fs::read_to_string(&file)
-                .expect("the fake started its process")
-                .trim()
-                .parse()
-                .unwrap();
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                return false;
+            };
+            let pid: i32 = text.trim().parse().unwrap();
             // SAFETY: only signals the process this test's script started.
             unsafe { libc::kill(pid, libc::SIGKILL) };
             std::fs::remove_file(file).unwrap();
+            true
         }
 
         /// Inspects a tab `hc get` describes as `tab`, as our claude session.
@@ -544,6 +545,8 @@ pub(crate) mod tests {
 
     impl Drop for Fixture {
         fn drop(&mut self) {
+            // A test that failed midway leaves nothing running.
+            self.kill_escaped();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -868,7 +871,7 @@ pub(crate) mod tests {
         assert!(error.reason.contains("timed out"), "{error}");
         assert_eq!(error.address.as_deref(), Some("t49"));
         assert!(log.text().contains("gave up waiting"), "{}", log.text());
-        fixture.kill_escaped();
+        assert!(fixture.kill_escaped());
 
         // Cancelled while a timed-out helper's output is still being read.
         let cancel = fixture.cancellable();
@@ -879,7 +882,7 @@ pub(crate) mod tests {
         });
         let error = error.unwrap_err();
         assert!(error.reason.contains(CANCELLED), "{error}");
-        fixture.kill_escaped();
+        assert!(fixture.kill_escaped());
 
         fixture.launcher.open_timeout = LOAD_ALLOWANCE;
         let cancel = fixture.cancellable();
@@ -889,7 +892,7 @@ pub(crate) mod tests {
         });
         let error = error.unwrap_err();
         assert!(error.reason.contains(CANCELLED), "{error}");
-        fixture.kill_escaped();
+        assert!(fixture.kill_escaped());
 
         cancels_its_helpers().await;
     }
