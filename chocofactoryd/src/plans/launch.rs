@@ -20,9 +20,9 @@ const INTERRUPTED: &str = "the launch was interrupted before its result was reco
 /// ends up blocked is recorded, not an error.
 ///
 /// `prompt` is passed as it is, as the last argument, and the agent's own
-/// command line reads it: one that starts with `-` is taken for an option, one
-/// that starts with `@` names a file to omp, and a single word can name a
-/// subcommand. The caller has to compose a prompt that is none of these.
+/// command line reads it: a leading `-` can be taken for an option, a leading
+/// `@` for a file (by omp), and a single word for a subcommand. The caller has
+/// to compose a prompt that the selected CLI reads as text.
 ///
 /// Dropping this may leave a tab. A drop before the outcome's commit is sent
 /// records nothing; a commit already sent may still land. [`reconcile`] settles
