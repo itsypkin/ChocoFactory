@@ -1,6 +1,6 @@
 //! Runs a command to completion (design §5.2, P2-1): a workflow stage's
 //! command through [`run`], or an already built [`Command`] through
-//! `run_cancellable` for a caller that may have to take it back.
+//! `run_command`.
 //!
 //! Its own module rather than a private helper in `engine.rs` because
 //! P2-2's `poll` stage kind needs exactly this runner, just invoked
@@ -26,11 +26,8 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
-use tokio::sync::watch;
 
-use crate::proc_table::ProcEntry;
 use crate::workflow_def::ShellCommand;
 
 /// What a command did. Note this is the *success* type even when the
@@ -290,9 +287,13 @@ pub async fn run(
     run_command(cmd, cwd, timeout).await
 }
 
-/// How every command here is started: in `cwd`, with no input, its output
-/// piped, and in a process group of its own.
-fn prepare(cmd: &mut Command, cwd: &Path) {
+/// Runs an already built command in `cwd` to completion. The command's
+/// program, arguments and environment are the caller's.
+pub(crate) async fn run_command(
+    mut cmd: Command,
+    cwd: &Path,
+    timeout: Option<Duration>,
+) -> Result<ShellOutcome, ShellError> {
     cmd.current_dir(cwd)
         // Nothing is ever written to a stage command's stdin, and leaving
         // it inherited would let a command that reads stdin block forever
@@ -317,16 +318,6 @@ fn prepare(cmd: &mut Command, cwd: &Path) {
         // parking the interrupted task.
         .process_group(0)
         .kill_on_drop(true);
-}
-
-/// Runs an already built command in `cwd` to completion. The command's
-/// program, arguments and environment are the caller's.
-pub(crate) async fn run_command(
-    mut cmd: Command,
-    cwd: &Path,
-    timeout: Option<Duration>,
-) -> Result<ShellOutcome, ShellError> {
-    prepare(&mut cmd, cwd);
 
     let started = Instant::now();
     let mut child = cmd.spawn().map_err(ShellError::Spawn)?;
@@ -413,144 +404,6 @@ pub(crate) async fn run_command(
     })
 }
 
-/// Whether `cancel` has been asked for.
-pub(crate) fn is_cancelled(cancel: &Option<watch::Receiver<bool>>) -> bool {
-    cancel.as_ref().is_some_and(|cancel| *cancel.borrow())
-}
-
-/// Resolves when `cancel` is asked for, or its sender is gone. Never without
-/// a receiver.
-async fn cancelled(cancel: &Option<watch::Receiver<bool>>) {
-    let Some(cancel) = cancel else {
-        return std::future::pending().await;
-    };
-    let mut cancel = cancel.clone();
-    let _ = cancel.wait_for(|cancel| *cancel).await;
-}
-
-/// Appends what `pipe` has next to `into`, and closes it at its end.
-async fn read_some(
-    pipe: &mut Option<impl AsyncRead + Unpin>,
-    into: &mut Vec<u8>,
-) -> std::io::Result<()> {
-    if let Some(reader) = pipe
-        && reader.read_buf(into).await? == 0
-    {
-        *pipe = None;
-    }
-    Ok(())
-}
-
-/// SIGKILLs the group that `group` guards and returns only once `table` shows
-/// no live member of it, signalling again and saying so every [`REAP_GRACE`]
-/// for as long as it does not.
-///
-/// The group's leader must not have been reaped yet: that keeps the group's ID
-/// from having been given to anything else.
-async fn end_group(group: &mut ProcessGroup, table: impl Fn() -> std::io::Result<Vec<ProcEntry>>) {
-    let Some(pid) = group.0.take() else {
-        return;
-    };
-    loop {
-        // Classified and logged inside; the table below is what decides.
-        let _ = kill_group(pid);
-        let signalled = tokio::time::Instant::now();
-        loop {
-            let live = table().map(|table| live_members(&table, pid as i32));
-            if matches!(live, Ok(0)) {
-                return;
-            }
-            if signalled.elapsed() >= REAP_GRACE {
-                tracing::error!(
-                    pgid = pid,
-                    ?live,
-                    "a killed helper's process group is still not confirmed gone; signalling it again"
-                );
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-}
-
-/// [`run_command`] for a caller that can take the command back. `Ok(None)`
-/// means `cancel` was asked for before the command was over: either it was
-/// never started, or its process group was SIGKILLed, the process table then
-/// showed no live member of the group, and the command was reaped. Output that
-/// something outside the group still holds open is discarded.
-///
-/// A timeout ends the group the same way, and then reports as [`run_command`]
-/// does, except that `escaped` keeps what had been read.
-pub(crate) async fn run_cancellable(
-    mut cmd: Command,
-    cwd: &Path,
-    limit: Duration,
-    cancel: Option<watch::Receiver<bool>>,
-) -> Result<Option<ShellOutcome>, ShellError> {
-    if is_cancelled(&cancel) {
-        return Ok(None);
-    }
-    prepare(&mut cmd, cwd);
-    let table = || crate::proc_table::read(None);
-
-    let started = Instant::now();
-    let mut child = cmd.spawn().map_err(ShellError::Spawn)?;
-    let mut group = ProcessGroup::armed(child.id());
-    let (mut stdout_pipe, mut stderr_pipe) = (child.stdout.take(), child.stderr.take());
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let deadline = tokio::time::sleep(limit);
-    tokio::pin!(deadline);
-    let mut timed_out = false;
-
-    // The command is waited for only once both pipes are closed, so it is
-    // unreaped, and its group ID its own, whenever the group is signalled.
-    let status = loop {
-        tokio::select! {
-            biased;
-            () = cancelled(&cancel) => {
-                end_group(&mut group, table).await;
-                child.wait().await.map_err(ShellError::Io)?;
-                return Ok(None);
-            }
-            () = &mut deadline => {
-                if timed_out {
-                    break None;
-                }
-                timed_out = true;
-                end_group(&mut group, table).await;
-                deadline.as_mut().reset(tokio::time::Instant::now() + REAP_GRACE);
-            }
-            read = read_some(&mut stdout_pipe, &mut stdout), if stdout_pipe.is_some() => {
-                read.map_err(ShellError::Io)?;
-            }
-            read = read_some(&mut stderr_pipe, &mut stderr), if stderr_pipe.is_some() => {
-                read.map_err(ShellError::Io)?;
-            }
-            status = child.wait(), if stdout_pipe.is_none() && stderr_pipe.is_none() => {
-                break Some(status.map_err(ShellError::Io)?);
-            }
-        }
-    };
-    group.disarm();
-    if status.is_none() {
-        tracing::warn!(
-            grace_secs = REAP_GRACE.as_secs(),
-            "gave up waiting for a timed-out command's output; something it started may still be running"
-        );
-    }
-
-    Ok(Some(ShellOutcome {
-        exit_code: status
-            .filter(|_| !timed_out)
-            .and_then(|status| status.code()),
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        duration: started.elapsed(),
-        timed_out,
-        escaped: status.is_none(),
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     // --- group-kill outcomes ---------------------------------------------
@@ -581,54 +434,17 @@ mod tests {
         child.wait().unwrap();
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_live_group_is_killed() {
+    #[test]
+    fn a_live_group_is_killed() {
         let mut child = in_own_group(std::process::Command::new("sleep").arg("600"));
         let pgid = child.id();
         wait_for_table("the child to run", |t| live_members(t, pgid as i32) == 1);
         assert!(matches!(kill_group(pgid), GroupKill::Killed(1)));
         child.wait().unwrap();
-
-        // A group is over only once the table says so: not when the table
-        // can't be read, nor while it still shows a member.
-        let child = in_own_group(std::process::Command::new("sleep").arg("600"));
-        let mut group = ProcessGroup::armed(Some(child.id()));
-        let member = ProcEntry {
-            pid: 1,
-            ppid: 1,
-            pgid: child.id() as i32,
-            sid: 1,
-            uid: 0,
-            start: 1,
-            zombie: false,
-            comm: "stuck".into(),
-            marker: crate::proc_table::MarkerStatus::NotChecked,
-        };
-        let log = LogBuf::default();
-        let _capture = log.capture();
-        let asked = tokio::time::Instant::now();
-        let gone_after = REAP_GRACE + Duration::from_secs(1);
-        end_group(&mut group, || {
-            if asked.elapsed() < Duration::from_secs(1) {
-                Err(std::io::Error::other("no table"))
-            } else if asked.elapsed() < gone_after {
-                Ok(vec![member.clone()])
-            } else {
-                Ok(Vec::new())
-            }
-        })
-        .await;
-        assert!(asked.elapsed() >= gone_after, "{:?}", asked.elapsed());
-        assert!(
-            log.text().contains("still not confirmed gone"),
-            "{}",
-            log.text()
-        );
-        assert_eq!(reaped_signal(child), Some(libc::SIGKILL));
     }
 
-    #[tokio::test]
-    async fn a_zombie_leader_with_a_live_member_kills_the_member() {
+    #[test]
+    fn a_zombie_leader_with_a_live_member_kills_the_member() {
         let mut child =
             in_own_group(std::process::Command::new("sh").args(["-c", "sleep 600 & exit 0"]));
         let pgid = child.id();
@@ -640,18 +456,6 @@ mod tests {
         assert!(matches!(kill_group(pgid), GroupKill::Killed(1)));
         wait_for_table("the member to die", |t| live_members(t, pgid as i32) == 0);
         child.wait().unwrap();
-
-        // The cancellable runner times such a command out, and reports no exit
-        // code even though the leader exited 0.
-        let mut command = Command::new("sh");
-        command.args(["-c", "sleep 600 & exit 0"]);
-        let limit = Duration::from_secs(2);
-        let outcome = run_cancellable(command, Path::new("/"), limit, None).await;
-        let outcome = outcome.unwrap().expect("nothing cancelled it");
-        assert_eq!(
-            (outcome.exit_code, outcome.timed_out, outcome.escaped),
-            (None, true, false)
-        );
     }
 
     /// The signal of a reaped leader.
@@ -775,7 +579,6 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::test_support::LogBuf;
 
     fn inline(line: &str) -> ShellCommand {
         ShellCommand::Inline(line.to_string())

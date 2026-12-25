@@ -3370,33 +3370,29 @@ async fn shutdown_drains_then_cancels_owned_launch() {
 
     daemon.signal(libc::SIGTERM);
     let signalled = std::time::Instant::now();
-    let (mut gone, mut released) = (None, None);
-    while (gone.is_none() || released.is_none()) && signalled.elapsed() < Duration::from_secs(20) {
-        // The lock first: what is live afterwards was live at the handover.
-        let free = released.is_none() && lock_is_released(&world.home);
-        let live = live_processes(&[helper, child]);
-        if gone.is_none() && live.is_empty() {
-            gone = Some(signalled.elapsed());
+    // Both timed from the signal, so the time HTTP takes can't hide a late kill.
+    let ((status, exited), died) = tokio::join!(
+        async { (daemon.exit().await, signalled.elapsed()) },
+        async {
+            let gone = world
+                .within(Duration::from_secs(20), async || {
+                    live_processes(&[helper, child]).is_empty()
+                })
+                .await;
+            gone.then(|| signalled.elapsed())
         }
-        if free {
-            released = Some((signalled.elapsed(), live));
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    eprintln!("signal to helper group gone: {gone:?}; to lock released: {released:?}");
-    let gone = gone.expect("owned helper/group gone by lock handover and within deadline");
+    );
+    eprintln!("signal to helper group gone: {died:?}; to daemon exit: {exited:?}");
+    let died = died.expect("the owned helper's group was not killed");
     assert!(
-        gone < Duration::from_secs(8),
-        "signal-to-helper exit below eight seconds: {gone:?}"
+        died < exited + Duration::from_secs(2),
+        "helper dead shortly after the daemon exits: {died:?}, {exited:?}"
     );
-    assert!(gone >= Duration::from_millis(4500), "no grace: {gone:?}");
-    let (_, live) = released.expect("the lock was not released");
-    assert_eq!(
-        live,
-        Vec::<String>::new(),
-        "owned helper/group gone by lock handover"
+    assert!(
+        died < Duration::from_secs(8),
+        "signal-to-helper exit below eight seconds: {died:?}"
     );
-    let status = daemon.exit().await;
+    assert!(died >= Duration::from_millis(4500), "no grace: {died:?}");
     assert!(status.success(), "{status:?}");
     daemon.logs("did not drain").await;
     drop(stalled);

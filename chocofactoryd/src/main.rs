@@ -350,7 +350,8 @@ async fn main() {
     // Kill every shell/poll runner's process group *before* releasing the
     // lock, so a successor never overlaps with live runners of this daemon.
     engine.abort_all_detached_runners().await;
-    // The plan loop too: it returns once it holds no live helper.
+    // The plan loop too: it returns with its launch recorded, or with the
+    // helper of one still in flight killed.
     if let Err(err) = plan_loop.await {
         tracing::error!(%err, "the plan loop ended abnormally");
     }

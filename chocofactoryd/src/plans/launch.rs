@@ -4,8 +4,7 @@
 //! that is still `starting` at [`reconcile`], the tab is looked for by its
 //! session label: a `starting` row is recorded running only if an agent is seen
 //! in the tab, and blocked otherwise. A row that a report has moved on keeps
-//! what the report said. A launcher that is cancelled before it can say
-//! leaves the row `starting`.
+//! what the report said.
 
 use std::path::Path;
 
@@ -27,8 +26,7 @@ const INTERRUPTED: &str = "the launch was interrupted before its result was reco
 ///
 /// Dropping this may leave a tab. A drop before the outcome's commit is sent
 /// records nothing; a commit already sent may still land. [`reconcile`] settles
-/// only a row that is still `starting`, which is also what a cancelled
-/// launcher leaves: a cancelled open is not a failed one.
+/// only a row that is still `starting`.
 pub async fn launch(
     pool: &SqlitePool,
     launcher: &Launcher,
@@ -50,10 +48,7 @@ pub async fn launch(
         Ok(address) => LaunchOutcome::Running { address },
         Err(error) => {
             let lookup = launcher.find(session, claim.role().cli).await;
-            match interpret(lookup, error.address.clone(), error.to_string()) {
-                Some(outcome) => outcome,
-                None => return Ok(()),
-            }
+            interpret(lookup, error.address.clone(), error.to_string())
         }
     };
     plans::record_launch(pool, &plan.summary.id, claim.step_id(), session, &outcome).await
@@ -73,8 +68,7 @@ pub struct ReconcileError {
 /// that is still being opened would be settled from under it.
 ///
 /// Stops at the first database error. What was recorded before it stays, and
-/// a row that is still `starting` waits for another call. A cancelled launcher
-/// leaves the rows it has no answer for `starting`.
+/// a row that is still `starting` waits for another call.
 pub async fn reconcile(pool: &SqlitePool, launcher: &Launcher) -> Result<(), ReconcileError> {
     let starts = plans::starting(pool).await;
     let starts = starts.map_err(|error| ReconcileError {
@@ -83,9 +77,7 @@ pub async fn reconcile(pool: &SqlitePool, launcher: &Launcher) -> Result<(), Rec
     })?;
     for start in starts {
         let lookup = launcher.find(&start.session, &start.cli).await;
-        let Some(outcome) = interpret(lookup, None, INTERRUPTED.to_string()) else {
-            return Ok(());
-        };
+        let outcome = interpret(lookup, None, INTERRUPTED.to_string());
         let (plan, step) = (&start.plan_id, &start.step_id);
         plans::record_launch(pool, plan, step, &start.session, &outcome)
             .await
@@ -98,20 +90,15 @@ pub async fn reconcile(pool: &SqlitePool, launcher: &Launcher) -> Result<(), Rec
 }
 
 /// What a lookup says of a launch whose outcome is not known. A found tab's
-/// address counts before `address`, the one the failed open named. `None`: the
-/// lookup was cancelled, which says nothing.
-fn interpret(
-    lookup: Lookup,
-    address: Option<String>,
-    launch_error: String,
-) -> Option<LaunchOutcome> {
+/// address counts before `address`, the one the failed open named.
+fn interpret(lookup: Lookup, address: Option<String>, launch_error: String) -> LaunchOutcome {
     let (address, reason) = match lookup {
         Lookup::One {
             address: found,
             presence,
         } => {
             let reason = match presence {
-                Presence::Running => return Some(LaunchOutcome::Running { address: found }),
+                Presence::Running => return LaunchOutcome::Running { address: found },
                 Presence::NoAgent => format!(
                     "hc reported a shell in front in tab {found}, \
                      so the agent is not confirmed running"
@@ -131,13 +118,12 @@ fn interpret(
             address,
             format!("could not identify this session's tab: {why}"),
         ),
-        Lookup::Cancelled => return None,
     };
-    Some(LaunchOutcome::Blocked {
+    LaunchOutcome::Blocked {
         address,
         reason,
         launch_error,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -772,36 +758,5 @@ mod tests {
             (&json!("running"), &json!("t49"))
         );
         assert_eq!(rig.detail().await.summary.state, PlanState::Cancelled);
-
-        // A launcher cancelled during the lookup after a failed open, or
-        // during recovery, records nothing: the row stays `starting`.
-        let mut rig = Rig::new(&["a", "b"]).await;
-        rig.open(FOLLOWER_ID).await;
-        rig.reply("hc.run", "1", json!({ "address": "t50", "state": "live" }));
-        rig.fixture.set("hc.ls.hang", "");
-        let cancel = rig.fixture.cancellable();
-        let claim = rig.claim("a").await.unwrap();
-        let launcher = rig.fixture.launcher.clone();
-        let (launched, ()) = tokio::join!(launch(&rig.pool, &launcher, claim, "Work"), async {
-            rig.fixture.published("pid").await;
-            cancel.send_replace(true);
-        });
-        launched.unwrap();
-        let row = rig.row("a").await;
-        assert_eq!(
-            (&row["state"], &row["reason"]),
-            (&json!("starting"), &Value::Null),
-            "a guessed blocker"
-        );
-
-        std::fs::remove_file(rig.fixture.dir.join("pid")).unwrap();
-        let cancel = rig.fixture.cancellable();
-        let launcher = rig.fixture.launcher.clone();
-        let (settled, ()) = tokio::join!(reconcile(&rig.pool, &launcher), async {
-            rig.fixture.published("pid").await;
-            cancel.send_replace(true);
-        });
-        settled.unwrap();
-        assert_eq!(rig.row("a").await, row);
     }
 }

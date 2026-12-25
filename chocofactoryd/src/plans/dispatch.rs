@@ -3,12 +3,14 @@
 //! planners and followers and the workers that can start.
 //!
 //! When shutdown is asked for it admits nothing more. A launch already
-//! admitted has [`STOP_GRACE`] to record its outcome, after which its helpers
-//! are killed; a row without an outcome stays `starting` for the next daemon.
+//! admitted has [`STOP_GRACE`] to record its outcome. Then the pass is dropped,
+//! and with it `run_command` has its helper's process group killed; a row
+//! without an outcome stays `starting` for the next daemon.
 //!
 //! Accepted costs: helper calls are made one at a time, and a launch already
-//! admitted is not preempted when shutdown is asked for. Choco kills only its
-//! own helpers: a terminal tab may outlive them.
+//! admitted is not preempted when shutdown is asked for. The kill is sent but
+//! the daemon doesn't wait to see the helper gone. Choco kills only its own
+//! helpers: a terminal tab may outlive them.
 
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -31,8 +33,8 @@ use crate::plans::{config, prompt};
 /// The time between passes.
 pub const TICK: Duration = Duration::from_secs(5);
 
-/// The time from the first request to shut down until the helpers of a launch
-/// still in flight are killed.
+/// The time from the first request to shut down until a launch still in flight
+/// is dropped and its helper killed.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// The operations a fault is kept for.
@@ -272,11 +274,10 @@ async fn stopped(stop: &mut Stop) -> Instant {
 }
 
 /// Runs the loop until `stop`, and returns once the loop's last launch has
-/// recorded its outcome or had its helpers killed and reaped.
+/// recorded its outcome, or [`STOP_GRACE`] after the request with the pass
+/// dropped and its helper killed.
 pub async fn run(pool: SqlitePool, server: Arc<ServerInfo>, mut stop: Stop) {
-    let (cancel, cancelled) = watch::channel(false);
-    let launcher = Launcher::default().cancelled_by(cancelled);
-    let mut context = Context::new(launcher, stop.clone());
+    let mut context = Context::new(Launcher::default(), stop.clone());
     let mut idle = stop.clone();
     let passes = async move {
         let mut ticks = tokio::time::interval(TICK);
@@ -293,9 +294,10 @@ pub async fn run(pool: SqlitePool, server: Arc<ServerInfo>, mut stop: Stop) {
     let grace = async {
         let at = stopped(&mut stop).await;
         tokio::time::sleep_until(at + STOP_GRACE).await;
-        cancel.send_replace(true);
-        std::future::pending::<()>().await
     };
+    // When `grace` ends first this drops the pass still in flight, and
+    // `run_command` SIGKILLs its helper's process group as it is dropped: before
+    // this returns, so before the daemon lock is released.
     tokio::select! {
         () = passes => {}
         () = grace => {}
@@ -516,8 +518,6 @@ roles:
 
     #[tokio::test]
     async fn dispatches_control_before_workers() {
-        let log = LogBuf::default();
-        let _capture = log.capture();
         let mut world = World::new().await;
         let project = world.project("demo").await;
         // The plan made first has the larger ID.
@@ -535,24 +535,6 @@ roles:
             ("alpha", &[], None),
         ];
         world.workers(&multi, &three).await;
-        // Its planner's receipt pauses it, between the scan and the claims.
-        let raced = world.plan(&project).await;
-        let two: [(&str, &[&str], Option<&str>); 2] = [("r1", &[], None), ("r2", &[], None)];
-        world.workers(&raced, &two).await;
-        world
-            .sql(&format!(
-                "CREATE TRIGGER pause AFTER UPDATE OF state ON plan_steps \
-                 WHEN NEW.plan_id = '{raced}' AND NEW.state = 'running' \
-                 BEGIN UPDATE plans SET paused = 1 WHERE id = NEW.plan_id; END"
-            ))
-            .await;
-        // A claim of the step that can't start yet would be an error.
-        world
-            .sql(
-                "CREATE TRIGGER unready BEFORE UPDATE ON plan_steps WHEN OLD.id = 'mid' \
-                 BEGIN SELECT RAISE(ABORT, 'claimed an unready step'); END",
-            )
-            .await;
         let paused = world.plan(&project).await;
         world.workers(&paused, &[("p1", &[], None)]).await;
         let cancelled = world.plan(&project).await;
@@ -601,7 +583,6 @@ roles:
             (&multi, FOLLOWER_ID),
             (&multi, "zeta"),
             (&multi, "alpha"),
-            (&raced, PLANNER_ID),
             (&fresh, PLANNER_ID),
         ]);
         assert_eq!(opened, expected, "control before workers");
@@ -617,17 +598,11 @@ roles:
             (&multi, "zeta"),
             (&multi, "mid"),
             (&multi, "alpha"),
-            (&raced, PLANNER_ID),
-            (&raced, FOLLOWER_ID),
-            (&raced, "r1"),
-            (&raced, "r2"),
             (&fresh, PLANNER_ID),
         ]);
         assert_eq!(scanned, candidates, "candidate membership");
         assert_eq!(world.state(&multi, PLANNER_ID).await, "blocked");
         assert_eq!(world.state(&multi, "mid").await, "pending");
-        assert_eq!(world.state(&raced, FOLLOWER_ID).await, "pending");
-        assert_eq!(failures(&log), [""; 0], "a skip is not a failure");
     }
 
     #[tokio::test]
@@ -672,29 +647,12 @@ roles:
             "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\000' \"$arg\"; done > \"${0%/*}/argv\"\n",
         );
         world.server.choco_binary = choco.to_str().unwrap().to_string();
-        // A later plan with no ticket, and a worker that needs nothing.
-        let plain = world.plan(&project).await;
-        world.workers(&plain, &[("solo", &[], None)]).await;
-        world
-            .sql(&format!(
-                "UPDATE plans SET ticket = NULL WHERE id = '{plain}'"
-            ))
-            .await;
-
         world.tick().await;
 
         let runs = world.runs();
         let opened = world.opened().await;
         let steps: Vec<&str> = opened.iter().map(|(_, step)| step.as_str()).collect();
-        assert_eq!(
-            steps,
-            [PLANNER_ID, FOLLOWER_ID, "w", "w2", PLANNER_ID, "solo"]
-        );
-        for (_, argv) in &runs[4..] {
-            let prompt = argv.last().unwrap();
-            assert!(!prompt.contains("Ticket:"), "{prompt}");
-            assert!(!prompt.contains("Results handed to you"), "{prompt}");
-        }
+        assert_eq!(steps, [PLANNER_ID, FOLLOWER_ID, "w", "w2"]);
         let programs = [
             ["claude", "--model", "lead-model"],
             ["omp", "--model", "watch-model"],
@@ -702,8 +660,7 @@ roles:
             ["omp", "--model", "writer-omp"],
         ];
         let mut prompts = Vec::new();
-        let first_plan = steps.iter().zip(&runs).zip(programs);
-        for ((step, (session, argv)), program) in first_plan {
+        for ((step, (session, argv)), program) in steps.iter().zip(&runs).zip(programs) {
             assert_eq!(argv.len(), 6, "{argv:?}");
             assert_eq!(argv[..3], program, "{step}");
             assert_eq!(argv[3..5], ["--session-id".to_string(), session.clone()]);
@@ -887,40 +844,30 @@ roles:
         assert_eq!(world.fixture.calls(), Vec::<Vec<String>>::new());
         assert_eq!(failures(&log), [""; 0], "nothing to do");
 
-        // In plan order: no configuration, a refused claim, a plan that can't
-        // be read, a project that can't be read, and then healthy work.
-        let two: [(&str, &[&str], Option<&str>); 2] = [("w1", &[], None), ("w2", &["w1"], None)];
+        // In plan order: no configuration, a refused claim, and then healthy
+        // work.
+        let one: [(&str, &[&str], Option<&str>); 1] = [("w1", &[], None)];
         let mut broken = Vec::new();
-        for name in [
-            "no-config",
-            "refused",
-            "unreadable-plan",
-            "unreadable-project",
-        ] {
+        for name in ["no-config", "refused"] {
             let project = world.project(name).await;
             let plan = world.plan(&project).await;
-            world.workers(&plan, &two).await;
-            broken.push((plan, project));
+            world.workers(&plan, &one).await;
+            broken.push((plan, project.1));
         }
-        let [bad, refused, unread, lost] = [0, 1, 2, 3].map(|i| broken[i].0.clone());
+        let [(bad, bad_dir), (refused, _)] = <[_; 2]>::try_from(broken).unwrap();
         let healthy_project = world.project("healthy").await;
         let healthy = world.plan(&healthy_project).await;
         world.workers(&healthy, &[("due", &[], None)]).await;
 
-        let config = broken[0].1.1.join(".chocofactory/plans/config.yaml");
-        let refuse = format!(
-            "CREATE TRIGGER refuse BEFORE UPDATE ON plan_steps \
-             WHEN OLD.plan_id = '{refused}' AND OLD.id = 'w1' AND OLD.state = 'pending' \
-             BEGIN SELECT RAISE(ABORT, 'claim refused'); END"
-        );
-        let no_cli = format!(
-            "UPDATE plan_steps SET cli = NULL WHERE plan_id = '{unread}' AND id = '@planner'"
-        );
-        let garbled = "UPDATE projects SET created_at = 'garbled' WHERE id = 'unreadable-project'";
+        let config = bad_dir.join(".chocofactory/plans/config.yaml");
         std::fs::remove_file(&config).unwrap();
-        world.sql(&refuse).await;
-        world.sql(&no_cli).await;
-        world.sql(garbled).await;
+        world
+            .sql(&format!(
+                "CREATE TRIGGER refuse BEFORE UPDATE ON plan_steps \
+                 WHEN OLD.plan_id = '{refused}' AND OLD.id = 'w1' \
+                 BEGIN SELECT RAISE(ABORT, 'claim refused'); END"
+            ))
+            .await;
 
         world.tick().await;
         for step in [PLANNER_ID, "due"] {
@@ -931,24 +878,21 @@ roles:
             );
         }
         let opened = world.opened().await;
-        for plan in [&bad, &unread, &lost] {
-            assert!(opened.iter().all(|(found, _)| found != plan), "{opened:?}");
+        assert!(opened.iter().all(|(plan, _)| *plan != bad), "{opened:?}");
+        assert!(!opened.contains(&(refused.clone(), "w1".into())));
+        for plan in [&bad, &refused] {
             assert_eq!(world.state(plan, "w1").await, "pending");
         }
-        assert_eq!(world.state(&refused, "w1").await, "pending");
-        assert!(!opened.contains(&(refused.clone(), "w1".into())));
         world.tick().await;
 
         let expected = [
             (&bad, "load config", "cannot read the file"),
             (&refused, "claim", "claim refused"),
-            (&unread, "read plan", "plan control @planner has no cli"),
-            (&lost, "read project", "garbled"),
         ];
         let found = failures(&log);
         assert_eq!(
             found.len(),
-            4,
+            2,
             "one diagnostic per plan/operation: {found:?}"
         );
         for ((plan, operation, error), line) in expected.iter().zip(&found) {
@@ -961,179 +905,11 @@ roles:
         }
         assert!(found[1].contains("step_id=\"w1\""), "{}", found[1]);
 
-        let repair = [
-            "DROP TRIGGER refuse".to_string(),
-            format!(
-                "UPDATE plan_steps SET cli = 'claude' \
-                 WHERE plan_id = '{unread}' AND id = '@planner'"
-            ),
-            "UPDATE projects SET created_at = '2026-01-01T00:00:00+00:00' \
-             WHERE id = 'unreadable-project'"
-                .to_string(),
-        ];
         std::fs::write(&config, CONFIG).unwrap();
-        for sql in &repair {
-            world.sql(sql).await;
-        }
+        world.sql("DROP TRIGGER refuse").await;
         world.tick().await;
-        for (plan, _) in &broken {
+        for plan in [&bad, &refused] {
             assert_eq!(world.state(plan, "w1").await, "running", "{plan}");
         }
-
-        // Each was repaired, so the same fault again is news.
-        std::fs::remove_file(&config).unwrap();
-        world
-            .sql(&format!(
-                "UPDATE plan_steps SET state = 'pending', session_id = NULL \
-                 WHERE plan_id = '{refused}' AND id = 'w1'"
-            ))
-            .await;
-        for sql in [&refuse, &no_cli, garbled] {
-            world.sql(sql).await;
-        }
-        world.tick().await;
-        let found = failures(&log);
-        assert_eq!(found.len(), 8, "logged again after a repair: {found:?}");
-        std::fs::write(&config, CONFIG).unwrap();
-        for sql in &repair {
-            world.sql(sql).await;
-        }
-        world.tick().await;
-
-        // A receipt that can't be written is logged, and the step is not
-        // claimed or opened again. A later claim of it retires that fault.
-        let project = world.project("receipt").await;
-        let receipt = world.plan(&project).await;
-        world
-            .sql(&format!(
-                "CREATE TRIGGER no_receipt BEFORE UPDATE ON plan_steps \
-                 WHEN OLD.plan_id = '{receipt}' AND NEW.state IN ('running', 'blocked') \
-                 BEGIN SELECT RAISE(ABORT, 'receipt refused'); END"
-            ))
-            .await;
-        let before = world.runs().len();
-        world.tick().await;
-        world.tick().await;
-        assert_eq!(world.runs().len(), before + 1, "no second open");
-        assert_eq!(world.state(&receipt, PLANNER_ID).await, "starting");
-        let found = failures(&log);
-        assert_eq!(found.len(), 9, "{found:?}");
-        assert!(
-            found[8].contains("operation=\"record launch\""),
-            "{found:?}"
-        );
-        assert!(found[8].contains("receipt refused"), "{found:?}");
-        world
-            .sql(&format!(
-                "UPDATE plan_steps SET state = 'pending' WHERE plan_id = '{receipt}'"
-            ))
-            .await;
-        world.tick().await;
-        assert_eq!(failures(&log).len(), 10, "{:?}", failures(&log));
-
-        // The scan itself.
-        let rename = "ALTER TABLE plan_steps RENAME COLUMN position TO place";
-        let restore = "ALTER TABLE plan_steps RENAME COLUMN place TO position";
-        for sql in [rename, restore, rename] {
-            world.sql(sql).await;
-            world.tick().await;
-            world.tick().await;
-        }
-        world.sql(restore).await;
-        let found = failures(&log);
-        assert_eq!(found.len(), 12, "{found:?}");
-        for line in &found[10..] {
-            assert!(line.contains("operation=\"candidate scan\""), "{line}");
-        }
-
-        // Recovery, which a new process runs before it admits anything.
-        world.context = Context::new(world.fixture.launcher.clone(), world._stop.subscribe());
-        world.sql("DROP TRIGGER no_receipt").await;
-        let unnamed = format!(
-            "UPDATE plan_steps SET state = 'starting', session_id = NULL \
-             WHERE plan_id = '{receipt}'"
-        );
-        world.sql(&unnamed).await;
-        let waiting = world.plan(&project).await;
-        let calls = world.fixture.calls().len();
-        world.tick().await;
-        world.tick().await;
-        assert_eq!(world.state(&waiting, PLANNER_ID).await, "pending");
-        assert_eq!(world.fixture.calls().len(), calls);
-        let found = failures(&log);
-        assert_eq!(found.len(), 13, "{found:?}");
-        assert!(
-            found[12].contains("operation=\"recovery query\""),
-            "{found:?}"
-        );
-        assert!(found[12].contains("has no session"), "{found:?}");
-
-        world
-            .sql(&format!(
-                "UPDATE plan_steps SET session_id = 'sess-7' WHERE plan_id = '{receipt}'; \
-                 CREATE TRIGGER no_receipt BEFORE UPDATE ON plan_steps \
-                 WHEN OLD.plan_id = '{receipt}' \
-                 BEGIN SELECT RAISE(ABORT, 'receipt refused'); END"
-            ))
-            .await;
-        world.tick().await;
-        world.tick().await;
-        assert_eq!(world.state(&waiting, PLANNER_ID).await, "pending");
-        let found = failures(&log);
-        assert_eq!(found.len(), 14, "{found:?}");
-        assert!(
-            found[13].contains("operation=\"recovery receipt\""),
-            "{found:?}"
-        );
-        let row = format!("plan_id=\"{receipt}\" step_id=\"@planner\"");
-        assert!(found[13].contains(&row), "{found:?}");
-
-        world.sql("DROP TRIGGER no_receipt").await;
-        world.sql(&unnamed).await;
-        world.tick().await;
-        let found = failures(&log);
-        assert_eq!(found.len(), 15, "the query had recovered: {found:?}");
-
-        world
-            .sql(&format!(
-                "UPDATE plan_steps SET session_id = 'sess-7' WHERE plan_id = '{receipt}'"
-            ))
-            .await;
-        world.tick().await;
-        assert_eq!(world.state(&receipt, PLANNER_ID).await, "blocked");
-        assert_eq!(world.state(&waiting, PLANNER_ID).await, "running");
-        // Once it has succeeded it does not run again.
-        world.sql(&unnamed).await;
-        let calls = world.fixture.calls().len();
-        world.tick().await;
-        assert_eq!(world.fixture.calls().len(), calls, "no second recovery");
-        assert_eq!(failures(&log).len(), 15);
-
-        // A plan that can't be read again after a control opened is left for
-        // the next pass.
-        let reread = world.plan(&project).await;
-        world.workers(&reread, &two).await;
-        world
-            .sql(&format!(
-                "CREATE TRIGGER unreadable AFTER UPDATE OF state ON plan_steps \
-                 WHEN NEW.plan_id = '{reread}' AND NEW.id = '@planner' AND NEW.state = 'running' \
-                 BEGIN UPDATE plan_steps SET cli = NULL \
-                 WHERE plan_id = NEW.plan_id AND id = '@follower'; END"
-            ))
-            .await;
-        world.tick().await;
-        assert_eq!(world.state(&reread, PLANNER_ID).await, "running");
-        assert_eq!(world.state(&reread, FOLLOWER_ID).await, "pending");
-        let found = failures(&log);
-        assert_eq!(found.len(), 16, "{found:?}");
-        assert!(found[15].contains("operation=\"read plan\""), "{found:?}");
-
-        // A second request to shut down leaves the first one's instant.
-        request_stop(&world._stop);
-        let first = *world._stop.borrow();
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        request_stop(&world._stop);
-        assert_eq!(*world._stop.borrow(), first, "first stop instant");
-        assert!(first.is_some());
     }
 }

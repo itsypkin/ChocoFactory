@@ -6,8 +6,6 @@
 #   .N.reply .N.code    the same for the Nth such call only
 #   .hold               it waits to answer until this file is removed
 #   .hang               it starts a child in its own group and never finishes
-#   .escape             it starts a process outside its group that keeps the
-#                       output open
 # Its `HOME` is its own directory, never the one the tests were run with.
 dir=${0%/*}
 export HOME="$dir"
@@ -32,10 +30,6 @@ answer=$call
 [ -f "$dir/$call.$nth.code" ] && answer=$call.$nth
 [ -f "$dir/$answer.reply" ] && cat "$dir/$answer.reply"
 [ -f "$dir/$call.err" ] && cat "$dir/$call.err" >&2
-if [ -f "$dir/$call.escape" ]; then
-    perl -e 'use POSIX (); POSIX::setsid(); open(F, ">", "$ARGV[0].tmp"); print F "$$\n"; close(F); rename("$ARGV[0].tmp", $ARGV[0]); sleep 600' "$dir/escaped" &
-    while [ ! -f "$dir/escaped" ]; do sleep 0.02; done
-fi
 if [ -f "$dir/$call.hang" ]; then
     sleep 600 &
     echo "$$" > "$dir/self.pid"
