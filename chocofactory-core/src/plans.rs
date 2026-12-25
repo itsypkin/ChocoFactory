@@ -97,6 +97,10 @@ pub struct PlanSummary {
     pub project_id: String,
     pub title: String,
     pub state: PlanState,
+    /// The stored flag, also where `state` is something else.
+    pub paused: bool,
+    /// How many workers are blocked; the controls aren't counted.
+    pub blocked_workers: i64,
     pub revision: i64,
     pub created_at: DateTime<Utc>,
 }
@@ -140,6 +144,30 @@ pub struct PlanStep {
     pub reason: Option<String>,
     pub launch_error: Option<String>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// Whether a pending step can start, or why not. `None` for any other step.
+    pub readiness: Option<StepReadiness>,
+}
+
+/// Whether a step that hasn't started can do so, or the first thing it waits
+/// for, in the order of these cases.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StepReadiness {
+    Ready,
+    /// The plan is cancelled.
+    Cancelled,
+    /// The plan is paused.
+    Paused,
+    /// The needed steps that aren't done, in the order `needs` lists them.
+    Needs {
+        ids: Vec<String>,
+    },
+    /// The needed steps are done, and the delay ends at `due_at`.
+    Delay {
+        due_at: DateTime<Utc>,
+    },
+    /// The needed steps are done, but there is no instant for the delay to end.
+    UnusableDueTime,
 }
 
 #[cfg(test)]
@@ -336,6 +364,8 @@ mod tests {
                 project_id: "proj-1".into(),
                 title: "Title".into(),
                 state: PlanState::Active,
+                paused: true,
+                blocked_workers: 2,
                 revision: 3,
                 created_at: "2026-01-02T03:04:05Z".parse().unwrap(),
             },
@@ -380,6 +410,7 @@ mod tests {
                     reason: Some("reason-1".into()),
                     launch_error: Some("error-1".into()),
                     finished_at: Some("2026-02-03T04:05:06Z".parse().unwrap()),
+                    readiness: None,
                 },
                 PlanStep {
                     spec: StepSpec {
@@ -397,12 +428,15 @@ mod tests {
                     reason: None,
                     launch_error: None,
                     finished_at: None,
+                    readiness: Some(StepReadiness::Delay {
+                        due_at: "2026-02-04T04:05:06Z".parse().unwrap(),
+                    }),
                 },
             ],
         };
         let mut wire = json!({
             "id": "plan-1", "project_id": "proj-1", "title": "Title", "state": "active",
-            "revision": 3, "created_at": "2026-01-02T03:04:05Z",
+            "paused": true, "blocked_workers": 2, "revision": 3, "created_at": "2026-01-02T03:04:05Z",
             "prompt": "Prompt", "ticket": null, "space_id": "space-1", "cwd": "/Users/me/repo",
             "planner": {"id": "@planner", "role": "planner-role", "cli": "claude",
                 "state": "running", "session": "sess-p", "terminal": "term-p",
@@ -415,12 +449,13 @@ mod tests {
                         "needs": [], "delay": null},
                     "state": "done", "session": "sess-1", "terminal": "term-1",
                     "result": "result-1", "reason": "reason-1", "launch_error": "error-1",
-                    "finished_at": "2026-02-03T04:05:06Z"},
+                    "finished_at": "2026-02-03T04:05:06Z", "readiness": null},
                 {"spec": {"id": "two", "role": "reviewer", "cli": "omp", "brief": "Second",
                         "needs": ["one"], "delay": "24h"},
                     "state": "pending", "session": null, "terminal": null,
                     "result": null, "reason": null, "launch_error": null,
-                    "finished_at": null}
+                    "finished_at": null,
+                    "readiness": {"kind": "delay", "due_at": "2026-02-04T04:05:06Z"}}
             ]
         });
         assert_eq!(serde_json::to_value(&detail).unwrap(), wire);

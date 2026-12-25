@@ -5,13 +5,15 @@
 //! Every write is one transaction whose first statement is a write, so it
 //! holds SQLite's writer lock before it reads anything it decides on.
 
+use std::collections::HashMap;
 use std::fmt;
 
+use chocofactory_core::duration::parse_duration;
 use chocofactory_core::plans::{
     CreatePlan, FOLLOWER_ID, PLANNER_ID, PlanContact, PlanDetail, PlanState, PlanStep, PlanSummary,
-    ReplacePending, StepSpec, StepState,
+    ReplacePending, ReportBlocked, ReportDone, StepReadiness, StepSpec, StepState,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::types::Json;
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use uuid::Uuid;
@@ -48,6 +50,11 @@ pub enum StoreError {
     StaleRevision,
     FinishedPlan,
     CancelledPlan,
+    BlankReport,
+    MissingStep,
+    /// The step is a control, isn't started and unfinished, or has another
+    /// session.
+    ReportNotAccepted,
     InvalidGraph(PlanError),
     Database(sqlx::Error),
 }
@@ -59,6 +66,11 @@ impl fmt::Display for StoreError {
             StoreError::StaleRevision => f.write_str("plan changed; read status and apply again"),
             StoreError::FinishedPlan => f.write_str("the plan is finished"),
             StoreError::CancelledPlan => f.write_str("the plan is cancelled"),
+            StoreError::BlankReport => f.write_str("report text must not be blank"),
+            StoreError::MissingStep => f.write_str("no such step"),
+            StoreError::ReportNotAccepted => {
+                f.write_str("the step cannot accept a report for this session")
+            }
             StoreError::InvalidGraph(err) => err.fmt(f),
             StoreError::Database(err) => err.fmt(f),
         }
@@ -118,7 +130,12 @@ struct PlanRow {
 
 impl SummaryRow {
     /// The one derivation of a plan's state, from its flags and its workers.
-    fn summary(&self, has_workers: bool, has_unfinished: bool) -> PlanSummary {
+    fn summary(
+        &self,
+        has_workers: bool,
+        has_unfinished: bool,
+        blocked_workers: i64,
+    ) -> PlanSummary {
         let state = if self.cancelled {
             PlanState::Cancelled
         } else if !has_workers {
@@ -135,6 +152,8 @@ impl SummaryRow {
             project_id: self.project_id.clone(),
             title: self.title.clone(),
             state,
+            paused: self.paused,
+            blocked_workers,
             revision: self.revision,
             created_at: self.created_at,
         }
@@ -185,6 +204,7 @@ impl StepRow {
             reason: self.reason.clone(),
             launch_error: self.launch_error.clone(),
             finished_at: self.finished_at,
+            readiness: None,
         }
     }
 
@@ -213,13 +233,17 @@ struct Plan {
 
 impl Plan {
     fn summary(&self) -> PlanSummary {
-        let mut workers = self.steps.iter().filter(|step| step.is_worker());
+        let workers = self.steps.iter().filter(|step| step.is_worker());
         let has_workers = workers.clone().next().is_some();
-        let has_unfinished = workers.any(|step| step.state.0 != StepState::Done);
-        self.row.header.summary(has_workers, has_unfinished)
+        let has_unfinished = workers.clone().any(|step| step.state.0 != StepState::Done);
+        let blocked = workers.filter(|step| step.state.0 == StepState::Blocked);
+        let blocked = blocked.count() as i64;
+        self.row
+            .header
+            .summary(has_workers, has_unfinished, blocked)
     }
 
-    fn detail(self) -> Result<PlanDetail, sqlx::Error> {
+    fn detail(self, now: DateTime<Utc>) -> Result<PlanDetail, sqlx::Error> {
         let summary = self.summary();
         let contact = |id| {
             let row = self.steps.iter().find(|step| step.id == id);
@@ -229,10 +253,23 @@ impl Plan {
             sqlx::Error::Decode(format!("plan {} has no planner", self.row.header.id).into())
         })?;
         let follower = contact(FOLLOWER_ID)?;
-        let workers = self.steps.iter().filter(|step| step.is_worker());
+        let workers = || self.steps.iter().filter(|step| step.is_worker());
+        let index: WorkerIndex = workers()
+            .map(|row| (row.id.as_str(), (row.state.0, row.finished_at)))
+            .collect();
+        let header = &self.row.header;
+        let steps = workers().map(|row| {
+            let mut step = row.step();
+            if step.state == StepState::Pending {
+                let (paused, cancelled) = (header.paused, header.cancelled);
+                step.readiness = Some(readiness(&step.spec, &index, paused, cancelled, now));
+            }
+            step
+        });
+        let steps = steps.collect();
         Ok(PlanDetail {
             summary,
-            steps: workers.map(StepRow::step).collect(),
+            steps,
             planner,
             follower,
             prompt: self.row.prompt,
@@ -241,6 +278,52 @@ impl Plan {
             cwd: self.row.cwd,
         })
     }
+}
+
+/// Each worker's state and finish time, by its ID. Controls aren't in it.
+pub type WorkerIndex<'a> = HashMap<&'a str, (StepState, Option<DateTime<Utc>>)>;
+
+/// Whether the worker `spec` can start at `now`, given its plan's flags and
+/// workers. The worker's own state is the caller's to check.
+pub fn readiness(
+    spec: &StepSpec,
+    workers: &WorkerIndex,
+    paused: bool,
+    cancelled: bool,
+    now: DateTime<Utc>,
+) -> StepReadiness {
+    if cancelled {
+        return StepReadiness::Cancelled;
+    }
+    if paused {
+        return StepReadiness::Paused;
+    }
+    let done = |id: &String| {
+        let worker = workers.get(id.as_str());
+        worker.is_some_and(|&(state, _)| state == StepState::Done)
+    };
+    let unmet: Vec<String> = spec.needs.iter().filter(|id| !done(id)).cloned().collect();
+    if !unmet.is_empty() {
+        return StepReadiness::Needs { ids: unmet };
+    }
+    let Some(delay) = &spec.delay else {
+        return StepReadiness::Ready;
+    };
+    match due_at(&spec.needs, delay, workers) {
+        None => StepReadiness::UnusableDueTime,
+        Some(due_at) if now < due_at => StepReadiness::Delay { due_at },
+        Some(_) => StepReadiness::Ready,
+    }
+}
+
+/// `delay` after the latest finish of `needs`, or `None` if that is no instant:
+/// there is no needed step, one has no finish time, or the delay can't be read
+/// or added.
+fn due_at(needs: &[String], delay: &str, workers: &WorkerIndex) -> Option<DateTime<Utc>> {
+    let finished = needs.iter().map(|id| workers.get(id.as_str())?.1);
+    let latest = finished.collect::<Option<Vec<_>>>()?.into_iter().max()?;
+    let delay = TimeDelta::from_std(parse_duration(delay).ok()?).ok()?;
+    latest.checked_add_signed(delay)
 }
 
 /// Reads one plan on `conn`, which must be in a transaction for the header and
@@ -269,9 +352,13 @@ async fn load(conn: &mut SqliteConnection, plan_id: &str) -> Result<Option<Plan>
 }
 
 /// A mutation's own view of the plan it wrote, read before it commits.
-async fn written(conn: &mut SqliteConnection, plan_id: &str) -> Result<PlanDetail, sqlx::Error> {
+async fn written(
+    conn: &mut SqliteConnection,
+    plan_id: &str,
+    now: DateTime<Utc>,
+) -> Result<PlanDetail, sqlx::Error> {
     let plan = load(conn, plan_id).await?;
-    plan.ok_or(sqlx::Error::RowNotFound)?.detail()
+    plan.ok_or(sqlx::Error::RowNotFound)?.detail(now)
 }
 
 async fn insert_pending(
@@ -309,6 +396,7 @@ pub async fn create(
 ) -> Result<PlanDetail, StoreError> {
     let id = Uuid::new_v4().to_string();
     let mut tx = pool.begin().await?;
+    let now = Utc::now();
     sqlx::query(
         "INSERT INTO plans (id, project_id, title, prompt, ticket, space_id, cwd, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -320,11 +408,11 @@ pub async fn create(
     .bind(&input.ticket)
     .bind(space_id)
     .bind(cwd)
-    .bind(Utc::now())
+    .bind(now)
     .execute(&mut *tx)
     .await?;
     insert_pending(&mut tx, &id, PLANNER_POSITION, &planner.spec(PLANNER_ID)).await?;
-    let detail = written(&mut tx, &id).await?;
+    let detail = written(&mut tx, &id, now).await?;
     tx.commit().await?;
     Ok(detail)
 }
@@ -337,6 +425,7 @@ pub async fn list(pool: &SqlitePool, project_id: &str) -> Result<Vec<PlanSummary
         row: SummaryRow,
         has_workers: bool,
         has_unfinished: bool,
+        blocked_workers: i64,
     }
     let plans = sqlx::query_as::<_, Listed>(concat!(
         "SELECT ",
@@ -344,7 +433,9 @@ pub async fn list(pool: &SqlitePool, project_id: &str) -> Result<Vec<PlanSummary
         ", EXISTS (SELECT 1 FROM plan_steps s WHERE s.plan_id = plans.id \
          AND s.id NOT IN (?1, ?2)) AS has_workers, \
          EXISTS (SELECT 1 FROM plan_steps s WHERE s.plan_id = plans.id \
-         AND s.id NOT IN (?1, ?2) AND s.state != 'done') AS has_unfinished \
+         AND s.id NOT IN (?1, ?2) AND s.state != 'done') AS has_unfinished, \
+         (SELECT count(*) FROM plan_steps s WHERE s.plan_id = plans.id \
+         AND s.id NOT IN (?1, ?2) AND s.state = 'blocked') AS blocked_workers \
          FROM plans WHERE project_id = ?3 ORDER BY created_at, id"
     ))
     .bind(PLANNER_ID)
@@ -354,16 +445,28 @@ pub async fn list(pool: &SqlitePool, project_id: &str) -> Result<Vec<PlanSummary
     .await?;
     Ok(plans
         .iter()
-        .map(|plan| plan.row.summary(plan.has_workers, plan.has_unfinished))
+        .map(|plan| {
+            let (has, unfinished) = (plan.has_workers, plan.has_unfinished);
+            plan.row.summary(has, unfinished, plan.blocked_workers)
+        })
         .collect())
 }
 
 /// One plan in full, or `None` if there is no such plan.
 pub async fn detail(pool: &SqlitePool, plan_id: &str) -> Result<Option<PlanDetail>, sqlx::Error> {
+    detail_at(pool, plan_id, Utc::now()).await
+}
+
+/// [`detail`], with its pending steps' readiness as of `now`.
+pub async fn detail_at(
+    pool: &SqlitePool,
+    plan_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<PlanDetail>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let plan = load(&mut tx, plan_id).await?;
     tx.commit().await?;
-    plan.map(Plan::detail).transpose()
+    plan.map(|plan| plan.detail(now)).transpose()
 }
 
 /// Replaces every pending worker with `input.pending`, if the plan is still at
@@ -431,9 +534,160 @@ pub async fn replace_pending(
         let follower = follower.spec(FOLLOWER_ID);
         insert_pending(&mut tx, plan_id, FOLLOWER_POSITION, &follower).await?;
     }
-    let detail = written(&mut tx, plan_id).await?;
+    let detail = written(&mut tx, plan_id, Utc::now()).await?;
     tx.commit().await?;
     Ok(detail)
+}
+
+/// The write of a report: `$set`, on the worker that has this session and
+/// unfinished work, in a plan that isn't cancelled. No terminal or receipt is
+/// needed, and a pause doesn't stop it.
+macro_rules! report_update {
+    ($set:literal) => {
+        concat!(
+            "UPDATE plan_steps SET ",
+            $set,
+            ", launch_error = NULL WHERE plan_id = ?1 AND id = ?2 AND id NOT IN (?3, ?4) \
+             AND session_id = ?5 AND state IN ('starting', 'running', 'blocked') \
+             AND EXISTS (SELECT 1 FROM plans WHERE plans.id = ?1 AND NOT plans.cancelled)"
+        )
+    };
+}
+
+/// Records that the step's current session finished its work at `now`.
+pub async fn report_done(
+    pool: &SqlitePool,
+    plan_id: &str,
+    step_id: &str,
+    input: &ReportDone,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    let update = report_update!("state = 'done', result = ?6, reason = NULL, finished_at = ?7");
+    let (session, text) = (&input.session, &input.result);
+    report(pool, plan_id, step_id, update, session, text, Some(now)).await
+}
+
+/// Records that the step's current session can't go on.
+pub async fn report_blocked(
+    pool: &SqlitePool,
+    plan_id: &str,
+    step_id: &str,
+    input: &ReportBlocked,
+) -> Result<(), StoreError> {
+    let update = report_update!("state = 'blocked', reason = ?6");
+    let (session, text) = (&input.session, &input.reason);
+    report(pool, plan_id, step_id, update, session, text, None).await
+}
+
+/// Runs a [`report_update`] with `text` and, for a finished step, its time,
+/// and counts it in the plan's revision.
+async fn report(
+    pool: &SqlitePool,
+    plan_id: &str,
+    step_id: &str,
+    update: &'static str,
+    session: &str,
+    text: &str,
+    finished_at: Option<DateTime<Utc>>,
+) -> Result<(), StoreError> {
+    if text.trim().is_empty() {
+        return Err(StoreError::BlankReport);
+    }
+    let mut update = sqlx::query(update)
+        .bind(plan_id)
+        .bind(step_id)
+        .bind(PLANNER_ID)
+        .bind(FOLLOWER_ID)
+        .bind(session)
+        .bind(text);
+    if let Some(finished_at) = finished_at {
+        update = update.bind(finished_at);
+    }
+    let mut tx = pool.begin().await?;
+    // The first statement, as in `replace_pending`.
+    let matched = update.execute(&mut *tx).await?.rows_affected();
+    if matched == 0 {
+        let found: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT p.cancelled, s.id IS NOT NULL FROM plans p \
+             LEFT JOIN plan_steps s ON s.plan_id = p.id AND s.id = ?2 WHERE p.id = ?1",
+        )
+        .bind(plan_id)
+        .bind(step_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        return Err(match found {
+            None => StoreError::MissingPlan,
+            Some((true, _)) => StoreError::CancelledPlan,
+            Some((false, false)) => StoreError::MissingStep,
+            Some((false, true)) => StoreError::ReportNotAccepted,
+        });
+    }
+    sqlx::query("UPDATE plans SET revision = revision + 1 WHERE id = ?")
+        .bind(plan_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The write of a change to an unfinished plan's flags: `$set`, refused once
+/// the plan is cancelled or all of its workers are done.
+macro_rules! lifecycle_update {
+    ($set:literal) => {
+        concat!(
+            "UPDATE plans SET ",
+            $set,
+            ", revision = revision + 1 WHERE id = ?1 AND NOT cancelled \
+             AND (NOT EXISTS (SELECT 1 FROM plan_steps s WHERE s.plan_id = ?1 \
+             AND s.id NOT IN (?2, ?3)) \
+             OR EXISTS (SELECT 1 FROM plan_steps s WHERE s.plan_id = ?1 \
+             AND s.id NOT IN (?2, ?3) AND s.state != 'done'))"
+        )
+    };
+}
+
+/// Holds an unfinished plan's automatic starts. Reports and edits go on.
+pub async fn pause(pool: &SqlitePool, plan_id: &str) -> Result<(), StoreError> {
+    change_flags(pool, plan_id, lifecycle_update!("paused = 1")).await
+}
+
+/// Ends a pause.
+pub async fn resume(pool: &SqlitePool, plan_id: &str) -> Result<(), StoreError> {
+    change_flags(pool, plan_id, lifecycle_update!("paused = 0")).await
+}
+
+/// Ends an unfinished plan for good, keeping its history.
+pub async fn cancel(pool: &SqlitePool, plan_id: &str) -> Result<(), StoreError> {
+    change_flags(pool, plan_id, lifecycle_update!("cancelled = 1")).await
+}
+
+async fn change_flags(
+    pool: &SqlitePool,
+    plan_id: &str,
+    update: &'static str,
+) -> Result<(), StoreError> {
+    let mut tx = pool.begin().await?;
+    let matched = sqlx::query(update)
+        .bind(plan_id)
+        .bind(PLANNER_ID)
+        .bind(FOLLOWER_ID)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if matched == 0 {
+        let cancelled: Option<bool> =
+            sqlx::query_scalar("SELECT cancelled FROM plans WHERE id = ?")
+                .bind(plan_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        return Err(match cancelled {
+            None => StoreError::MissingPlan,
+            Some(true) => StoreError::CancelledPlan,
+            Some(false) => StoreError::FinishedPlan,
+        });
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Whether the project has any plan, whatever its state.
@@ -448,6 +702,7 @@ pub async fn has_for_project(pool: &SqlitePool, project_id: &str) -> Result<bool
 pub(crate) mod tests {
     use std::path::PathBuf;
 
+    use serde_json::{Value, json};
     use sqlx::error::DatabaseError;
 
     use super::*;
@@ -550,8 +805,8 @@ pub(crate) mod tests {
         sqlx::raw_sql(sql).execute(pool).await.unwrap();
     }
 
-    /// Puts a row in `state` with the identity, receipt and progress data
-    /// that later writers would leave.
+    /// Puts a row in `state` with every identity, receipt and progress column
+    /// filled, whether or not a real writer would leave that state so.
     async fn set_state(pool: &SqlitePool, plan_id: &str, step_id: &str, state: &str) {
         sqlx::query(
             "UPDATE plan_steps SET state = ?, session_id = 'sess-' || id, \
@@ -722,6 +977,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn create_is_timed_after_the_wait_for_a_connection() {
+        let pool = connect_in_memory().await.unwrap();
+        let project = projects::create(&pool, "demo", None).await.unwrap().id;
+        // The pool's only connection.
+        let taken = pool.acquire().await.unwrap();
+        let mut creating = std::pin::pin!(try_create(&pool, &project));
+        let waits = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(creating.as_mut().poll(cx).is_pending())
+        });
+        assert!(waits.await);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let released = Utc::now();
+        drop(taken);
+        let plan = creating.await.unwrap();
+        let created = plan.summary.created_at;
+        assert!(created >= released, "{created} is before {released}");
+    }
+
+    #[tokio::test]
     async fn failed_growth_leaves_previous_plan_intact() {
         let pool = connect_in_memory().await.unwrap();
         let id = new_plan(&pool).await;
@@ -843,6 +1117,7 @@ pub(crate) mod tests {
                 reason: Some("reason-s-run".into()),
                 launch_error: Some("launch-s-run".into()),
                 finished_at: Some("2026-04-05T06:07:08Z".parse().unwrap()),
+                readiness: None,
             }
         );
     }
@@ -986,6 +1261,8 @@ pub(crate) mod tests {
             project_id: project.clone(),
             title: title.into(),
             state: PlanState::Planning,
+            paused: false,
+            blocked_workers: 0,
             revision: 0,
             created_at,
         };
@@ -1065,5 +1342,445 @@ pub(crate) mod tests {
         .await;
         let err = refusal(&pool, &refused, 0, &[step("y", &[])]).await;
         assert_eq!(database(&err).message(), "revision refused");
+    }
+
+    const MINE: &str = "0d6f7c1e-3b8a-4c52-9a57-2f4b6a1d9e10";
+    const SECOND: &str = "9a2b4c6d-1e3f-4a5b-8c7d-0e1f2a3b4c5d";
+    const THIRD: &str = "5e8d1f20-77aa-4b0c-a1d2-3c4b5a697887";
+    const FOURTH: &str = "c3b2a190-8f7e-4d6c-b5a4-938271605f4e";
+    const TEXT: &str = "  Done: the \"alpha\" part.\n\nSee the notes:\n- it's 'quoted'  \n";
+    const REASON: &str = "\tNo access to \"deploy\".\nAsk for it.\n";
+    const NOT_ACCEPTED: &str =
+        "ReportNotAccepted: the step cannot accept a report for this session";
+
+    /// A new plan with these workers, at revision 1.
+    async fn planned(pool: &SqlitePool, workers: &[StepSpec]) -> String {
+        let id = new_plan(pool).await;
+        replace(pool, &id, 0, workers).await.unwrap();
+        id
+    }
+
+    /// What a claim leaves on a row whose launch got no tab receipt.
+    async fn claim(pool: &SqlitePool, plan_id: &str, step_id: &str, state: &str, session: &str) {
+        sqlx::query(
+            "UPDATE plan_steps SET state = ?1, session_id = ?2, \
+             argv = json_array('claude', '--session-id', ?2) WHERE plan_id = ?3 AND id = ?4",
+        )
+        .bind(state)
+        .bind(session)
+        .bind(plan_id)
+        .bind(step_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn argv(session: &str) -> String {
+        format!(r#"["claude","--session-id","{session}"]"#)
+    }
+
+    /// A row's stored progress and launch columns.
+    async fn progress(pool: &SqlitePool, plan_id: &str, step_id: &str) -> Value {
+        let row: String = sqlx::query_scalar(
+            "SELECT json_array(state, result, reason, finished_at, session_id, argv, terminal, \
+             launch_error, first_opened_at) FROM plan_steps WHERE plan_id = ? AND id = ?",
+        )
+        .bind(plan_id)
+        .bind(step_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        serde_json::from_str(&row).unwrap()
+    }
+
+    fn time(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    async fn done(
+        pool: &SqlitePool,
+        plan_id: &str,
+        step_id: &str,
+        session: &str,
+        result: &str,
+    ) -> Result<(), StoreError> {
+        let input = ReportDone {
+            session: session.into(),
+            result: result.into(),
+        };
+        report_done(pool, plan_id, step_id, &input, time("2026-05-06T07:08:09Z")).await
+    }
+
+    /// A refusal's variant and message.
+    fn said(err: StoreError) -> String {
+        format!("{err:?}: {err}")
+    }
+
+    fn eligible(plan: &PlanDetail) -> Vec<&str> {
+        let ready = Some(StepReadiness::Ready);
+        let steps = plan.steps.iter().filter(|step| step.readiness == ready);
+        steps.map(|step| step.spec.id.as_str()).collect()
+    }
+
+    fn why(plan: &PlanDetail, step_id: &str) -> Option<StepReadiness> {
+        let step = plan.steps.iter().find(|step| step.spec.id == step_id);
+        step.unwrap().readiness.clone()
+    }
+
+    #[tokio::test]
+    async fn reports_without_receipts() {
+        let pool = connect_in_memory().await.unwrap();
+        let id = planned(&pool, &[step("a", &[]), step("b", &[])]).await;
+        claim(&pool, &id, "a", "starting", MINE).await;
+        claim(&pool, &id, "b", "blocked", SECOND).await;
+        exec(
+            &pool,
+            "UPDATE plan_steps SET launch_error = 'tab never opened' WHERE id = 'b'",
+        )
+        .await;
+
+        done(&pool, &id, "a", MINE, TEXT).await.unwrap();
+        let input = ReportBlocked {
+            session: SECOND.into(),
+            reason: REASON.into(),
+        };
+        report_blocked(&pool, &id, "b", &input).await.unwrap();
+
+        let finished = "2026-05-06T07:08:09+00:00";
+        assert_eq!(
+            progress(&pool, &id, "a").await,
+            json!([
+                "done",
+                TEXT,
+                null,
+                finished,
+                MINE,
+                argv(MINE),
+                null,
+                null,
+                null
+            ])
+        );
+        assert_eq!(
+            progress(&pool, &id, "b").await,
+            json!([
+                "blocked",
+                null,
+                REASON,
+                null,
+                SECOND,
+                argv(SECOND),
+                null,
+                null,
+                null
+            ])
+        );
+        assert_eq!(read(&pool, &id).await.summary.revision, 3);
+    }
+
+    #[tokio::test]
+    async fn stale_report_leaves_plan_unchanged() {
+        let pool = connect_in_memory().await.unwrap();
+        let workers = [step("a", &[]), step("b", &[])];
+        let id = planned(&pool, &workers).await;
+        let other = planned(&pool, &workers).await;
+        claim(&pool, &id, "a", "starting", MINE).await;
+        claim(&pool, &id, "b", "running", SECOND).await;
+        claim(&pool, &other, "a", "running", THIRD).await;
+        let before = (stored(&pool, &id).await, stored(&pool, &other).await);
+
+        for (plan, step, session, expected) in [
+            (id.as_str(), "a", FOURTH, NOT_ACCEPTED),
+            (other.as_str(), "a", MINE, NOT_ACCEPTED),
+            (id.as_str(), "b", MINE, NOT_ACCEPTED),
+            ("no-such-plan", "a", MINE, "MissingPlan: no such plan"),
+            (id.as_str(), "ghost", MINE, "MissingStep: no such step"),
+        ] {
+            let result = done(&pool, plan, step, session, TEXT).await;
+            let err = result.expect_err("report accepted");
+            assert_eq!(said(err), expected, "{plan} {step}");
+            let after = (stored(&pool, &id).await, stored(&pool, &other).await);
+            assert_eq!(after, before, "{plan} {step}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ineligible_report_leaves_plan_unchanged() {
+        let pool = connect_in_memory().await.unwrap();
+        let workers = [step("a", &[]), step("pending", &[]), step("over", &[])];
+        let id = planned(&pool, &workers).await;
+        claim(&pool, &id, "a", "starting", MINE).await;
+        claim(&pool, &id, "over", "running", SECOND).await;
+        done(&pool, &id, "over", SECOND, TEXT).await.unwrap();
+        claim(&pool, &id, PLANNER_ID, "running", THIRD).await;
+        claim(&pool, &id, FOLLOWER_ID, "running", FOURTH).await;
+        let before = stored(&pool, &id).await;
+
+        let blank = "BlankReport: report text must not be blank";
+        for (step, session, text, expected) in [
+            ("pending", MINE, TEXT, NOT_ACCEPTED),
+            (PLANNER_ID, THIRD, TEXT, NOT_ACCEPTED),
+            (FOLLOWER_ID, FOURTH, TEXT, NOT_ACCEPTED),
+            ("over", SECOND, TEXT, NOT_ACCEPTED),
+            ("a", MINE, " \n\t ", blank),
+        ] {
+            let result = done(&pool, &id, step, session, text).await;
+            let err = result.expect_err("report accepted");
+            assert_eq!(said(err), expected, "{step}");
+            assert_eq!(stored(&pool, &id).await, before, "{step}");
+        }
+    }
+
+    #[tokio::test]
+    async fn report_and_revision_roll_back_together() {
+        let pool = connect_in_memory().await.unwrap();
+        let id = planned(&pool, &[step("a", &[])]).await;
+        claim(&pool, &id, "a", "starting", MINE).await;
+        let before = stored(&pool, &id).await;
+        for (trigger, diagnostic) in [
+            (
+                "CREATE TRIGGER refuse BEFORE UPDATE OF revision ON plans BEGIN SELECT CASE \
+                 WHEN EXISTS (SELECT 1 FROM plan_steps WHERE plan_id = NEW.id AND id = 'a' \
+                 AND state = 'done' AND result = 'finished') \
+                 THEN RAISE(ABORT, 'revision refused after report write') \
+                 ELSE RAISE(ABORT, 'revision refused before report write') END; END",
+                "revision refused after report write",
+            ),
+            (
+                "CREATE TRIGGER refuse BEFORE UPDATE ON plan_steps \
+                 BEGIN SELECT RAISE(ABORT, 'report step refused'); END",
+                "report step refused",
+            ),
+        ] {
+            exec(&pool, trigger).await;
+            let err = done(&pool, &id, "a", MINE, "finished").await.unwrap_err();
+            assert_eq!(database(&err).message(), diagnostic);
+            assert_eq!(stored(&pool, &id).await, before, "{diagnostic}");
+            exec(&pool, "DROP TRIGGER refuse").await;
+        }
+
+        done(&pool, &id, "a", MINE, "finished").await.unwrap();
+        let after = read(&pool, &id).await;
+        assert_eq!(after.summary.revision, 2);
+        assert_eq!(after.steps[0].result.as_deref(), Some("finished"));
+        // An edit written before the report is stale.
+        let err = refusal(&pool, &id, 1, &[step("b", &[])]).await;
+        assert!(matches!(err, StoreError::StaleRevision), "{err:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn completion_and_edit_are_serialized() {
+        let dir = TempDir(std::env::temp_dir().join(format!("choco-plans-{}", Uuid::new_v4())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let file = dir.0.join("plans.db");
+        let first = connect(&file).await.unwrap();
+        let second = connect(&file).await.unwrap();
+        let old = [step("a", &[]), step("old", &[])];
+        let id = planned(&first, &old).await;
+        claim(&first, &id, "a", "running", MINE).await;
+        let new = [step("new", &[])];
+
+        let (report, edit) = tokio::join!(
+            done(&first, &id, "a", MINE, TEXT),
+            replace(&second, &id, 1, &new)
+        );
+
+        report.unwrap();
+        let third = connect(&file).await.unwrap();
+        let plan = read(&third, &id).await;
+        let (kept, revision) = match edit {
+            Ok(_) => (&new[..], 3),
+            Err(StoreError::StaleRevision) => (&old[1..], 2),
+            Err(err) => panic!("{err:?}"),
+        };
+        assert_eq!(pending(&plan), kept);
+        assert_eq!(plan.summary.revision, revision);
+        assert_eq!(plan.steps[0].state, StepState::Done);
+        assert_eq!(plan.steps[0].result.as_deref(), Some(TEXT));
+    }
+
+    #[tokio::test]
+    async fn paused_plan_accepts_progress() {
+        let pool = connect_in_memory().await.unwrap();
+        let id = planned(&pool, &[step("a", &[]), step("b", &["a"])]).await;
+        claim(&pool, &id, "a", "running", MINE).await;
+        exec(
+            &pool,
+            "UPDATE plan_steps SET terminal = 'tab-7', \
+             first_opened_at = '2026-03-04T05:06:07+00:00' WHERE id = 'a'",
+        )
+        .await;
+        let opened = json!("2026-03-04T05:06:07+00:00");
+        let flags = |plan: &PlanDetail| {
+            let summary = &plan.summary;
+            (summary.paused, summary.state, summary.revision)
+        };
+
+        pause(&pool, &id).await.unwrap();
+        assert_eq!(flags(&read(&pool, &id).await), (true, PlanState::Paused, 2));
+        let input = ReportBlocked {
+            session: MINE.into(),
+            reason: REASON.into(),
+        };
+        report_blocked(&pool, &id, "a", &input).await.unwrap();
+        assert_eq!(progress(&pool, &id, "a").await[8], opened);
+        done(&pool, &id, "a", MINE, TEXT).await.unwrap();
+        assert_eq!(progress(&pool, &id, "a").await[8], opened);
+        assert_eq!(read(&pool, &id).await.summary.revision, 4);
+        let edit = [step("b", &["a"]), step("c", &["b"])];
+        replace(&pool, &id, 4, &edit).await.unwrap();
+        let now = time("2026-06-01T00:00:00Z");
+        let held = detail_at(&pool, &id, now).await.unwrap().unwrap();
+        assert_eq!(held.summary.revision, 5);
+        assert_eq!(why(&held, "b"), Some(StepReadiness::Paused));
+        assert_eq!(eligible(&held), [""; 0]);
+
+        resume(&pool, &id).await.unwrap();
+        let resumed = detail_at(&pool, &id, now).await.unwrap().unwrap();
+        assert_eq!(flags(&resumed), (false, PlanState::Active, 6));
+        assert_eq!(eligible(&resumed), ["b"]);
+        assert_eq!(pending(&resumed), edit);
+        let a = &resumed.steps[0];
+        assert_eq!(a.result.as_deref(), Some(TEXT));
+        assert_eq!(a.session.as_deref(), Some(MINE));
+        assert_eq!(a.terminal.as_deref(), Some("tab-7"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_plan_keeps_history() {
+        let pool = connect_in_memory().await.unwrap();
+        let planning = new_plan(&pool).await;
+        cancel(&pool, &planning).await.unwrap();
+        let plan = read(&pool, &planning).await;
+        assert_eq!(plan.summary.state, PlanState::Cancelled);
+        assert_eq!(plan.summary.revision, 1);
+
+        let workers = [step("a", &[]), step("root", &[])];
+        let id = planned(&pool, &workers).await;
+        claim(&pool, &id, "a", "running", MINE).await;
+        assert_eq!(eligible(&read(&pool, &id).await), ["root"]);
+        let before = stored(&pool, &id).await;
+        cancel(&pool, &id).await.unwrap();
+        let after = stored(&pool, &id).await;
+        // Paused, cancelled and revision.
+        assert_eq!(after[0], before[0].replace(",0,0,1,", ",0,1,2,"));
+        assert_eq!(after[1..], before[1..]);
+        let plan = read(&pool, &id).await;
+        assert_eq!(plan.summary.state, PlanState::Cancelled);
+        assert_eq!(why(&plan, "root"), Some(StepReadiness::Cancelled));
+
+        let result = done(&pool, &id, "a", MINE, TEXT).await;
+        let err = result.expect_err("report accepted");
+        assert_eq!(said(err), "CancelledPlan: the plan is cancelled");
+        assert_eq!(stored(&pool, &id).await, after);
+        let err = refusal(&pool, &id, 2, &[step("next", &[])]).await;
+        assert!(matches!(err, StoreError::CancelledPlan), "{err:?}");
+
+        let finished = planned(&pool, &[step("a", &[])]).await;
+        claim(&pool, &finished, "a", "running", MINE).await;
+        done(&pool, &finished, "a", MINE, TEXT).await.unwrap();
+        // Cancelled outranks paused, and leaves that flag as it was.
+        let held = planned(&pool, &[step("a", &[])]).await;
+        pause(&pool, &held).await.unwrap();
+        cancel(&pool, &held).await.unwrap();
+        let plan = read(&pool, &held).await;
+        assert!(plan.summary.paused);
+        assert_eq!(why(&plan, "a"), Some(StepReadiness::Cancelled));
+
+        for (plan, expected) in [
+            (finished.as_str(), "FinishedPlan: the plan is finished"),
+            (held.as_str(), "CancelledPlan: the plan is cancelled"),
+            ("no-such-plan", "MissingPlan: no such plan"),
+        ] {
+            let before = stored(&pool, plan).await;
+            for result in [
+                pause(&pool, plan).await,
+                resume(&pool, plan).await,
+                cancel(&pool, plan).await,
+            ] {
+                assert_eq!(said(result.expect_err("change accepted")), expected);
+            }
+            assert_eq!(stored(&pool, plan).await, before, "{expected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn join_requires_all_needs_and_latest_finish() {
+        let pool = connect_in_memory().await.unwrap();
+        // `b` finishes last and is listed first.
+        let later = StepSpec {
+            delay: Some("24h".into()),
+            ..step("later", &["b", "a"])
+        };
+        let workers = [
+            step("a", &[]),
+            step("b", &[]),
+            step("root", &[]),
+            step("join", &["b", "a"]),
+            later,
+        ];
+        let id = planned(&pool, &workers).await;
+        claim(&pool, &id, PLANNER_ID, "blocked", THIRD).await;
+        claim(&pool, &id, "a", "running", MINE).await;
+        claim(&pool, &id, "b", "blocked", SECOND).await;
+        exec(
+            &pool,
+            "UPDATE plan_steps SET reason = 'stuck', launch_error = 'no tab' WHERE id = 'b'",
+        )
+        .await;
+        done(&pool, &id, "a", MINE, TEXT).await.unwrap();
+
+        let plan = read(&pool, &id).await;
+        assert_eq!(eligible(&plan), ["root"]);
+        let unmet = Some(StepReadiness::Needs {
+            ids: vec!["b".into()],
+        });
+        assert_eq!(
+            (why(&plan, "join"), why(&plan, "later")),
+            (unmet.clone(), unmet)
+        );
+        assert_eq!((why(&plan, "a"), why(&plan, "b")), (None, None));
+        assert_eq!(plan.planner.state, StepState::Blocked);
+        assert_eq!(plan.summary.blocked_workers, 1);
+        // A sibling plan counts only its own workers.
+        let project = &plan.summary.project_id;
+        let sibling = seed(&pool, project).await.summary.id;
+        let sibling = replace(&pool, &sibling, 0, &[step("x", &[])])
+            .await
+            .unwrap();
+        assert_eq!(sibling.summary.blocked_workers, 0);
+        let listed = list(&pool, project).await.unwrap();
+        assert_eq!(listed, [plan.summary, sibling.summary]);
+
+        // An hour after `a`.
+        let input = ReportDone {
+            session: SECOND.into(),
+            result: TEXT.into(),
+        };
+        let finished = time("2026-05-06T08:08:09Z");
+        report_done(&pool, &id, "b", &input, finished)
+            .await
+            .unwrap();
+        let row = progress(&pool, &id, "b").await;
+        assert_eq!((&row[2], &row[7]), (&Value::Null, &Value::Null), "{row}");
+
+        let due_at = time("2026-05-07T08:08:09Z");
+        let early = due_at - TimeDelta::seconds(1);
+        let plan = detail_at(&pool, &id, early).await.unwrap().unwrap();
+        assert_eq!(why(&plan, "later"), Some(StepReadiness::Delay { due_at }));
+        assert_eq!(eligible(&plan), ["root", "join"]);
+        let plan = detail_at(&pool, &id, due_at).await.unwrap().unwrap();
+        assert_eq!(eligible(&plan), ["root", "join", "later"]);
+        assert_eq!(plan.steps[4].spec.delay.as_deref(), Some("24h"));
+
+        // No instant is an hour after this one.
+        let last = DateTime::<Utc>::MAX_UTC - TimeDelta::seconds(1);
+        let index = WorkerIndex::from([("a", (StepState::Done, Some(last)))]);
+        let spec = StepSpec {
+            delay: Some("1h".into()),
+            ..step("late", &["a"])
+        };
+        let held = readiness(&spec, &index, false, false, last);
+        assert_eq!(held, StepReadiness::UnusableDueTime);
     }
 }
