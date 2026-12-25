@@ -420,7 +420,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::test_support::{LOAD_ALLOWANCE, wait_until, write_executable};
+    use crate::test_support::{LOAD_ALLOWANCE, LogBuf, wait_until, write_executable};
 
     const OURS: &str = "s-1";
 
@@ -859,11 +859,26 @@ pub(crate) mod tests {
         // up neither a timeout nor a cancellation for good.
         std::fs::remove_file(fixture.dir.join("hc.run.hang")).unwrap();
         fixture.set("hc.run.escape", "");
-        let asked = std::time::Instant::now();
-        let error = fixture.open(&["claude"]).await.unwrap_err();
+        let log = LogBuf::default();
+        let capture = log.capture();
+        let bounded = tokio::time::timeout(LOAD_ALLOWANCE, fixture.open(&["claude"]));
+        let error = bounded.await.expect("a held pipe held up the timeout");
+        let error = error.unwrap_err();
+        drop(capture);
         assert!(error.reason.contains("timed out"), "{error}");
         assert_eq!(error.address.as_deref(), Some("t49"));
-        assert!(asked.elapsed() < LOAD_ALLOWANCE);
+        assert!(log.text().contains("gave up waiting"), "{}", log.text());
+        fixture.kill_escaped();
+
+        // Cancelled while a timed-out helper's output is still being read.
+        let cancel = fixture.cancellable();
+        let (error, ()) = tokio::join!(fixture.open(&["claude"]), async {
+            fixture.published("escaped").await;
+            tokio::time::sleep(fixture.launcher.open_timeout + Duration::from_secs(1)).await;
+            cancel.send_replace(true);
+        });
+        let error = error.unwrap_err();
+        assert!(error.reason.contains(CANCELLED), "{error}");
         fixture.kill_escaped();
 
         fixture.launcher.open_timeout = LOAD_ALLOWANCE;
@@ -914,6 +929,10 @@ pub(crate) mod tests {
             SpaceError::Query(format!("herdr-app ls: {CANCELLED}"))
         );
         assert_eq!(fixture.calls().len(), calls, "a helper was started");
+        // Not even attempted: a missing tool would fail to start.
+        fixture.launcher.hc = fixture.dir.join("no-hc");
+        let error = fixture.open(&["claude"]).await.unwrap_err();
+        assert!(error.reason.contains(CANCELLED), "{error}");
 
         // Cancelled between finding the tab and looking into it.
         let mut fixture = Fixture::new();

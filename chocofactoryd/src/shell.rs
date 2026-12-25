@@ -627,8 +627,8 @@ mod tests {
         assert_eq!(reaped_signal(child), Some(libc::SIGKILL));
     }
 
-    #[test]
-    fn a_zombie_leader_with_a_live_member_kills_the_member() {
+    #[tokio::test]
+    async fn a_zombie_leader_with_a_live_member_kills_the_member() {
         let mut child =
             in_own_group(std::process::Command::new("sh").args(["-c", "sleep 600 & exit 0"]));
         let pgid = child.id();
@@ -640,6 +640,18 @@ mod tests {
         assert!(matches!(kill_group(pgid), GroupKill::Killed(1)));
         wait_for_table("the member to die", |t| live_members(t, pgid as i32) == 0);
         child.wait().unwrap();
+
+        // The cancellable runner times such a command out, and reports no exit
+        // code even though the leader exited 0.
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 600 & exit 0"]);
+        let limit = Duration::from_secs(2);
+        let outcome = run_cancellable(command, Path::new("/"), limit, None).await;
+        let outcome = outcome.unwrap().expect("nothing cancelled it");
+        assert_eq!(
+            (outcome.exit_code, outcome.timed_out, outcome.escaped),
+            (None, true, false)
+        );
     }
 
     /// The signal of a reaped leader.

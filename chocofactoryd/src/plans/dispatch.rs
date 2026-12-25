@@ -672,13 +672,29 @@ roles:
             "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\000' \"$arg\"; done > \"${0%/*}/argv\"\n",
         );
         world.server.choco_binary = choco.to_str().unwrap().to_string();
+        // A later plan with no ticket, and a worker that needs nothing.
+        let plain = world.plan(&project).await;
+        world.workers(&plain, &[("solo", &[], None)]).await;
+        world
+            .sql(&format!(
+                "UPDATE plans SET ticket = NULL WHERE id = '{plain}'"
+            ))
+            .await;
 
         world.tick().await;
 
         let runs = world.runs();
         let opened = world.opened().await;
         let steps: Vec<&str> = opened.iter().map(|(_, step)| step.as_str()).collect();
-        assert_eq!(steps, [PLANNER_ID, FOLLOWER_ID, "w", "w2"]);
+        assert_eq!(
+            steps,
+            [PLANNER_ID, FOLLOWER_ID, "w", "w2", PLANNER_ID, "solo"]
+        );
+        for (_, argv) in &runs[4..] {
+            let prompt = argv.last().unwrap();
+            assert!(!prompt.contains("Ticket:"), "{prompt}");
+            assert!(!prompt.contains("Results handed to you"), "{prompt}");
+        }
         let programs = [
             ["claude", "--model", "lead-model"],
             ["omp", "--model", "watch-model"],
@@ -686,7 +702,8 @@ roles:
             ["omp", "--model", "writer-omp"],
         ];
         let mut prompts = Vec::new();
-        for ((step, (session, argv)), program) in steps.iter().zip(&runs).zip(programs) {
+        let first_plan = steps.iter().zip(&runs).zip(programs);
+        for ((step, (session, argv)), program) in first_plan {
             assert_eq!(argv.len(), 6, "{argv:?}");
             assert_eq!(argv[..3], program, "{step}");
             assert_eq!(argv[3..5], ["--session-id".to_string(), session.clone()]);
@@ -1091,5 +1108,24 @@ roles:
         world.tick().await;
         assert_eq!(world.fixture.calls().len(), calls, "no second recovery");
         assert_eq!(failures(&log).len(), 15);
+
+        // A plan that can't be read again after a control opened is left for
+        // the next pass.
+        let reread = world.plan(&project).await;
+        world.workers(&reread, &two).await;
+        world
+            .sql(&format!(
+                "CREATE TRIGGER unreadable AFTER UPDATE OF state ON plan_steps \
+                 WHEN NEW.plan_id = '{reread}' AND NEW.id = '@planner' AND NEW.state = 'running' \
+                 BEGIN UPDATE plan_steps SET cli = NULL \
+                 WHERE plan_id = NEW.plan_id AND id = '@follower'; END"
+            ))
+            .await;
+        world.tick().await;
+        assert_eq!(world.state(&reread, PLANNER_ID).await, "running");
+        assert_eq!(world.state(&reread, FOLLOWER_ID).await, "pending");
+        let found = failures(&log);
+        assert_eq!(found.len(), 16, "{found:?}");
+        assert!(found[15].contains("operation=\"read plan\""), "{found:?}");
     }
 }
