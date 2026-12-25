@@ -4,6 +4,9 @@
 //!
 //! Every write is one transaction whose first statement is a write, so it
 //! holds SQLite's writer lock before it reads anything it decides on.
+//!
+//! A step is launched once: [`claim`] commits it as `starting` before anything
+//! is asked of the terminal, and [`record_launch`] records how that went.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -18,6 +21,7 @@ use sqlx::types::Json;
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
+use crate::plans::config::{ConfigError, SelectedRole};
 use crate::plans::{PlanError, validate_pending};
 
 /// The `position` of each control; workers start at 0.
@@ -55,6 +59,12 @@ pub enum StoreError {
     /// The step is a control, isn't started and unfinished, or has another
     /// session.
     ReportNotAccepted,
+    /// A claim of a step that is not pending.
+    NotPending,
+    /// A claim of a pending step that can't start yet, and why.
+    NotReady(StepReadiness),
+    /// A claim whose role could not be resolved.
+    Config(ConfigError),
     InvalidGraph(PlanError),
     Database(sqlx::Error),
 }
@@ -71,6 +81,25 @@ impl fmt::Display for StoreError {
             StoreError::ReportNotAccepted => {
                 f.write_str("the step cannot accept a report for this session")
             }
+            StoreError::NotPending => f.write_str("the step is not pending"),
+            StoreError::NotReady(held) => match held {
+                StepReadiness::Ready => f.write_str("the step is not ready"),
+                StepReadiness::Cancelled => f.write_str("the plan is cancelled"),
+                StepReadiness::Paused => f.write_str("the plan is paused"),
+                StepReadiness::Contact { id } => {
+                    write!(f, "waiting for the first successful launch of {id}")
+                }
+                StepReadiness::Needs { ids } => {
+                    write!(f, "waiting for steps: {}", ids.join(", "))
+                }
+                StepReadiness::Delay { due_at } => {
+                    write!(f, "the step is delayed until {}", due_at.to_rfc3339())
+                }
+                StepReadiness::UnusableDueTime => {
+                    f.write_str("the step's due time could not be determined")
+                }
+            },
+            StoreError::Config(err) => err.fmt(f),
             StoreError::InvalidGraph(err) => err.fmt(f),
             StoreError::Database(err) => err.fmt(f),
         }
@@ -80,6 +109,7 @@ impl fmt::Display for StoreError {
 impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            StoreError::Config(err) => Some(err),
             StoreError::InvalidGraph(err) => Some(err),
             StoreError::Database(err) => Some(err),
             _ => None,
@@ -176,6 +206,8 @@ struct StepRow {
     session_id: Option<String>,
     terminal: Option<String>,
     launch_error: Option<String>,
+    /// When a launch of this row first succeeded.
+    first_opened_at: Option<DateTime<Utc>>,
 }
 
 impl StepRow {
@@ -243,6 +275,25 @@ impl Plan {
             .summary(has_workers, has_unfinished, blocked)
     }
 
+    fn workers(&self) -> WorkerIndex<'_> {
+        let workers = self.steps.iter().filter(|step| step.is_worker());
+        workers
+            .map(|row| (row.id.as_str(), (row.state.0, row.finished_at)))
+            .collect()
+    }
+
+    /// The contact that workers still wait for: the follower, or the planner
+    /// where there is no follower, if it has never been opened successfully.
+    /// It need not be open now.
+    fn unopened_contact(&self) -> Option<&str> {
+        let row = |id| self.steps.iter().find(|step| step.id == id);
+        let contact = row(FOLLOWER_ID).or_else(|| row(PLANNER_ID))?;
+        contact
+            .first_opened_at
+            .is_none()
+            .then_some(contact.id.as_str())
+    }
+
     fn detail(self, now: DateTime<Utc>) -> Result<PlanDetail, sqlx::Error> {
         let summary = self.summary();
         let contact = |id| {
@@ -253,16 +304,16 @@ impl Plan {
             sqlx::Error::Decode(format!("plan {} has no planner", self.row.header.id).into())
         })?;
         let follower = contact(FOLLOWER_ID)?;
-        let workers = || self.steps.iter().filter(|step| step.is_worker());
-        let index: WorkerIndex = workers()
-            .map(|row| (row.id.as_str(), (row.state.0, row.finished_at)))
-            .collect();
+        let index = self.workers();
+        let unopened = self.unopened_contact();
         let header = &self.row.header;
-        let steps = workers().map(|row| {
+        let workers = self.steps.iter().filter(|step| step.is_worker());
+        let steps = workers.map(|row| {
             let mut step = row.step();
             if step.state == StepState::Pending {
                 let (paused, cancelled) = (header.paused, header.cancelled);
-                step.readiness = Some(readiness(&step.spec, &index, paused, cancelled, now));
+                let held = readiness(&step.spec, &index, paused, cancelled, unopened, now);
+                step.readiness = Some(held);
             }
             step
         });
@@ -284,12 +335,14 @@ impl Plan {
 pub type WorkerIndex<'a> = HashMap<&'a str, (StepState, Option<DateTime<Utc>>)>;
 
 /// Whether the worker `spec` can start at `now`, given its plan's flags and
-/// workers. The worker's own state is the caller's to check.
+/// workers and the contact it still waits for, if any. The worker's own state
+/// is the caller's to check.
 pub fn readiness(
     spec: &StepSpec,
     workers: &WorkerIndex,
     paused: bool,
     cancelled: bool,
+    unopened_contact: Option<&str>,
     now: DateTime<Utc>,
 ) -> StepReadiness {
     if cancelled {
@@ -297,6 +350,9 @@ pub fn readiness(
     }
     if paused {
         return StepReadiness::Paused;
+    }
+    if let Some(id) = unopened_contact {
+        return StepReadiness::Contact { id: id.to_string() };
     }
     let done = |id: &String| {
         let worker = workers.get(id.as_str());
@@ -342,7 +398,7 @@ async fn load(conn: &mut SqliteConnection, plan_id: &str) -> Result<Option<Plan>
     };
     let steps = sqlx::query_as::<_, StepRow>(
         "SELECT id, position, role, cli, brief, needs, delay, json_quote(state) AS state, \
-         result, reason, finished_at, session_id, terminal, launch_error \
+         result, reason, finished_at, session_id, terminal, launch_error, first_opened_at \
          FROM plan_steps WHERE plan_id = ? ORDER BY position, id",
     )
     .bind(plan_id)
@@ -622,12 +678,242 @@ async fn report(
             Some((false, true)) => StoreError::ReportNotAccepted,
         });
     }
-    sqlx::query("UPDATE plans SET revision = revision + 1 WHERE id = ?")
-        .bind(plan_id)
-        .execute(&mut *tx)
-        .await?;
+    bump_revision(&mut tx, plan_id).await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Counts a change to a plan's rows.
+async fn bump_revision(conn: &mut SqliteConnection, plan_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE plans SET revision = revision + 1 WHERE id = ?")
+        .bind(plan_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// A committed claim of one step: the authority to open one tab for it. Only
+/// [`claim`] makes one, and a launch uses it up.
+pub struct Claim<'a> {
+    detail: PlanDetail,
+    step_id: String,
+    session: String,
+    role: SelectedRole<'a>,
+}
+
+impl<'a> Claim<'a> {
+    /// The plan as the claim wrote it.
+    pub fn detail(&self) -> &PlanDetail {
+        &self.detail
+    }
+
+    pub fn step_id(&self) -> &str {
+        &self.step_id
+    }
+
+    /// The new session ID the step was claimed for.
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    pub fn role(&self) -> &SelectedRole<'a> {
+        &self.role
+    }
+}
+
+/// Takes the pending step `step_id`, a worker or a control, for one launch: it
+/// becomes `starting` with a new session, and the CLI and command that
+/// `resolve` gives for its current role and CLI are stored with it. `resolve`
+/// runs inside the transaction, only for a step that can start at `now`.
+///
+/// A dropped call may or may not have committed. A claim that did leaves a
+/// `starting` row, which only [`crate::plans::launch::reconcile`] settles.
+pub async fn claim<'a>(
+    pool: &SqlitePool,
+    plan_id: &str,
+    step_id: &str,
+    now: DateTime<Utc>,
+    resolve: impl FnOnce(&str, Option<&str>) -> Result<SelectedRole<'a>, ConfigError>,
+) -> Result<Claim<'a>, StoreError> {
+    let session = Uuid::new_v4().to_string();
+    let mut tx = pool.begin().await?;
+    // The first statement, as in `replace_pending`.
+    let matched = sqlx::query(
+        "UPDATE plan_steps SET state = 'starting', session_id = ? \
+         WHERE plan_id = ? AND id = ? AND state = 'pending'",
+    )
+    .bind(&session)
+    .bind(plan_id)
+    .bind(step_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if matched == 0 {
+        let step_exists: Option<bool> = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM plan_steps s WHERE s.plan_id = p.id AND s.id = ?2) \
+             FROM plans p WHERE p.id = ?1",
+        )
+        .bind(plan_id)
+        .bind(step_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        return Err(match step_exists {
+            None => StoreError::MissingPlan,
+            Some(false) => StoreError::MissingStep,
+            Some(true) => StoreError::NotPending,
+        });
+    }
+
+    let plan = load(&mut tx, plan_id).await?;
+    let plan = plan.ok_or(sqlx::Error::RowNotFound)?;
+    if plan.summary().state == PlanState::Done {
+        return Err(StoreError::FinishedPlan);
+    }
+    let step = plan.steps.iter().find(|step| step.id == step_id);
+    let step = step.ok_or(sqlx::Error::RowNotFound)?;
+    let (paused, cancelled) = (plan.row.header.paused, plan.row.header.cancelled);
+    // A control is what workers wait for, so it waits for no contact.
+    let unopened = step.is_worker().then(|| plan.unopened_contact()).flatten();
+    let index = plan.workers();
+    let held = readiness(&step.spec(), &index, paused, cancelled, unopened, now);
+    if held != StepReadiness::Ready {
+        return Err(StoreError::NotReady(held));
+    }
+    let role = resolve(&step.role, step.cli.as_deref()).map_err(StoreError::Config)?;
+    sqlx::query("UPDATE plan_steps SET cli = ?, argv = ? WHERE plan_id = ? AND id = ?")
+        .bind(role.cli)
+        .bind(Json(role.argv))
+        .bind(plan_id)
+        .bind(step_id)
+        .execute(&mut *tx)
+        .await?;
+    bump_revision(&mut tx, plan_id).await?;
+    let detail = written(&mut tx, plan_id, now).await?;
+    tx.commit().await?;
+    Ok(Claim {
+        detail,
+        step_id: step_id.to_string(),
+        session,
+        role,
+    })
+}
+
+/// How a claimed step's launch went, as far as could be told.
+#[derive(Debug)]
+pub enum LaunchOutcome {
+    Running {
+        address: String,
+    },
+    Blocked {
+        /// `None`: no tab address is known.
+        address: Option<String>,
+        reason: String,
+        launch_error: String,
+    },
+}
+
+/// Records the outcome of the launch of `session`, on a row that still has that
+/// session and is `starting`. Where a report got there first, only a missing
+/// tab address is filled in. No match is not an error: the row has moved on.
+/// A pause or cancellation does not stop the record of what happened.
+pub async fn record_launch(
+    pool: &SqlitePool,
+    plan_id: &str,
+    step_id: &str,
+    session: &str,
+    outcome: &LaunchOutcome,
+) -> Result<(), StoreError> {
+    let mut tx = pool.begin().await?;
+    let (state, address, reason, launch_error, opened_at) = match outcome {
+        LaunchOutcome::Running { address } => {
+            ("running", Some(address), None, None, Some(Utc::now()))
+        }
+        LaunchOutcome::Blocked {
+            address,
+            reason,
+            launch_error,
+        } => (
+            "blocked",
+            address.as_ref(),
+            Some(reason),
+            Some(launch_error),
+            None,
+        ),
+    };
+    // The first statement, as in `replace_pending`.
+    let mut changed = sqlx::query(
+        "UPDATE plan_steps SET state = ?4, terminal = ?5, reason = ?6, launch_error = ?7, \
+         first_opened_at = COALESCE(first_opened_at, ?8) \
+         WHERE plan_id = ?1 AND id = ?2 AND session_id = ?3 AND state = 'starting'",
+    )
+    .bind(plan_id)
+    .bind(step_id)
+    .bind(session)
+    .bind(state)
+    .bind(address)
+    .bind(reason)
+    .bind(launch_error)
+    .bind(opened_at)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if changed == 0
+        && let Some(address) = address
+    {
+        changed = sqlx::query(
+            "UPDATE plan_steps SET terminal = ?4 \
+             WHERE plan_id = ?1 AND id = ?2 AND session_id = ?3 \
+             AND state IN ('blocked', 'done') AND terminal IS NULL",
+        )
+        .bind(plan_id)
+        .bind(step_id)
+        .bind(session)
+        .bind(address)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    }
+    if changed > 0 {
+        bump_revision(&mut tx, plan_id).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A claimed step whose launch has no recorded outcome.
+pub struct Start {
+    pub plan_id: String,
+    pub step_id: String,
+    pub session: String,
+    pub cli: String,
+}
+
+/// Every `starting` row of every plan, controls included, in plan and step ID
+/// order. A row without a session or CLI is a decode error: it can't be looked
+/// for, and it must not pass for a tab that isn't there.
+pub async fn starting(pool: &SqlitePool) -> Result<Vec<Start>, sqlx::Error> {
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT plan_id, id, session_id, cli FROM plan_steps WHERE state = 'starting' \
+         ORDER BY plan_id, id",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|(plan_id, step_id, session, cli)| {
+            let missing = |what| {
+                let problem = format!("starting step {step_id} of plan {plan_id} has no {what}");
+                sqlx::Error::Decode(problem.into())
+            };
+            let session = session.ok_or_else(|| missing("session"))?;
+            let cli = cli.ok_or_else(|| missing("cli"))?;
+            Ok(Start {
+                plan_id,
+                step_id,
+                session,
+                cli,
+            })
+        })
+        .collect()
 }
 
 /// The write of a change to an unfinished plan's flags: `$set`, refused once
@@ -824,7 +1110,7 @@ pub(crate) mod tests {
     }
 
     /// Every stored column of the plan and then of its rows, in order.
-    async fn stored(pool: &SqlitePool, plan_id: &str) -> Vec<String> {
+    pub(crate) async fn stored(pool: &SqlitePool, plan_id: &str) -> Vec<String> {
         let mut rows = Vec::new();
         for sql in [
             "SELECT json_array(id, project_id, title, prompt, ticket, space_id, cwd, paused, \
@@ -847,7 +1133,7 @@ pub(crate) mod tests {
             .unwrap()
     }
 
-    fn database(err: &StoreError) -> &dyn DatabaseError {
+    pub(crate) fn database(err: &StoreError) -> &dyn DatabaseError {
         match err {
             StoreError::Database(err) => err.as_database_error().expect("a database error"),
             other => panic!("not a database error: {other:?}"),
@@ -1361,13 +1647,32 @@ pub(crate) mod tests {
     }
 
     /// What a claim leaves on a row whose launch got no tab receipt.
-    async fn claim(pool: &SqlitePool, plan_id: &str, step_id: &str, state: &str, session: &str) {
+    async fn seed_claim(
+        pool: &SqlitePool,
+        plan_id: &str,
+        step_id: &str,
+        state: &str,
+        session: &str,
+    ) {
         sqlx::query(
             "UPDATE plan_steps SET state = ?1, session_id = ?2, \
              argv = json_array('claude', '--session-id', ?2) WHERE plan_id = ?3 AND id = ?4",
         )
         .bind(state)
         .bind(session)
+        .bind(plan_id)
+        .bind(step_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Marks a contact as once launched successfully.
+    async fn mark_opened(pool: &SqlitePool, plan_id: &str, step_id: &str) {
+        sqlx::query(
+            "UPDATE plan_steps SET first_opened_at = '2026-03-04T05:06:07+00:00' \
+             WHERE plan_id = ? AND id = ?",
+        )
         .bind(plan_id)
         .bind(step_id)
         .execute(pool)
@@ -1431,8 +1736,8 @@ pub(crate) mod tests {
     async fn reports_without_receipts() {
         let pool = connect_in_memory().await.unwrap();
         let id = planned(&pool, &[step("a", &[]), step("b", &[])]).await;
-        claim(&pool, &id, "a", "starting", MINE).await;
-        claim(&pool, &id, "b", "blocked", SECOND).await;
+        seed_claim(&pool, &id, "a", "starting", MINE).await;
+        seed_claim(&pool, &id, "b", "blocked", SECOND).await;
         exec(
             &pool,
             "UPDATE plan_steps SET launch_error = 'tab never opened' WHERE id = 'b'",
@@ -1484,9 +1789,9 @@ pub(crate) mod tests {
         let workers = [step("a", &[]), step("b", &[])];
         let id = planned(&pool, &workers).await;
         let other = planned(&pool, &workers).await;
-        claim(&pool, &id, "a", "starting", MINE).await;
-        claim(&pool, &id, "b", "running", SECOND).await;
-        claim(&pool, &other, "a", "running", THIRD).await;
+        seed_claim(&pool, &id, "a", "starting", MINE).await;
+        seed_claim(&pool, &id, "b", "running", SECOND).await;
+        seed_claim(&pool, &other, "a", "running", THIRD).await;
         let before = (stored(&pool, &id).await, stored(&pool, &other).await);
 
         for (plan, step, session, expected) in [
@@ -1509,11 +1814,11 @@ pub(crate) mod tests {
         let pool = connect_in_memory().await.unwrap();
         let workers = [step("a", &[]), step("pending", &[]), step("over", &[])];
         let id = planned(&pool, &workers).await;
-        claim(&pool, &id, "a", "starting", MINE).await;
-        claim(&pool, &id, "over", "running", SECOND).await;
+        seed_claim(&pool, &id, "a", "starting", MINE).await;
+        seed_claim(&pool, &id, "over", "running", SECOND).await;
         done(&pool, &id, "over", SECOND, TEXT).await.unwrap();
-        claim(&pool, &id, PLANNER_ID, "running", THIRD).await;
-        claim(&pool, &id, FOLLOWER_ID, "running", FOURTH).await;
+        seed_claim(&pool, &id, PLANNER_ID, "running", THIRD).await;
+        seed_claim(&pool, &id, FOLLOWER_ID, "running", FOURTH).await;
         let before = stored(&pool, &id).await;
 
         let blank = "BlankReport: report text must not be blank";
@@ -1535,7 +1840,7 @@ pub(crate) mod tests {
     async fn report_and_revision_roll_back_together() {
         let pool = connect_in_memory().await.unwrap();
         let id = planned(&pool, &[step("a", &[])]).await;
-        claim(&pool, &id, "a", "starting", MINE).await;
+        seed_claim(&pool, &id, "a", "starting", MINE).await;
         let before = stored(&pool, &id).await;
         for (trigger, diagnostic) in [
             (
@@ -1577,7 +1882,7 @@ pub(crate) mod tests {
         let second = connect(&file).await.unwrap();
         let old = [step("a", &[]), step("old", &[])];
         let id = planned(&first, &old).await;
-        claim(&first, &id, "a", "running", MINE).await;
+        seed_claim(&first, &id, "a", "running", MINE).await;
         let new = [step("new", &[])];
 
         let (report, edit) = tokio::join!(
@@ -1603,7 +1908,8 @@ pub(crate) mod tests {
     async fn paused_plan_accepts_progress() {
         let pool = connect_in_memory().await.unwrap();
         let id = planned(&pool, &[step("a", &[]), step("b", &["a"])]).await;
-        claim(&pool, &id, "a", "running", MINE).await;
+        mark_opened(&pool, &id, FOLLOWER_ID).await;
+        seed_claim(&pool, &id, "a", "running", MINE).await;
         exec(
             &pool,
             "UPDATE plan_steps SET terminal = 'tab-7', \
@@ -1657,7 +1963,8 @@ pub(crate) mod tests {
 
         let workers = [step("a", &[]), step("root", &[])];
         let id = planned(&pool, &workers).await;
-        claim(&pool, &id, "a", "running", MINE).await;
+        mark_opened(&pool, &id, FOLLOWER_ID).await;
+        seed_claim(&pool, &id, "a", "running", MINE).await;
         assert_eq!(eligible(&read(&pool, &id).await), ["root"]);
         let before = stored(&pool, &id).await;
         cancel(&pool, &id).await.unwrap();
@@ -1677,7 +1984,7 @@ pub(crate) mod tests {
         assert!(matches!(err, StoreError::CancelledPlan), "{err:?}");
 
         let finished = planned(&pool, &[step("a", &[])]).await;
-        claim(&pool, &finished, "a", "running", MINE).await;
+        seed_claim(&pool, &finished, "a", "running", MINE).await;
         done(&pool, &finished, "a", MINE, TEXT).await.unwrap();
         // Cancelled outranks paused, and leaves that flag as it was.
         let held = planned(&pool, &[step("a", &[])]).await;
@@ -1720,9 +2027,10 @@ pub(crate) mod tests {
             later,
         ];
         let id = planned(&pool, &workers).await;
-        claim(&pool, &id, PLANNER_ID, "blocked", THIRD).await;
-        claim(&pool, &id, "a", "running", MINE).await;
-        claim(&pool, &id, "b", "blocked", SECOND).await;
+        mark_opened(&pool, &id, FOLLOWER_ID).await;
+        seed_claim(&pool, &id, PLANNER_ID, "blocked", THIRD).await;
+        seed_claim(&pool, &id, "a", "running", MINE).await;
+        seed_claim(&pool, &id, "b", "blocked", SECOND).await;
         exec(
             &pool,
             "UPDATE plan_steps SET reason = 'stuck', launch_error = 'no tab' WHERE id = 'b'",
@@ -1780,7 +2088,7 @@ pub(crate) mod tests {
             delay: Some("1h".into()),
             ..step("late", &["a"])
         };
-        let held = readiness(&spec, &index, false, false, last);
+        let held = readiness(&spec, &index, false, false, None, last);
         assert_eq!(held, StepReadiness::UnusableDueTime);
     }
 }

@@ -158,6 +158,11 @@ pub enum StepReadiness {
     Cancelled,
     /// The plan is paused.
     Paused,
+    /// The plan contact `id`, its follower or else its planner, has never been
+    /// launched successfully.
+    Contact {
+        id: String,
+    },
     /// The needed steps that aren't done, in the order `needs` lists them.
     Needs {
         ids: Vec<String>,
@@ -354,6 +359,16 @@ mod tests {
             target: "build".into(),
         };
         shape(&recover, &json!({"target": "build"}), &["target"]);
+    }
+
+    #[test]
+    fn contact_readiness_wire() {
+        let held = StepReadiness::Contact {
+            id: FOLLOWER_ID.into(),
+        };
+        let wire = json!({"kind": "contact", "id": "@follower"});
+        assert_eq!(serde_json::to_value(&held).unwrap(), wire);
+        assert_eq!(decode::<StepReadiness>(&wire).unwrap(), held);
     }
 
     #[test]
