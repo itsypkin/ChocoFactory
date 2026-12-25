@@ -527,6 +527,9 @@ mod tests {
         let rig = Rig::new(&["a"]).await;
         rig.open(PLANNER_ID).await;
 
+        let claim = async || rig.claim("a").await;
+        commits_together(&rig, "state = 'starting' AND argv IS NOT NULL", claim).await;
+
         let before = stored(&rig.pool, &rig.plan).await;
         let cause = config::load(None, None).unwrap_err();
         let message = cause.to_string();
@@ -537,8 +540,6 @@ mod tests {
         assert_eq!(error.source().unwrap().to_string(), message);
         assert_eq!(stored(&rig.pool, &rig.plan).await, before);
 
-        let claim = async || rig.claim("a").await;
-        commits_together(&rig, "state = 'starting' AND argv IS NOT NULL", claim).await;
         let session = claim().await.unwrap().session().to_string();
         let outcome = LaunchOutcome::Running {
             address: "t49".into(),
