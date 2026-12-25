@@ -2926,3 +2926,512 @@ async fn real_binary_binds_get_context_to_its_actual_port_when_the_port_is_zero(
     let status = sigterm_and_wait(&mut child).await;
     assert!(status.success(), "{status:?}");
 }
+
+// ---- #431: the plan loop ----
+
+/// A home with a registered project that has a plan configuration, stand-ins
+/// for `hc` and `herdr-app` first on the daemon's `PATH`, and no daemon
+/// running.
+struct PlanHome {
+    home: TempHome,
+    port: u16,
+    tools: PathBuf,
+    path: String,
+    repo: PathBuf,
+    project: String,
+    pool: sqlx::SqlitePool,
+}
+
+/// A daemon over a [`PlanHome`], with what it has logged.
+struct PlanDaemon {
+    child: Child,
+    log: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl PlanDaemon {
+    fn logged(&self) -> String {
+        self.log.lock().unwrap().clone()
+    }
+
+    async fn logs(&self, what: &str) {
+        wait_until(&format!("the daemon to log {what}"), || async {
+            let log = self.logged();
+            log.contains(what).then_some(()).ok_or(log)
+        })
+        .await;
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        let pid = self.child.id().expect("daemon already exited");
+        // SAFETY: signals only the daemon this test spawned.
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
+    }
+
+    async fn exit(&mut self) -> std::process::ExitStatus {
+        tokio::time::timeout(LOAD_ALLOWANCE, self.child.wait())
+            .await
+            .expect("the daemon did not exit")
+            .unwrap()
+    }
+}
+
+impl PlanHome {
+    async fn new() -> Self {
+        let home = TempHome::new();
+        let tools = home.0.join("fake tools");
+        std::fs::create_dir(&tools).unwrap();
+        for name in ["hc", "herdr-app"] {
+            chocofactory_test_support::write_executable(
+                &tools.join(name),
+                include_str!("fixtures/fake_herdr.sh"),
+            );
+            let warm = std::process::Command::new(tools.join(name))
+                .arg("--choco-warm-up")
+                .status()
+                .unwrap();
+            assert!(warm.success());
+        }
+        let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap());
+
+        let repo = home.0.join("my project");
+        let plans = repo.join(".chocofactory/plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::write(
+            plans.join("config.yaml"),
+            "planner_role: any\nfollower_role: any\nroles:\n  any:\n    \
+             prompt_file: any.md\n    cli: claude\n    commands:\n      claude: [claude]\n",
+        )
+        .unwrap();
+        std::fs::write(plans.join("any.md"), "Do the work.\n").unwrap();
+
+        // A first daemon makes the database and registers the project.
+        let daemon = Daemon::spawn_with_home_and_env(home, &[("PATH", &path)]).await;
+        let body = json!({ "name": "demo", "repo_path": repo });
+        let (status, project) = daemon.post("/projects", body).await;
+        assert_eq!(status, 201, "{project}");
+        let (status, home, port) = daemon.terminate().await;
+        assert!(status.success(), "{status:?}");
+        let database = config_root_of(&home).join("chocofactory.db");
+        let pool = chocofactoryd::db::connect(&database).await.unwrap();
+        PlanHome {
+            home,
+            port,
+            tools,
+            path,
+            repo,
+            project: project["id"].as_str().unwrap().to_string(),
+            pool,
+        }
+    }
+
+    async fn start(&self, filter: &str) -> PlanDaemon {
+        let port = self.port.to_string();
+        let env = [
+            ("PATH", self.path.as_str()),
+            ("CHOCOFACTORY_PORT", port.as_str()),
+            ("RUST_LOG", filter),
+        ];
+        let mut child = spawn_raw(&self.home.0, &env);
+        let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let stderr = child.stderr.take().unwrap();
+        let sink = log.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                eprintln!("[chocofactoryd] {line}");
+                let mut log = sink.lock().unwrap();
+                log.push_str(&line);
+                log.push('\n');
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/server");
+        wait_until("GET /server to answer", || async {
+            match reqwest::get(&url).await {
+                Ok(resp) if resp.status().is_success() => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
+        })
+        .await;
+        PlanDaemon { child, log }
+    }
+
+    fn answer(&self, file: &str, contents: impl AsRef<str>) {
+        std::fs::write(self.tools.join(file), contents.as_ref()).unwrap();
+    }
+
+    /// What `hc ls` and `hc get` say of one live tab for `session`.
+    fn shows_tab(&self, address: &str, session: &str) {
+        let listing = json!({ "terminals": [{ "address": address }] });
+        self.answer("hc.ls.reply", listing.to_string());
+        let tab = json!({
+            "address": address,
+            "state": "live",
+            "status": null,
+            "labels": { "choco.session": session },
+            "foreground": { "argv": ["/opt/bin/claude", "--model", "x"] },
+        });
+        self.answer("hc.get.reply", tab.to_string());
+    }
+
+    /// Each call of `hc` so far that began with `verb`.
+    fn calls(&self, verb: &str) -> Vec<Vec<String>> {
+        (1..)
+            .map_while(|n| std::fs::read_to_string(self.tools.join(format!("call.{n}"))).ok())
+            .map(|call| call.split_terminator('\0').map(String::from).collect())
+            .filter(|call: &Vec<String>| call[1] == verb)
+            .collect()
+    }
+
+    /// A plan with these workers, as `(id, needs, delay)`; nothing opened.
+    async fn plan(&self, workers: &[(&str, &[&str], Option<&str>)]) -> String {
+        use chocofactory_core::plans::{CreatePlan, ReplacePending, StepSpec};
+        use chocofactoryd::db::plans::{self, ControlAssignment};
+        let input = CreatePlan {
+            project_id: self.project.clone(),
+            space: "Demo".into(),
+            title: "Ship it".into(),
+            prompt: "Build it".into(),
+            ticket: None,
+            role: None,
+            cli: None,
+        };
+        let control = || ControlAssignment {
+            role: "any",
+            cli: "claude",
+        };
+        let cwd = self.repo.to_str().unwrap();
+        let plan = plans::create(&self.pool, &input, "space-7f3a", cwd, control()).await;
+        let plan = plan.unwrap().summary.id;
+        if !workers.is_empty() {
+            let pending = workers.iter().map(|&(id, needs, delay)| StepSpec {
+                id: id.into(),
+                role: "any".into(),
+                cli: None,
+                brief: "Write it".into(),
+                needs: needs.iter().map(|&need| need.into()).collect(),
+                delay: delay.map(String::from),
+            });
+            let input = ReplacePending {
+                revision: 0,
+                pending: pending.collect(),
+            };
+            let clis = |_: &str| Some(vec!["claude".into()]);
+            plans::replace_pending(&self.pool, &plan, &input, control(), clis)
+                .await
+                .unwrap();
+        }
+        plan
+    }
+
+    /// Claims `step`, which leaves it `starting`; returns its session.
+    async fn claim(&self, plan: &str, step: &str) -> String {
+        use chocofactoryd::db::plans;
+        use chocofactoryd::plans::config::SelectedRole;
+        let argv = vec!["claude".to_string()];
+        let resolve = |_: &str, _: Option<&str>| {
+            Ok(SelectedRole {
+                cli: "claude",
+                argv: &argv,
+                role_prompt: String::new(),
+                project_prompt: None,
+            })
+        };
+        let claim = plans::claim(&self.pool, plan, step, chrono::Utc::now(), resolve).await;
+        claim.unwrap().session().to_string()
+    }
+
+    /// Records a successful open of `step`; returns its session.
+    async fn opened(&self, plan: &str, step: &str) -> String {
+        use chocofactoryd::db::plans::{self, LaunchOutcome};
+        let session = self.claim(plan, step).await;
+        let outcome = LaunchOutcome::Running {
+            address: format!("seeded-{step}"),
+        };
+        plans::record_launch(&self.pool, plan, step, &session, &outcome)
+            .await
+            .unwrap();
+        session
+    }
+
+    async fn sql(&self, sql: String) {
+        let sql = sqlx::AssertSqlSafe(sql);
+        sqlx::raw_sql(sql).execute(&self.pool).await.unwrap();
+    }
+
+    /// A row's `(state, terminal, session)`.
+    async fn row(&self, plan: &str, step: &str) -> (String, Option<String>, Option<String>) {
+        sqlx::query_as(
+            "SELECT state, terminal, session_id FROM plan_steps WHERE plan_id = ? AND id = ?",
+        )
+        .bind(plan)
+        .bind(step)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    /// Whether `done` comes true within `limit`.
+    async fn within<F>(&self, limit: Duration, done: impl Fn() -> F) -> bool
+    where
+        F: std::future::Future<Output = bool>,
+    {
+        let deadline = tokio::time::Instant::now() + limit;
+        while !done().await {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
+    }
+}
+
+#[tokio::test]
+async fn recovery_precedes_the_only_overdue_launch_after_restart() {
+    use chocofactory_core::plans::{FOLLOWER_ID, PLANNER_ID, ReportDone};
+
+    let world = PlanHome::new().await;
+    // One plan's planner was being opened when the daemon stopped.
+    let interrupted = world.plan(&[]).await;
+    let session = world.claim(&interrupted, PLANNER_ID).await;
+    world.shows_tab("t-adopted", &session);
+    // Another's worker came due while no daemon ran.
+    let delayed: [(&str, &[&str], Option<&str>); 2] = [("d", &[], None), ("w", &["d"], Some("1h"))];
+    let plan = world.plan(&delayed).await;
+    world.opened(&plan, PLANNER_ID).await;
+    world.opened(&plan, FOLLOWER_ID).await;
+    let report = ReportDone {
+        session: world.opened(&plan, "d").await,
+        result: "designed".into(),
+    };
+    let finished = chrono::Utc::now() - chrono::Duration::hours(2);
+    chocofactoryd::db::plans::report_done(&world.pool, &plan, "d", &report, finished)
+        .await
+        .unwrap();
+    world.answer("hc.run.reply", r#"{"address":"t-overdue","state":"live"}"#);
+    world
+        .sql(format!(
+            "CREATE TRIGGER no_receipt BEFORE UPDATE ON plan_steps \
+             WHEN OLD.plan_id = '{interrupted}' \
+             BEGIN SELECT RAISE(ABORT, 'receipt refused'); END"
+        ))
+        .await;
+
+    let daemon = world.start("info").await;
+    let called = world
+        .within(LOAD_ALLOWANCE, async || {
+            !world.calls("ls").is_empty() || !world.calls("run").is_empty()
+        })
+        .await;
+    assert!(called, "no helper call: {}", daemon.logged());
+    let adopted = (
+        "running".to_string(),
+        Some("t-adopted".to_string()),
+        Some(session.clone()),
+    );
+    if world.calls("ls").is_empty() {
+        // Something was opened with no attempt at recovery.
+        let found = world.row(&interrupted, PLANNER_ID).await;
+        assert_eq!(found, adopted, "adopted recorded address");
+    } else {
+        // Wait for the next attempt, or for longer than it takes to come.
+        world
+            .within(Duration::from_secs(12), async || {
+                world.calls("ls").len() > 1
+            })
+            .await;
+        assert_eq!(
+            world.calls("run"),
+            Vec::<Vec<String>>::new(),
+            "no overdue open while fault held"
+        );
+        assert_eq!(world.row(&interrupted, PLANNER_ID).await.0, "starting");
+    }
+
+    world.sql("DROP TRIGGER no_receipt".to_string()).await;
+    let launched = world
+        .within(LOAD_ALLOWANCE, async || {
+            world.row(&plan, "w").await.0 == "running"
+        })
+        .await;
+    assert!(
+        launched,
+        "overdue receipt after repair: {}",
+        daemon.logged()
+    );
+    let found = world.row(&interrupted, PLANNER_ID).await;
+    assert_eq!(found, adopted, "adopted recorded address");
+    let overdue = world.row(&plan, "w").await;
+    assert_eq!(overdue.1.as_deref(), Some("t-overdue"));
+    // Past another tick: still one open over the whole restart.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let runs = world.calls("run");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let label = format!("choco.session={}", overdue.2.unwrap());
+    assert!(runs[0].contains(&label), "{runs:?}");
+    // The failure was logged once, however often it was tried.
+    let log = daemon.logged();
+    assert_eq!(log.matches("receipt refused").count(), 1, "{log}");
+    assert!(log.contains("recovery receipt"), "{log}");
+    assert!(log.contains(&interrupted), "{log}");
+}
+
+/// What `/bin/ps` shows of these processes that is not a zombie: a line each,
+/// as `pid ppid pgid stat`.
+fn live_processes(pids: &[u32]) -> Vec<String> {
+    let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "pid=,ppid=,pgid=,stat=", "-p", &list.join(",")])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| {
+            let stat = line.split_whitespace().nth(3).unwrap_or_default();
+            !stat.starts_with('Z')
+        })
+        .map(String::from)
+        .collect()
+}
+
+#[tokio::test]
+async fn shutdown_drains_then_cancels_owned_launch() {
+    use chocofactory_core::plans::{FOLLOWER_ID, PLANNER_ID};
+    use tokio::io::AsyncWriteExt;
+
+    let two: [(&str, &[&str], Option<&str>); 2] = [("w1", &[], None), ("w2", &[], None)];
+
+    // A launch that answers within the grace records its receipt.
+    let world = PlanHome::new().await;
+    let plan = world.plan(&two).await;
+    world.opened(&plan, PLANNER_ID).await;
+    world.opened(&plan, FOLLOWER_ID).await;
+    world.answer("hc.run.reply", r#"{"address":"t-kept","state":"live"}"#);
+    world.answer("hc.run.hold", "");
+    let mut daemon = world.start("info").await;
+    let entered = world
+        .within(LOAD_ALLOWANCE, async || !world.calls("run").is_empty())
+        .await;
+    assert!(entered, "{}", daemon.logged());
+    daemon.signal(libc::SIGINT);
+    daemon.logs("SIGINT received").await;
+    // Long enough for a daemon that does not wait for the launch to be gone.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let held = !lock_is_released(&world.home);
+    std::fs::remove_file(world.tools.join("hc.run.hold")).unwrap();
+    let status = daemon.exit().await;
+    let kept = world.row(&plan, "w1").await;
+    assert_eq!(
+        (kept.0.as_str(), kept.1.as_deref()),
+        ("running", Some("t-kept")),
+        "saved running receipt/address"
+    );
+    assert_eq!(
+        world.row(&plan, "w2").await,
+        ("pending".to_string(), None, None),
+        "second worker stays pending/no second open"
+    );
+    assert_eq!(world.calls("run").len(), 1, "no second open");
+    assert!(held, "the lock was released with a launch in flight");
+    assert!(status.success(), "{status:?}");
+
+    // A launch that does not answer is killed when the grace ends.
+    let world = PlanHome::new().await;
+    let plan = world.plan(&two).await;
+    world.opened(&plan, PLANNER_ID).await;
+    world.opened(&plan, FOLLOWER_ID).await;
+    world.answer("hc.run.hang", "");
+    let mut daemon = world.start("info,tower_http=debug").await;
+    // The helper, which leads its group, and a child of it in that group.
+    let helper = read_pid_file(&world.tools.join("self.pid")).await;
+    let child = read_pid_file(&world.tools.join("pid")).await;
+    let _guard = PidGuard(vec![helper, child]);
+    let before = live_processes(&[helper, child]);
+    assert_eq!(before.len(), 2, "{before:?}");
+    for line in &before {
+        let group = line.split_whitespace().nth(2);
+        assert_eq!(group, Some(helper.to_string().as_str()), "{before:?}");
+    }
+    // The tab the launch left, as hc would show it after a restart.
+    let session = world.row(&plan, "w1").await.2.unwrap();
+    world.shows_tab("t-survivor", &session);
+    // A request that never finishes holds HTTP to the end of its own grace.
+    let mut stalled = tokio::net::TcpStream::connect(("127.0.0.1", world.port))
+        .await
+        .unwrap();
+    stalled
+        .write_all(
+            b"POST /tasks?stalled=1 HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"a\":",
+        )
+        .await
+        .unwrap();
+    daemon.logs("stalled=1").await;
+
+    daemon.signal(libc::SIGTERM);
+    let signalled = std::time::Instant::now();
+    let (mut gone, mut released) = (None, None);
+    while (gone.is_none() || released.is_none()) && signalled.elapsed() < Duration::from_secs(20) {
+        // The lock first: what is live afterwards was live at the handover.
+        let free = released.is_none() && lock_is_released(&world.home);
+        let live = live_processes(&[helper, child]);
+        if gone.is_none() && live.is_empty() {
+            gone = Some(signalled.elapsed());
+        }
+        if free {
+            released = Some((signalled.elapsed(), live));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    eprintln!("signal to helper group gone: {gone:?}; to lock released: {released:?}");
+    let gone = gone.expect("owned helper/group gone by lock handover and within deadline");
+    assert!(
+        gone < Duration::from_secs(8),
+        "signal-to-helper exit below eight seconds: {gone:?}"
+    );
+    assert!(gone >= Duration::from_millis(4500), "no grace: {gone:?}");
+    let (_, live) = released.expect("the lock was not released");
+    assert_eq!(
+        live,
+        Vec::<String>::new(),
+        "owned helper/group gone by lock handover"
+    );
+    let status = daemon.exit().await;
+    assert!(status.success(), "{status:?}");
+    daemon.logs("did not drain").await;
+    drop(stalled);
+    assert_eq!(
+        world.row(&plan, "w1").await,
+        ("starting".to_string(), None, Some(session.clone()))
+    );
+    assert_eq!(
+        world.row(&plan, "w2").await,
+        ("pending".to_string(), None, None),
+        "no later claim during shutdown"
+    );
+
+    // The next daemon adopts the tab, and opens only what was never claimed.
+    std::fs::remove_file(world.tools.join("hc.run.hang")).unwrap();
+    world.answer("hc.run.reply", r#"{"address":"t-second","state":"live"}"#);
+    let mut daemon = world.start("info").await;
+    let opened = world
+        .within(LOAD_ALLOWANCE, async || {
+            world.row(&plan, "w2").await.0 == "running"
+        })
+        .await;
+    assert!(opened, "{}", daemon.logged());
+    assert_eq!(
+        world.row(&plan, "w1").await,
+        (
+            "running".to_string(),
+            Some("t-survivor".to_string()),
+            Some(session.clone())
+        )
+    );
+    let label = format!("choco.session={session}");
+    let runs = world.calls("run");
+    let again = runs.iter().filter(|call| call.contains(&label)).count();
+    assert_eq!(again, 1, "{runs:?}");
+    daemon.signal(libc::SIGTERM);
+    assert!(daemon.exit().await.success());
+}

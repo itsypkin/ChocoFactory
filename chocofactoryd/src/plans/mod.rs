@@ -3,11 +3,15 @@
 //!
 //! The [`launcher`] submodule is the internal launcher for the terminal tabs
 //! that plan steps run in, and [`launch`] starts a claimed step with it and
-//! settles the rows an interrupted start left `starting`.
+//! settles the rows an interrupted start left `starting`. [`dispatch`] is the
+//! daemon's loop over stored plans, and [`prompt`] writes what each agent it
+//! opens is told first.
 
 pub mod config;
+pub mod dispatch;
 pub mod launch;
 pub mod launcher;
+pub mod prompt;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;

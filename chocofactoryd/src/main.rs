@@ -11,6 +11,7 @@ use chocofactoryd::daemon_lock::DaemonLock;
 use chocofactoryd::db::{self, sessions};
 use chocofactoryd::engine::WorkflowEngine;
 use chocofactoryd::global_config::GlobalConfig;
+use chocofactoryd::plans::dispatch::{self, Stop};
 use chocofactoryd::retention::{self, RetentionConfig};
 use chocofactoryd::session::{IdleReaperConfig, SessionManager};
 use tokio::sync::Notify;
@@ -87,11 +88,11 @@ const HTTP_DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// their end.
 const SESSION_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
-/// Resolves once `rx` holds `true`.
-async fn wait_for_shutdown(mut rx: tokio::sync::watch::Receiver<bool>) {
+/// Resolves once shutdown has been asked for.
+async fn wait_for_shutdown(mut rx: Stop) {
     // An `Err` means the sender is gone, which can only be the process
     // ending; treat it as shutdown too.
-    let _ = rx.wait_for(|stop| *stop).await;
+    let _ = rx.wait_for(Option::is_some).await;
 }
 
 #[tokio::main]
@@ -147,17 +148,21 @@ async fn main() {
     // Installed right after the lock so a SIGTERM during startup is held
     // until serving begins and then shuts down gracefully, rather than
     // killing the process with sweep-spawned groups still running.
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(None);
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("chocofactoryd: failed to install the SIGTERM handler");
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
         .expect("chocofactoryd: failed to install the SIGINT handler");
+    let signalled = stop_tx.clone();
     tokio::spawn(async move {
-        tokio::select! {
-            _ = sigterm.recv() => tracing::info!("SIGTERM received, shutting down"),
-            _ = sigint.recv() => tracing::info!("SIGINT received, shutting down"),
-        }
-        let _ = stop_tx.send(true);
+        let signal = tokio::select! {
+            _ = sigterm.recv() => "SIGTERM",
+            _ = sigint.recv() => "SIGINT",
+        };
+        // Published before it is logged: once the line is out, nothing more
+        // is admitted.
+        dispatch::request_stop(&signalled);
+        tracing::info!("{signal} received, shutting down");
     });
 
     // Bind guards the port. The port is read back from the listener so
@@ -294,18 +299,28 @@ async fn main() {
         });
     }
 
+    let server = Arc::new(ServerInfo {
+        pid: std::process::id(),
+        port,
+        started_at,
+        config_root: root.clone(),
+        exe,
+        choco_binary,
+    });
+
+    // Beside serving, not before it: it first settles the plan launches a
+    // previous daemon left unfinished, which may wait on the terminal tools.
+    let plan_loop = tokio::spawn(dispatch::run(
+        pool.clone(),
+        Arc::clone(&server),
+        stop_rx.clone(),
+    ));
+
     let state = AppState {
         pool,
         engine: engine.clone(),
         events_notify,
-        server: Arc::new(ServerInfo {
-            pid: std::process::id(),
-            port,
-            started_at,
-            config_root: root.clone(),
-            exe,
-            choco_binary,
-        }),
+        server,
     };
     let router = api::router(state).layer(TraceLayer::new_for_http());
 
@@ -315,12 +330,17 @@ async fn main() {
         wait_for_shutdown(stop_rx).await;
         tokio::time::sleep(HTTP_DRAIN_GRACE).await;
     };
-    tokio::select! {
-        result = serve => result.expect("chocofactoryd: server error"),
-        _ = deadline => tracing::warn!(
-            "HTTP connections did not drain within {HTTP_DRAIN_GRACE:?}; continuing shutdown"
-        ),
-    }
+    let served = tokio::select! {
+        result = serve => result,
+        _ = deadline => {
+            tracing::warn!(
+                "HTTP connections did not drain within {HTTP_DRAIN_GRACE:?}; continuing shutdown"
+            );
+            Ok(())
+        }
+    };
+    // Serving may have ended with no signal; the cleanup below is the same.
+    dispatch::request_stop(&stop_tx);
 
     engine.turn_gate().stop();
     if let Err(err) = dispatcher.await {
@@ -330,7 +350,12 @@ async fn main() {
     // Kill every shell/poll runner's process group *before* releasing the
     // lock, so a successor never overlaps with live runners of this daemon.
     engine.abort_all_detached_runners().await;
+    // The plan loop too: it returns once it holds no live helper.
+    if let Err(err) = plan_loop.await {
+        tracing::error!(%err, "the plan loop ended abnormally");
+    }
     drop(daemon_lock);
+    served.expect("chocofactoryd: server error");
     tracing::info!("chocofactoryd stopped");
 }
 

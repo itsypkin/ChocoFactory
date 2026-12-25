@@ -10,11 +10,15 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::process::Command;
+use tokio::sync::watch;
 
-use crate::shell::{ShellError, ShellOutcome, run_command};
+use crate::shell::{ShellError, ShellOutcome, run_cancellable};
+
+/// Why a helper that was cancelled gave no answer.
+const CANCELLED: &str = "stopped because the daemon is shutting down";
 
 /// The tab label that says which session a tab belongs to.
-const SESSION_LABEL: &str = "choco.session";
+pub(crate) const SESSION_LABEL: &str = "choco.session";
 
 /// hc's documented exit code for `not_found`.
 const NOT_FOUND: i32 = 3;
@@ -36,6 +40,8 @@ pub struct Launcher {
     herdr_app: PathBuf,
     open_timeout: Duration,
     query_timeout: Duration,
+    /// See [`Launcher::cancelled_by`].
+    cancel: Option<watch::Receiver<bool>>,
 }
 
 impl Default for Launcher {
@@ -46,6 +52,7 @@ impl Default for Launcher {
             herdr_app: PathBuf::from("herdr-app"),
             open_timeout: Duration::from_secs(90),
             query_timeout: Duration::from_secs(10),
+            cancel: None,
         }
     }
 }
@@ -129,9 +136,18 @@ pub enum Lookup {
     },
     /// Couldn't say which tab is the session's, or whether there is one.
     Unresolved(String),
+    /// The launcher was cancelled before there was an answer.
+    Cancelled,
 }
 
 impl Launcher {
+    /// A launcher whose helpers are killed, and not started again, once
+    /// `cancel` holds `true` or its sender is gone.
+    pub fn cancelled_by(mut self, cancel: watch::Receiver<bool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
     /// The id of the local space with this id or, failing that, this name.
     pub async fn resolve_space(&self, space: &str) -> Result<String, SpaceError> {
         let run = self.query(&self.herdr_app, &["ls"]).await;
@@ -176,9 +192,9 @@ impl Launcher {
     /// acknowledged. That does not say the program is running, or is the one
     /// asked for.
     ///
-    /// Never retries or removes a tab. A timeout attempts to signal the `hc`
-    /// client's process group, not the tab; [`Launcher::find`] can locate a
-    /// tab left behind by its label, if hc lists it.
+    /// Never retries or removes a tab. A timeout or a cancellation kills the
+    /// `hc` client's process group, not the tab; [`Launcher::find`] can locate
+    /// a tab left behind by its label, if hc lists it.
     pub async fn open(&self, request: &OpenRequest<'_>) -> Result<String, OpenError> {
         let failed = |problem: String, address| OpenError {
             reason: format!("hc run: {problem}"),
@@ -197,9 +213,11 @@ impl Launcher {
             .arg(session_label(request.session))
             .arg("--")
             .args(request.argv);
-        let outcome = run_command(cmd, request.cwd, Some(self.open_timeout))
+        let cancel = self.cancel.clone();
+        let outcome = run_cancellable(cmd, request.cwd, self.open_timeout, cancel)
             .await
-            .map_err(|err| failed(err.to_string(), None))?;
+            .map_err(|err| failed(err.to_string(), None))?
+            .ok_or_else(|| failed(format!("{CANCELLED}; the tab may exist"), None))?;
 
         let receipt = serde_json::from_str::<Value>(&outcome.stdout);
         let address = receipt
@@ -227,16 +245,25 @@ impl Launcher {
     /// What the tab at `address` holds, for the session and harness
     /// (`claude` or `omp`) that should be in it.
     pub async fn inspect(&self, address: &str, session: &str, harness: &str) -> Presence {
+        let answer = self.answer_of(address, session, harness).await;
+        answer.unwrap_or_else(|| Presence::Unknown(CANCELLED.to_string()))
+    }
+
+    /// [`Launcher::inspect`], or `None` if the query was cancelled.
+    async fn answer_of(&self, address: &str, session: &str, harness: &str) -> Option<Presence> {
         let run = self
             .query(&self.hc, &["get", "--json", "--", address])
             .await;
-        if matches!(&run, Ok(outcome) if outcome.exit_code == Some(NOT_FOUND)) {
-            return Presence::Gone;
+        if matches!(run, Ok(None)) {
+            return None;
         }
-        match read_json("hc get", run) {
+        if matches!(&run, Ok(Some(outcome)) if outcome.exit_code == Some(NOT_FOUND)) {
+            return Some(Presence::Gone);
+        }
+        Some(match read_json("hc get", run) {
             Ok(tab) => presence_of(&tab, session, harness),
             Err(reason) => Presence::Unknown(reason),
-        }
+        })
     }
 
     /// The live tab labelled with `session`, if exactly one is visible.
@@ -245,6 +272,9 @@ impl Launcher {
         let run = self
             .query(&self.hc, &["ls", "--json", "--label", &label])
             .await;
+        if matches!(run, Ok(None)) {
+            return Lookup::Cancelled;
+        }
         let listing = match read_json("hc ls", run) {
             Ok(listing) => listing,
             Err(reason) => return Lookup::Unresolved(reason),
@@ -255,9 +285,12 @@ impl Launcher {
         let addresses: Vec<Option<&str>> = terminals.iter().map(address_of).collect();
         match addresses.as_slice() {
             [] => Lookup::Absent,
-            [Some(address)] => Lookup::One {
-                address: address.to_string(),
-                presence: self.inspect(address, session, harness).await,
+            [Some(address)] => match self.answer_of(address, session, harness).await {
+                Some(presence) => Lookup::One {
+                    address: address.to_string(),
+                    presence,
+                },
+                None => Lookup::Cancelled,
             },
             [None] => Lookup::Unresolved("hc ls listed a tab without an address".to_string()),
             several => {
@@ -273,11 +306,17 @@ impl Launcher {
         }
     }
 
-    /// Runs a read-only tool from `/` under the query deadline.
-    async fn query(&self, program: &Path, args: &[&str]) -> Result<ShellOutcome, ShellError> {
+    /// Runs a read-only tool from `/` under the query deadline. `None`: it
+    /// was cancelled.
+    async fn query(
+        &self,
+        program: &Path,
+        args: &[&str],
+    ) -> Result<Option<ShellOutcome>, ShellError> {
         let mut cmd = Command::new(program);
         cmd.args(args);
-        run_command(cmd, Path::new("/"), Some(self.query_timeout)).await
+        let cancel = self.cancel.clone();
+        run_cancellable(cmd, Path::new("/"), self.query_timeout, cancel).await
     }
 }
 
@@ -309,8 +348,10 @@ fn with_stderr(problem: String, stderr: &str) -> String {
 }
 
 /// The JSON a query printed, or why there is none to trust.
-fn read_json(tool: &str, run: Result<ShellOutcome, ShellError>) -> Result<Value, String> {
-    let outcome = run.map_err(|err| format!("{tool}: {err}"))?;
+fn read_json(tool: &str, run: Result<Option<ShellOutcome>, ShellError>) -> Result<Value, String> {
+    let outcome = run
+        .map_err(|err| format!("{tool}: {err}"))?
+        .ok_or_else(|| format!("{tool}: {CANCELLED}"))?;
     let problem = match exit_problem(&outcome) {
         Some(problem) => problem,
         None => match serde_json::from_str(&outcome.stdout) {
@@ -379,32 +420,12 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::test_support::{LOAD_ALLOWANCE, write_executable};
+    use crate::test_support::{LOAD_ALLOWANCE, wait_until, write_executable};
 
     const OURS: &str = "s-1";
 
-    /// Stands in for `hc` and `herdr-app`: logs its arguments NUL-separated,
-    /// then answers from the files named after itself and its first argument.
-    /// Its `HOME` is its own directory, never the one the tests were run with.
-    const RECORDER: &str = r#"#!/bin/sh
-dir=${0%/*}
-export HOME="$dir"
-[ "$1" = --choco-warm-up ] && exit 0
-call=${0##*/}.$1
-for arg in "$@"; do printf '%s\000' "$arg"; done >> "$dir/${0##*/}.log"
-pwd -P > "$dir/$call.pwd"
-[ -f "$dir/$call.reply" ] && cat "$dir/$call.reply"
-[ -f "$dir/$call.err" ] && cat "$dir/$call.err" >&2
-if [ -f "$dir/$call.hang" ]; then
-    sleep 600 &
-    echo $! > "$dir/pid"
-    wait
-fi
-code=0
-[ -f "$dir/$call.code" ] && read -r code < "$dir/$call.code"
-[ "$code" = signal ] && kill -TERM $$
-exit "$code"
-"#;
+    /// Stands in for `hc` and `herdr-app`; its own comment says how.
+    const RECORDER: &str = include_str!("../../tests/fixtures/fake_herdr.sh");
 
     /// The two recorders in a directory of their own, and a launcher that
     /// runs them.
@@ -432,11 +453,24 @@ exit "$code"
                 herdr_app: dir.join("herdr-app"),
                 open_timeout: LOAD_ALLOWANCE,
                 query_timeout: LOAD_ALLOWANCE,
+                cancel: None,
             };
             Fixture { dir, launcher }
         }
 
-        fn set(&self, file: &str, contents: impl AsRef<str>) {
+        /// Each call so far, in order: the program's name and its arguments.
+        pub(crate) fn calls(&self) -> Vec<Vec<String>> {
+            (1..)
+                .map_while(|n| std::fs::read_to_string(self.dir.join(format!("call.{n}"))).ok())
+                .map(|call| {
+                    let mut args: Vec<String> = call.split('\0').map(str::to_string).collect();
+                    assert_eq!(args.pop().as_deref(), Some(""));
+                    args
+                })
+                .collect()
+        }
+
+        pub(crate) fn set(&self, file: &str, contents: impl AsRef<str>) {
             std::fs::write(self.dir.join(file), contents.as_ref()).unwrap();
         }
 
@@ -456,6 +490,37 @@ exit "$code"
             let mut args: Vec<String> = log.split('\0').map(str::to_string).collect();
             assert_eq!(args.pop().as_deref(), Some(""));
             args
+        }
+
+        /// Makes the launcher one that this sender cancels.
+        pub(crate) fn cancellable(&mut self) -> watch::Sender<bool> {
+            let (cancel, cancelled) = watch::channel(false);
+            self.launcher = self.launcher.clone().cancelled_by(cancelled);
+            cancel
+        }
+
+        /// The process ID a fake has written to `file`, once it has.
+        pub(crate) async fn published(&self, file: &str) -> i32 {
+            let path = self.dir.join(file);
+            wait_until(&format!("a pid in {file}"), || async {
+                let text = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
+                text.trim()
+                    .parse()
+                    .map_err(|_| format!("{file} holds {text:?}"))
+            })
+            .await
+        }
+
+        fn kill_escaped(&self) {
+            let file = self.dir.join("escaped");
+            let pid: i32 = std::fs::read_to_string(&file)
+                .expect("the fake started its process")
+                .trim()
+                .parse()
+                .unwrap();
+            // SAFETY: only signals the process this test's script started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            std::fs::remove_file(file).unwrap();
         }
 
         /// Inspects a tab `hc get` describes as `tab`, as our claude session.
@@ -789,6 +854,77 @@ exit "$code"
         assert!(error.reason.contains("timed out"), "{error}");
         assert!(error.reason.contains("the tab may exist"), "{error}");
         assert_eq!(error.address.as_deref(), Some("t49"));
+
+        // A helper that left the group and still holds the output open holds
+        // up neither a timeout nor a cancellation for good.
+        std::fs::remove_file(fixture.dir.join("hc.run.hang")).unwrap();
+        fixture.set("hc.run.escape", "");
+        let asked = std::time::Instant::now();
+        let error = fixture.open(&["claude"]).await.unwrap_err();
+        assert!(error.reason.contains("timed out"), "{error}");
+        assert_eq!(error.address.as_deref(), Some("t49"));
+        assert!(asked.elapsed() < LOAD_ALLOWANCE);
+        fixture.kill_escaped();
+
+        fixture.launcher.open_timeout = LOAD_ALLOWANCE;
+        let cancel = fixture.cancellable();
+        let (error, ()) = tokio::join!(fixture.open(&["claude"]), async {
+            fixture.published("escaped").await;
+            cancel.send_replace(true);
+        });
+        let error = error.unwrap_err();
+        assert!(error.reason.contains(CANCELLED), "{error}");
+        fixture.kill_escaped();
+
+        cancels_its_helpers().await;
+    }
+
+    /// A cancelled launcher returns only once its helper's group is gone, and
+    /// starts no other helper.
+    async fn cancels_its_helpers() {
+        let mut fixture = Fixture::new();
+        fixture.set("hc.run.hang", "");
+        let cancel = fixture.cancellable();
+        let (error, ()) = tokio::join!(fixture.open(&["claude"]), async {
+            fixture.published("pid").await;
+            cancel.send_replace(true);
+        });
+        // Looked at once, with no wait: it was gone before `open` returned.
+        let table = crate::proc_table::read(None).expect("reading the process table");
+        for file in ["self.pid", "pid"] {
+            let pid = fixture.published(file).await;
+            let live = table.iter().any(|entry| entry.pid == pid && !entry.zombie);
+            assert!(!live, "{file} {pid} outlived the cancellation");
+        }
+        let error = error.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("hc run: {CANCELLED}; the tab may exist")
+        );
+
+        let calls = fixture.calls().len();
+        assert!(fixture.open(&["claude"]).await.is_err());
+        let lookup = fixture.launcher.find(OURS, "claude").await;
+        assert_eq!(lookup, Lookup::Cancelled);
+        let presence = fixture.launcher.inspect("t45", OURS, "claude").await;
+        assert_eq!(presence, Presence::Unknown(CANCELLED.to_string()));
+        let space = fixture.launcher.resolve_space("x").await.unwrap_err();
+        assert_eq!(
+            space,
+            SpaceError::Query(format!("herdr-app ls: {CANCELLED}"))
+        );
+        assert_eq!(fixture.calls().len(), calls, "a helper was started");
+
+        // Cancelled between finding the tab and looking into it.
+        let mut fixture = Fixture::new();
+        fixture.answer("hc.ls", "0", r#"{"terminals":[{"address":"t77"}]}"#);
+        fixture.set("hc.get.hang", "");
+        let cancel = fixture.cancellable();
+        let (lookup, ()) = tokio::join!(fixture.launcher.find(OURS, "claude"), async {
+            fixture.published("pid").await;
+            cancel.send_replace(true);
+        });
+        assert_eq!(lookup, Lookup::Cancelled);
     }
 
     #[tokio::test]
