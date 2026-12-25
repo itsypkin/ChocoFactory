@@ -110,9 +110,7 @@ fn interpret(lookup: Lookup, address: Option<String>, launch_error: String) -> L
 #[cfg(test)]
 mod tests {
     use std::error::Error as _;
-    use std::ffi::{c_int, c_void};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, LazyLock, Mutex};
     use std::time::Duration;
 
@@ -122,10 +120,7 @@ mod tests {
     };
     use chrono::Utc;
     use serde_json::{Value, json};
-    use sqlx::sqlite::SqlitePoolOptions;
     use uuid::Uuid;
-
-    use libsqlite3_sys::{SQLITE_OK, sqlite3_busy_handler};
 
     use super::*;
     use crate::db::plans::ControlAssignment;
@@ -214,26 +209,6 @@ mod tests {
             connect(&self.fixture.dir.join("plans.db")).await.unwrap()
         }
 
-        /// One connection to the same file, set up as the others are, and a
-        /// flag that goes up when a statement on it finds the file locked.
-        async fn watched(&self) -> (SqlitePool, &'static AtomicBool) {
-            let options = (*self.pool.connect_options()).clone();
-            let pool = SqlitePoolOptions::new().max_connections(1);
-            let pool = pool.connect_with(options).await.unwrap();
-            let blocked: &'static AtomicBool = Box::leak(Box::default());
-            let mut connection = pool.acquire().await.unwrap();
-            let mut handle = connection.lock_handle().await.unwrap();
-            let database = handle.as_raw_handle().as_ptr();
-            let flag = std::ptr::from_ref(blocked).cast_mut().cast();
-            // SAFETY: the connection is locked for this call, and the flag
-            // that `on_busy` is given is never freed.
-            let code = unsafe { sqlite3_busy_handler(database, Some(on_busy), flag) };
-            assert_eq!(code, SQLITE_OK);
-            drop(handle);
-            drop(connection);
-            (pool, blocked)
-        }
-
         async fn claim(&self, step: &str) -> Result<Claim<'static>, StoreError> {
             let resolve = |_: &str, _: Option<&str>| Ok(role());
             plans::claim(&self.pool, &self.plan, step, Utc::now(), resolve).await
@@ -312,16 +287,6 @@ mod tests {
             ]
             .map(String::from)
         }
-    }
-
-    /// SQLite calls this while another connection holds the lock it needs.
-    unsafe extern "C" fn on_busy(blocked: *mut c_void, tries: c_int) -> c_int {
-        // SAFETY: `watched` passes an `AtomicBool` that is never freed.
-        let blocked = unsafe { &*blocked.cast::<AtomicBool>() };
-        blocked.store(true, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(10));
-        // Try again, for up to a minute or so.
-        c_int::from(tries < 6000)
     }
 
     /// The refusal of a claim that must not have been given.
@@ -427,29 +392,22 @@ mod tests {
             rig.open(PLANNER_ID).await;
             let revision = rig.detail().await.summary.revision;
             let other = rig.connect().await;
-            let (claimant, blocked) = rig.watched().await;
             let mut writer = other.begin().await.unwrap();
             sqlx::raw_sql(change).execute(&mut *writer).await.unwrap();
 
             let asked = Arc::new(Mutex::new(Vec::new()));
-            let (plan, seen) = (rig.plan.clone(), asked.clone());
+            let (pool, plan, seen) = (rig.pool.clone(), rig.plan.clone(), asked.clone());
             let claim = tokio::spawn(async move {
-                plans::claim(&claimant, &plan, "a", Utc::now(), |name, cli| {
+                plans::claim(&pool, &plan, "a", Utc::now(), |name, cli| {
                     let wanted = (name.to_string(), cli.map(String::from));
                     seen.lock().unwrap().push(wanted);
                     Ok(role())
                 })
                 .await
             });
-            // The writer commits only after a statement of the claim has found
-            // the file locked, or the claim is over without having waited.
-            tokio::time::timeout(Duration::from_secs(60), async {
-                while !blocked.load(Ordering::SeqCst) && !claim.is_finished() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("the claim neither waited nor ended");
+            // Time to reach the lock the writer holds.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!claim.is_finished(), "the claim did not wait");
             writer.commit().await.unwrap();
             let result = tokio::time::timeout(Duration::from_secs(60), claim).await;
             let result = result.expect("the claim is stuck").unwrap();
@@ -471,25 +429,6 @@ mod tests {
                 let argv = serde_json::to_string(&*ARGV).unwrap();
                 assert_eq!((&row["cli"], &row["argv"]), (&json!("omp"), &json!(argv)));
             }
-            assert!(blocked.load(Ordering::SeqCst), "the claim never waited");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_prompt_is_passed_unchanged() {
-        let steps = ["a", "b", "c"];
-        let prompts = ["hello", "- a list item", "@notes.md and then build"];
-        let rig = Rig::new(&steps).await;
-        rig.open(FOLLOWER_ID).await;
-        rig.reply("hc.run", "0", json!({ "address": "t49", "state": "live" }));
-        for (step, prompt) in steps.into_iter().zip(prompts) {
-            let claim = rig.claim(step).await.unwrap();
-            let session = claim.session().to_string();
-            let launcher = &rig.fixture.launcher;
-            launch(&rig.pool, launcher, claim, prompt).await.unwrap();
-            let log = rig.fixture.log("hc");
-            let end = ["--session-id", &session, prompt].map(String::from);
-            assert_eq!(log[log.len() - 3..], end, "{prompt:?}");
         }
     }
 

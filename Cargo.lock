@@ -319,7 +319,6 @@ dependencies = [
  "futures-util",
  "indexmap",
  "libc",
- "libsqlite3-sys",
  "regex",
  "reqwest",
  "serde",
