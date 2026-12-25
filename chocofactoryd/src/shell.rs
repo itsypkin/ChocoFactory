@@ -1,6 +1,6 @@
 //! Runs a command to completion (design §5.2, P2-1): a workflow stage's
 //! command through [`run`], or an already built [`Command`] through
-//! `run_command`.
+//! `run_cancellable` for a caller that may have to take it back.
 //!
 //! Its own module rather than a private helper in `engine.rs` because
 //! P2-2's `poll` stage kind needs exactly this runner, just invoked

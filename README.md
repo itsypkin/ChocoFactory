@@ -85,7 +85,7 @@ curl -fsSL https://github.com/itsypkin/ChocoFactory/releases/latest/download/ins
 - The two binaries always live **side by side** in one directory: `chocofactoryd` hands agents the `choco` next to it, and `choco server start` runs the `chocofactoryd` next to it.
 - The installer's environment variables, checksum verification and installing from source are in [docs/cli.md](docs/cli.md#updating).
 
-To update, run `choco update`. `choco update --check` only reports whether an update is available. A running daemon started from the install directory is restarted on the same port (`update` refuses with exit 3 while any work is in flight, an agent turn or a shell step, unless you pass `--force`; a turn still waiting for an agent slot is not in flight, and it starts in its place after the restart); the built-in workflows update with the binary.
+To update, run `choco update`. `choco update --check` only reports whether an update is available. A running daemon started from the install directory is restarted on the same port (`update` refuses with exit 3 while a task's agent turn or shell step is in flight, unless you pass `--force`; a turn still waiting for an agent slot is not in flight, and it starts in its place after the restart); the built-in workflows update with the binary.
 
 ## Quick start
 
