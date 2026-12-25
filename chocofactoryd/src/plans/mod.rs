@@ -2,9 +2,11 @@
 //! retained ones.
 //!
 //! The [`launcher`] submodule is the internal launcher for the terminal tabs
-//! that plan steps run in.
+//! that plan steps run in, and [`launch`] starts a claimed step with it and
+//! settles the rows an interrupted start left `starting`.
 
 pub mod config;
+pub mod launch;
 pub mod launcher;
 
 use std::collections::{HashMap, HashSet};

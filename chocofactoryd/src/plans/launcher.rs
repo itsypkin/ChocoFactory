@@ -375,7 +375,7 @@ fn presence_of(tab: &Value, session: &str, harness: &str) -> Presence {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
@@ -385,9 +385,11 @@ mod tests {
 
     /// Stands in for `hc` and `herdr-app`: logs its arguments NUL-separated,
     /// then answers from the files named after itself and its first argument.
+    /// Its `HOME` is its own directory, never the one the tests were run with.
     const RECORDER: &str = r#"#!/bin/sh
-[ "$1" = --choco-warm-up ] && exit 0
 dir=${0%/*}
+export HOME="$dir"
+[ "$1" = --choco-warm-up ] && exit 0
 call=${0##*/}.$1
 for arg in "$@"; do printf '%s\000' "$arg"; done >> "$dir/${0##*/}.log"
 pwd -P > "$dir/$call.pwd"
@@ -406,13 +408,13 @@ exit "$code"
 
     /// The two recorders in a directory of their own, and a launcher that
     /// runs them.
-    struct Fixture {
-        dir: PathBuf,
-        launcher: Launcher,
+    pub(crate) struct Fixture {
+        pub(crate) dir: PathBuf,
+        pub(crate) launcher: Launcher,
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("choco launcher {}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             for name in ["hc", "herdr-app"] {
@@ -439,13 +441,13 @@ exit "$code"
         }
 
         /// What `call` (say `hc.get`) prints and exits with.
-        fn answer(&self, call: &str, code: &str, stdout: impl AsRef<str>) {
+        pub(crate) fn answer(&self, call: &str, code: &str, stdout: impl AsRef<str>) {
             self.set(&format!("{call}.code"), code);
             self.set(&format!("{call}.reply"), stdout);
         }
 
         /// Every argument `name` has been given, over all its calls.
-        fn log(&self, name: &str) -> Vec<String> {
+        pub(crate) fn log(&self, name: &str) -> Vec<String> {
             let log = match std::fs::read_to_string(self.dir.join(format!("{name}.log"))) {
                 Ok(log) => log,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
