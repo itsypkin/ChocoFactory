@@ -154,6 +154,7 @@ mod tests {
 
     use axum::body::to_bytes;
     use axum::response::IntoResponse;
+    use chocofactory_core::plans::StepReadiness;
     use serde_json::{Value, json};
 
     use super::*;
@@ -172,6 +173,9 @@ mod tests {
 
     #[tokio::test]
     async fn refusals_answer_with_their_status_and_text() {
+        // The one readiness whose refusal is worded apart from the others.
+        let ready = StoreError::NotReady(StepReadiness::Ready);
+        assert_eq!(ready.to_string(), "the step is not ready");
         let graph = StoreError::InvalidGraph(PlanError::InvalidId { id: "-x".into() });
         let config = StoreError::Config(config::load(None, None).unwrap_err());
         for (err, status) in [
@@ -185,10 +189,7 @@ mod tests {
             (StoreError::FinishedPlan, 409),
             (StoreError::CancelledPlan, 409),
             (StoreError::NotPending, 409),
-            (
-                StoreError::NotReady(chocofactory_core::plans::StepReadiness::Paused),
-                409,
-            ),
+            (StoreError::NotReady(StepReadiness::Paused), 409),
             (StoreError::Database(sqlx::Error::PoolTimedOut), 500),
         ] {
             answers(err, status).await;

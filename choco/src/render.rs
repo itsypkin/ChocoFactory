@@ -2055,6 +2055,8 @@ pub fn server_status(
 
 #[cfg(test)]
 mod tests {
+    use chocofactory_core::plans::StepReadiness;
+
     use super::*;
 
     #[test]
@@ -2142,6 +2144,16 @@ step c
 
 A saved tab address does not show that an agent is running there.";
         assert_eq!(shown, expected);
+        // The wordings no step above waits with.
+        let due_at = "2026-02-04T04:05:06Z".parse().unwrap();
+        assert_eq!(
+            StepReadiness::Delay { due_at }.to_string(),
+            "the step is delayed until 2026-02-04T04:05:06+00:00"
+        );
+        assert_eq!(
+            StepReadiness::UnusableDueTime.to_string(),
+            "the step's due time could not be determined"
+        );
 
         assert_eq!(
             plan_started(&detail),
