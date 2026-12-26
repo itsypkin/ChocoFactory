@@ -2060,8 +2060,8 @@ mod tests {
     #[test]
     fn plan_status_shows_the_plan() {
         let detail: PlanDetail = serde_json::from_value(serde_json::json!({
-            "id": "plan-1", "project_id": "proj-1", "title": "Ship\nit", "state": "active",
-            "paused": false, "blocked_workers": 0, "revision": 7,
+            "id": "plan-1", "project_id": "proj-1", "title": "Ship\nit", "state": "paused",
+            "paused": true, "blocked_workers": 0, "revision": 7,
             "created_at": "2026-01-02T03:04:05Z", "prompt": "Build", "ticket": null,
             "space_id": "space-1", "cwd": "/Users/me/repo",
             "planner": {"id": "@planner", "role": "lead", "cli": "claude", "state": "running",
@@ -2094,8 +2094,8 @@ mod tests {
 plan          plan-1
 title         Ship
               it
-state         active
-paused        no
+state         paused
+paused        yes
 revision      7
 project       proj-1
 space         space-1
@@ -2149,9 +2149,14 @@ A saved tab address does not show that an agent is running there.";
              plan status plan-1"
         );
         assert_eq!(plans(&[]), "No plans.");
+        let mut running = detail.summary.clone();
+        running.id = "plan-2".into();
+        running.paused = false;
         assert_eq!(
-            plans(std::slice::from_ref(&detail.summary)),
-            "ID      STATE   PAUSED  BLOCKED  TITLE\nplan-1  active  no      0        Ship\n    it"
+            plans(&[detail.summary.clone(), running]),
+            "ID      STATE   PAUSED  BLOCKED  TITLE\n\
+             plan-1  paused  yes     0        Ship\n    it\n\
+             plan-2  paused  no      0        Ship\n    it"
         );
         for (step_id, recorded, line) in [
             (Some("a"), PlanAction::Done, ", step a: recorded as done"),

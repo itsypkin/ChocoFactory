@@ -5201,7 +5201,9 @@ async fn plan_agents_commands_work_as_printed() {
     let rig = PlanRig::new().await;
     let id = rig.start(&[]).await;
     let line = rig.printed(&id, "@planner", &format!("plan status '{id}'"));
-    rig.shell(&line, "").await;
+    let shown = rig.shell(&line, "").await;
+    let header = format!("plan          {id}\n");
+    assert!(shown.stdout.starts_with(&header), "{}", shown.stdout);
     let line = rig.printed(&id, "@planner", "plan list --project");
     let listed = rig.shell(&line, "").await;
     assert!(listed.stdout.contains(&id), "{}", listed.stdout);
@@ -5237,8 +5239,8 @@ async fn plan_agents_commands_work_as_printed() {
         .await;
     let line = rig.printed(&id, "b", "plan block");
     let line = line.strip_suffix("TEXT").unwrap();
-    let alert = format!("{id}|b|no access to $HOME\n");
-    for reason in ["no access to $HOME", "still \"none\""] {
+    let alert = format!("{id}|b|- no access to $HOME\n");
+    for reason in ["- no access to $HOME", "still \"none\""] {
         let blocked = rig.shell(&format!("{line}'{reason}'"), "").await;
         let said = format!("plan {id}, step b: recorded as blocked\n");
         assert_eq!(blocked.stdout, said);
@@ -5280,8 +5282,25 @@ async fn plan_refusals_change_nothing() {
     rig.refused(&["plan", "status", missing], "no such plan")
         .await;
 
-    let id = rig.start(&[]).await;
+    let mut start = vec!["plan", "start", "--project", "demo", "--space", "main"];
+    start.extend(["--title", "Ship it", "--prompt", "Build it"]);
+    let said = rig.choco(&start).await.stdout;
+    let id = said.split_whitespace().nth(1).unwrap().to_string();
+    assert_eq!(
+        said,
+        format!(
+            "plan {id} stored; this command does not launch its planner. Read it with: choco plan \
+             status {id}\n"
+        )
+    );
+    rig.wait(&id, |plan| plan["planner"]["state"] == "running")
+        .await;
     let plan = rig.status(&id).await;
+    // A step stored before the ID rule may start with a hyphen.
+    for (verb, flag) in [("done", "--result"), ("block", "--reason")] {
+        let report = ["plan", verb, &id, "-x", "--session", "s", flag, "text"];
+        rig.refused(&report, "no such step").await;
+    }
     let earlier = (plan["revision"].as_i64().unwrap() - 1).to_string();
     let file = rig.list_file(ONE_STEP);
     rig.refused(
