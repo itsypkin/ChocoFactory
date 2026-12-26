@@ -4,8 +4,9 @@
 //!
 //! When shutdown is asked for it admits nothing more. A launch already
 //! admitted has [`STOP_GRACE`] to record its outcome. Then the pass is dropped,
-//! and with it `run_command` has its helper's process group killed; a row
-//! without an outcome stays `starting` for the next daemon.
+//! and with it `run_command` has its helper's process group killed. A claimed
+//! row that has no outcome yet and no report stays `starting` for the next
+//! daemon; a report, or a commit already sent, stands.
 //!
 //! Accepted costs: helper calls are made one at a time, and a launch already
 //! admitted is not preempted when shutdown is asked for. The kill is sent but
@@ -273,9 +274,9 @@ async fn stopped(stop: &mut Stop) -> Instant {
     at.unwrap_or_else(Instant::now)
 }
 
-/// Runs the loop until `stop`, and returns once the loop's last launch has
-/// recorded its outcome, or [`STOP_GRACE`] after the request with the pass
-/// dropped and its helper killed.
+/// Runs the loop until `stop`, and returns once the pass in flight has ended,
+/// or [`STOP_GRACE`] after the request with the pass dropped and its helper
+/// killed.
 pub async fn run(pool: SqlitePool, server: Arc<ServerInfo>, mut stop: Stop) {
     let mut context = Context::new(Launcher::default(), stop.clone());
     let mut idle = stop.clone();
@@ -297,10 +298,12 @@ pub async fn run(pool: SqlitePool, server: Arc<ServerInfo>, mut stop: Stop) {
     };
     // When `grace` ends first this drops the pass still in flight, and
     // `run_command` SIGKILLs its helper's process group as it is dropped: before
-    // this returns, so before the daemon lock is released.
+    // this returns, so before the daemon lock is released. `grace` is polled
+    // first, so that a pass woken at the same time runs nothing more.
     tokio::select! {
-        () = passes => {}
+        biased;
         () = grace => {}
+        () = passes => {}
     }
 }
 
