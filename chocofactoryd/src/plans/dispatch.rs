@@ -13,7 +13,7 @@
 //! the daemon doesn't wait to see the helper gone. Choco kills only its own
 //! helpers: a terminal tab may outlive them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,11 +25,11 @@ use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::api::ServerInfo;
-use crate::db::plans::{self, Candidate, StoreError};
+use crate::db::plans::{self, Candidate, RunningTab, StoreError, Tab};
 use crate::db::projects;
 use crate::plans::launch::{ReconcileError, launch, reconcile};
-use crate::plans::launcher::Launcher;
-use crate::plans::{config, prompt};
+use crate::plans::launcher::{Launcher, Presence};
+use crate::plans::{config, notify_attention, prompt};
 
 /// The time between passes.
 pub const TICK: Duration = Duration::from_secs(5);
@@ -37,6 +37,8 @@ pub const TICK: Duration = Duration::from_secs(5);
 /// The time from the first request to shut down until a launch still in flight
 /// is dropped and its helper killed.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
+
+const PRESENCE_EVERY: Duration = Duration::from_secs(60);
 
 /// The operations a fault is kept for.
 const RECOVERY_QUERY: &str = "recovery query";
@@ -47,6 +49,8 @@ const READ_PROJECT: &str = "read project";
 const LOAD_CONFIG: &str = "load config";
 const CLAIM: &str = "claim";
 const RECORD: &str = "record launch";
+const PRESENCE_SCAN: &str = "presence scan";
+const PRESENCE_BLOCK: &str = "record presence block";
 
 /// When shutdown was first asked for, if it has been.
 pub type Stop = watch::Receiver<Option<Instant>>;
@@ -106,6 +110,9 @@ pub(crate) struct Context {
     faults: Faults,
     /// Whether the `starting` rows of a previous daemon have been settled.
     recovered: bool,
+    presence_due: Instant,
+    /// Keep the first shell reading for this tab.
+    shells: HashSet<Tab>,
 }
 
 impl Context {
@@ -115,6 +122,8 @@ impl Context {
             stop,
             faults: Faults::default(),
             recovered: false,
+            presence_due: Instant::now() + PRESENCE_EVERY,
+            shells: HashSet::new(),
         }
     }
 
@@ -139,7 +148,54 @@ impl Context {
                 }
             }
         }
+        self.check_presence(pool, Instant::now()).await;
         dispatch_once(pool, server, Utc::now(), self).await;
+    }
+
+    async fn check_presence(&mut self, pool: &SqlitePool, now: Instant) {
+        if now < self.presence_due {
+            return;
+        }
+        self.presence_due = now + PRESENCE_EVERY;
+        let running = match plans::running_tabs(pool).await {
+            Ok(running) => running,
+            Err(error) => {
+                self.faults.failed(PRESENCE_SCAN, None, None, error);
+                return;
+            }
+        };
+        self.faults.succeeded(PRESENCE_SCAN, None, None);
+        self.shells
+            .retain(|tab| running.iter().any(|row| row.tab == *tab));
+        for RunningTab { tab, cli } in running {
+            let presence = self.launcher.inspect(&tab.address, &tab.session, &cli);
+            let reason = match presence.await {
+                Presence::Gone => "terminal finished or not found",
+                Presence::NoAgent => {
+                    if self.shells.insert(tab.clone()) {
+                        continue;
+                    }
+                    "the tab showed only a shell; close it before reopening"
+                }
+                Presence::Running => {
+                    self.shells.remove(&tab);
+                    continue;
+                }
+                Presence::Unknown(_) => continue,
+            };
+            let (plan_id, step_id) = (tab.plan_id.as_str(), tab.step_id.as_str());
+            let (plan, step) = (Some(plan_id), Some(step_id));
+            match plans::block_lost(pool, &tab, reason).await {
+                Ok(blocked) => {
+                    self.faults.succeeded(PRESENCE_BLOCK, plan, step);
+                    self.shells.remove(&tab);
+                    if blocked {
+                        notify_attention(pool, plan_id, step_id, reason).await;
+                    }
+                }
+                Err(error) => self.faults.failed(PRESENCE_BLOCK, plan, step, error),
+            }
+        }
     }
 
     /// The candidates of one plan, in order.
@@ -309,17 +365,27 @@ pub async fn run(pool: SqlitePool, server: Arc<ServerInfo>, mut stop: Stop) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
-    use chocofactory_core::plans::{CreatePlan, ReplacePending, StepSpec};
+    use chocofactory_core::plans::{
+        CreatePlan, ReplacePending, ReportBlocked, ReportDone, StepSpec,
+    };
+    use serde_json::json;
 
     use super::*;
     use uuid::Uuid;
 
     use crate::db::connect;
-    use crate::db::plans::ControlAssignment;
+    use crate::db::plans::tests::stored;
+    use crate::db::plans::{ControlAssignment, LaunchOutcome};
+    use crate::plans::config::SelectedRole;
     use crate::plans::launcher::tests::Fixture;
-    use crate::test_support::{LogBuf, write_executable};
+    use crate::test_support::{LOAD_ALLOWANCE, LogBuf, write_executable};
+
+    const SHELL_REASON: &str = "the tab showed only a shell; close it before reopening";
+    const GONE_REASON: &str = "terminal finished or not found";
+    const ABSENT_REASON: &str = "hc listed no live tab labelled for this session";
+    const LITERAL: &str = "say \"$HOME\"; done";
 
     const CONFIG: &str = "\
 planner_role: lead
@@ -477,6 +543,91 @@ roles:
                 .unwrap()
         }
 
+        fn hook(&self, project: &(String, PathBuf), program: &Path) {
+            let command = [program.to_str().unwrap(), "notify", LITERAL];
+            let command = serde_json::to_string(&command).unwrap();
+            let config = project.1.join(".chocofactory/plans/config.yaml");
+            std::fs::write(config, format!("{CONFIG}on_attention: {command}\n")).unwrap();
+        }
+
+        async fn claim(&self, plan: &str, step: &str) -> String {
+            let argv = ["claude".to_string()];
+            let resolve = |_: &str, cli: Option<&str>| {
+                Ok(SelectedRole {
+                    cli: if cli == Some("omp") { "omp" } else { "claude" },
+                    argv: &argv,
+                    role_prompt: String::new(),
+                    project_prompt: None,
+                })
+            };
+            let claim = plans::claim(&self.pool, plan, step, Utc::now(), resolve).await;
+            claim.unwrap().session().to_string()
+        }
+
+        async fn open(&self, plan: &str, step: &str) {
+            let session = self.claim(plan, step).await;
+            let outcome = LaunchOutcome::Running {
+                address: format!("tab-{step}-{plan}"),
+            };
+            plans::record_launch(&self.pool, plan, step, &session, &outcome)
+                .await
+                .unwrap();
+        }
+
+        async fn column(&self, plan: &str, step: &str, column: &str) -> Option<String> {
+            let sql = format!("SELECT {column} FROM plan_steps WHERE plan_id = ? AND id = ?");
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(plan)
+                .bind(step)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap()
+        }
+
+        async fn revision(&self, plan: &str) -> i64 {
+            let detail = plans::detail(&self.pool, plan).await;
+            detail.unwrap().unwrap().summary.revision
+        }
+
+        async fn tabs(&self, rows: &[(&str, &str, &str)]) -> Vec<Vec<String>> {
+            let count = std::fs::read_to_string(self.fixture.dir.join("hc.get.n"));
+            let count: usize = count.map_or(0, |count| count.trim().parse().unwrap());
+            let mut expected = Vec::new();
+            for (nth, &(plan, step, shown)) in (count + 1..).zip(rows) {
+                let session = self.column(plan, step, "session_id").await;
+                let address = self.column(plan, step, "terminal").await.unwrap();
+                let front = match shown {
+                    "agent" => vec![self.column(plan, step, "cli").await.unwrap()],
+                    "shell" => vec!["/bin/zsh".into(), "-l".into()],
+                    _ => vec!["vim".into()],
+                };
+                let state = if shown == "finished" { shown } else { "live" };
+                let tab = json!({
+                    "state": state,
+                    "status": null,
+                    "labels": { "choco.session": session },
+                    "foreground": { "argv": front },
+                });
+                let code = if shown == "missing" { "3" } else { "0" };
+                let call = format!("hc.get.{nth}");
+                self.fixture.answer(&call, code, tab.to_string());
+                let get = ["hc", "get", "--json", "--", &address].map(String::from);
+                expected.push(get.to_vec());
+            }
+            expected
+        }
+
+        async fn scan_at(&mut self, at: Instant, rows: &[(&str, &str, &str)]) {
+            let expected = self.tabs(rows).await;
+            let before = gets(&self.fixture).len();
+            self.context.check_presence(&self.pool, at).await;
+            assert_eq!(gets(&self.fixture)[before..], expected, "{rows:?}");
+        }
+
+        async fn scan(&mut self, rows: &[(&str, &str, &str)]) {
+            self.scan_at(self.context.presence_due, rows).await;
+        }
+
         /// The session and the program's arguments of each `hc run`, in order.
         fn runs(&self) -> Vec<(String, Vec<String>)> {
             let calls = self.fixture.calls();
@@ -517,6 +668,416 @@ roles:
         let lines = text.lines();
         let failed = lines.filter(|line| line.contains("plan operation failed"));
         failed.map(String::from).collect()
+    }
+
+    fn calls_of(fixture: &Fixture, words: &[&str]) -> Vec<Vec<String>> {
+        let mut calls = fixture.calls();
+        calls.retain(|call| call.iter().zip(words).filter(|(a, b)| a == b).count() == words.len());
+        calls
+    }
+
+    fn gets(fixture: &Fixture) -> Vec<Vec<String>> {
+        calls_of(fixture, &["hc", "get"])
+    }
+
+    fn alerts(fixture: &Fixture) -> Vec<Vec<String>> {
+        calls_of(fixture, &["attention"])
+    }
+
+    fn alert(plan: &str, step: &str, reason: &str) -> Vec<String> {
+        ["attention", "notify", LITERAL, plan, step, reason]
+            .map(String::from)
+            .to_vec()
+    }
+
+    async fn until(done: impl Fn() -> bool) {
+        tokio::time::timeout(LOAD_ALLOWANCE, async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the held call was not made");
+    }
+
+    fn hook_failures(log: &LogBuf) -> Vec<String> {
+        let text = log.text();
+        let lines = text.lines();
+        let failed = lines.filter(|line| line.contains("plan attention command"));
+        failed.map(String::from).collect()
+    }
+
+    #[tokio::test]
+    async fn presence_blocks_confirmed_loss_once() {
+        let log = LogBuf::default();
+        let _capture = log.capture();
+        let start = Instant::now();
+        let mut world = World::new().await;
+        let made = Instant::now();
+        let demo = world.project("demo").await;
+        let quiet = world.project("quiet").await;
+        let broken = world.project("broken").await;
+        let program = Fixture::install(&world.fixture.dir, "attention");
+        world.hook(&demo, &program);
+        world.hook(&broken, &program);
+
+        let multi = world.plan(&demo).await;
+        let three: [(&str, &[&str], Option<&str>); 3] =
+            [("w1", &[], None), ("w2", &["w1"], None), ("w3", &[], None)];
+        world.workers(&multi, &three).await;
+        for step in [PLANNER_ID, FOLLOWER_ID, "w1"] {
+            world.open(&multi, step).await;
+        }
+        let solo = world.plan(&quiet).await;
+        let paused = world.plan(&broken).await;
+        let cancelled = world.plan(&demo).await;
+        let finished = world.plan(&demo).await;
+        world.workers(&finished, &[("f1", &[], None)]).await;
+        for plan in [&solo, &paused, &cancelled, &finished] {
+            world.open(plan, PLANNER_ID).await;
+        }
+        world
+            .sql(&format!(
+                "UPDATE plans SET paused = 1 WHERE id = '{paused}'; \
+                 UPDATE plans SET cancelled = 1 WHERE id = '{cancelled}'; \
+                 UPDATE plan_steps SET state = 'done' \
+                 WHERE plan_id = '{finished}' AND id = 'f1'"
+            ))
+            .await;
+        std::fs::remove_file(broken.1.join(".chocofactory/plans/config.yaml")).unwrap();
+
+        let rows = |follower, worker| {
+            [
+                (multi.as_str(), FOLLOWER_ID, follower),
+                (multi.as_str(), "w1", worker),
+                (solo.as_str(), PLANNER_ID, "agent"),
+                (paused.as_str(), PLANNER_ID, "agent"),
+            ]
+        };
+        world.scan_at(start + Duration::from_secs(59), &[]).await;
+        let first = made + PRESENCE_EVERY;
+        world.scan_at(first, &rows("agent", "agent")).await;
+        let later = first + Duration::from_secs(300);
+        world.scan_at(later, &rows("agent", "agent")).await;
+        world.scan_at(later, &[]).await;
+
+        let revision = world.revision(&multi).await;
+        let readings = [
+            ("shell", "shell"),
+            ("agent", "unknown"),
+            ("shell", "agent"),
+            ("agent", "shell"),
+            ("agent", "unknown"),
+        ];
+        for (nth, (follower, worker)) in readings.into_iter().enumerate() {
+            world.scan(&rows(follower, worker)).await;
+            for step in [FOLLOWER_ID, "w1"] {
+                assert_eq!(world.state(&multi, step).await, "running", "{nth} {step}");
+            }
+            assert_eq!(alerts(&world.fixture), Vec::<Vec<String>>::new(), "{nth}");
+        }
+        world.scan(&rows("agent", "shell")).await;
+        assert_eq!(world.state(&multi, "w1").await, "blocked");
+        let reason = world.column(&multi, "w1", "reason").await;
+        assert_eq!(reason.as_deref(), Some(SHELL_REASON));
+        assert_eq!(world.revision(&multi).await, revision + 1);
+        let mut expected = vec![alert(&multi, "w1", SHELL_REASON)];
+        assert_eq!(alerts(&world.fixture), expected);
+
+        world
+            .sql(&format!(
+                "CREATE TRIGGER refuse BEFORE UPDATE ON plan_steps \
+                 WHEN OLD.plan_id = '{solo}' BEGIN SELECT RAISE(ABORT, 'loss refused'); END"
+            ))
+            .await;
+        let before = stored(&world.pool, &solo).await;
+        let losses = [
+            (multi.as_str(), FOLLOWER_ID, "finished"),
+            (solo.as_str(), PLANNER_ID, "missing"),
+            (paused.as_str(), PLANNER_ID, "missing"),
+        ];
+        world.scan(&losses).await;
+        assert_eq!(stored(&world.pool, &solo).await, before, "refused row");
+        for (plan, step) in [(&multi, FOLLOWER_ID), (&paused, PLANNER_ID)] {
+            assert_eq!(world.state(plan, step).await, "blocked", "{step}");
+            let reason = world.column(plan, step, "reason").await;
+            assert_eq!(reason.as_deref(), Some(GONE_REASON), "{step}");
+        }
+        assert_eq!(world.revision(&multi).await, revision + 2);
+        expected.push(alert(&multi, FOLLOWER_ID, GONE_REASON));
+        assert_eq!(alerts(&world.fixture), expected);
+        let refusals = failures(&log);
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        for part in [
+            "operation=\"record presence block\"",
+            &format!("plan_id=\"{solo}\""),
+            "step_id=\"@planner\"",
+            "loss refused",
+        ] {
+            assert!(refusals[0].contains(part), "{part}: {}", refusals[0]);
+        }
+        world.sql("DROP TRIGGER refuse").await;
+
+        for column in ["session_id", "terminal", "cli"] {
+            let value = world.column(&solo, PLANNER_ID, column).await.unwrap();
+            let set = |value: String| {
+                format!("UPDATE plan_steps SET {column} = {value} WHERE plan_id = '{solo}'")
+            };
+            world.sql(&set("NULL".into())).await;
+            world.scan(&[]).await;
+            let found = failures(&log);
+            let last = found.last().unwrap();
+            assert!(last.contains("operation=\"presence scan\""), "{last}");
+            assert!(
+                last.contains(&format!("{solo}/@planner/{column}")),
+                "{last}"
+            );
+            world.sql(&set(format!("'{value}'"))).await;
+        }
+
+        assert_eq!(world.state(&multi, "w3").await, "pending");
+        let address = world.column(&solo, PLANNER_ID, "terminal").await.unwrap();
+        world
+            .sql(&format!(
+                "UPDATE plan_steps SET terminal = NULL WHERE plan_id = '{solo}'"
+            ))
+            .await;
+        let asked = gets(&world.fixture).len();
+        world.context.presence_due = Instant::now();
+        world.tick().await;
+        assert_eq!(world.state(&multi, "w3").await, "running");
+        assert_eq!(world.state(&multi, "w2").await, "pending");
+        world
+            .sql(&format!(
+                "UPDATE plan_steps SET terminal = '{address}' WHERE plan_id = '{solo}'"
+            ))
+            .await;
+        world.tick().await;
+        assert_eq!(gets(&world.fixture).len(), asked, "not due again");
+
+        let last = [
+            (multi.as_str(), "w3", "agent"),
+            (solo.as_str(), PLANNER_ID, "missing"),
+        ];
+        let calls = world.tabs(&last).await;
+        world.context.presence_due = Instant::now();
+        world.tick().await;
+        assert_eq!(gets(&world.fixture)[asked..], calls);
+        assert_eq!(world.state(&solo, PLANNER_ID).await, "blocked");
+        let revisions = [world.revision(&multi).await, world.revision(&solo).await];
+        world.scan(&last[..1]).await;
+        let after = [world.revision(&multi).await, world.revision(&solo).await];
+        assert_eq!(after, revisions);
+        assert_eq!(alerts(&world.fixture), expected, "once for each block");
+        let found = hook_failures(&log);
+        assert_eq!(found.len(), 1, "{found:?}");
+        for part in [
+            "could not load plan attention command",
+            &format!("plan_id=\"{paused}\""),
+            "step_id=\"@planner\"",
+            "cannot read the file",
+        ] {
+            assert!(found[0].contains(part), "{part}: {}", found[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn presence_scan_preserves_racing_report() {
+        for race in ["report", "cancel", "session", "address"] {
+            let mut world = World::new().await;
+            let project = world.project("demo").await;
+            let program = Fixture::install(&world.fixture.dir, "attention");
+            world.hook(&project, &program);
+            let plan = world.plan(&project).await;
+            world.workers(&plan, &[("w1", &[], None)]).await;
+            world.open(&plan, PLANNER_ID).await;
+            world
+                .sql("UPDATE plan_steps SET state = 'done' WHERE id = '@planner'")
+                .await;
+            world.open(&plan, "w1").await;
+            let rows = |shown| [(plan.as_str(), "w1", shown)];
+            world.scan(&rows("shell")).await;
+
+            let session = world.column(&plan, "w1", "session_id").await.unwrap();
+            let expected = world.tabs(&rows("finished")).await;
+            let hold = world.fixture.dir.join("hc.get.hold");
+            std::fs::write(&hold, "").unwrap();
+            let other = connect(&world.fixture.dir.join("plans.db")).await.unwrap();
+            let due = world.context.presence_due;
+            let ((), before) =
+                tokio::join!(world.context.check_presence(&world.pool, due), async {
+                    until(|| gets(&world.fixture).len() == 2).await;
+                    let replace = match race {
+                        "report" => {
+                            let report = ReportDone {
+                                session,
+                                result: "Shipped".into(),
+                            };
+                            let now = Utc::now();
+                            let done = plans::report_done(&other, &plan, "w1", &report, now);
+                            done.await.unwrap();
+                            None
+                        }
+                        "cancel" => {
+                            plans::cancel(&other, &plan).await.unwrap();
+                            None
+                        }
+                        "session" => Some("session_id = 'replaced'"),
+                        _ => Some("terminal = 'tab-new'"),
+                    };
+                    if let Some(set) = replace {
+                        let sql = format!("UPDATE plan_steps SET {set} WHERE id = 'w1'");
+                        let sql = sqlx::AssertSqlSafe(sql);
+                        sqlx::raw_sql(sql).execute(&other).await.unwrap();
+                    }
+                    let before = stored(&other, &plan).await;
+                    std::fs::remove_file(&hold).unwrap();
+                    before
+                });
+            assert_eq!(gets(&world.fixture)[1..], expected, "{race}");
+            assert_eq!(stored(&other, &plan).await, before, "{race}");
+            assert_eq!(alerts(&world.fixture), Vec::<Vec<String>>::new(), "{race}");
+
+            if race != "address" {
+                continue;
+            }
+            for address in ["tab-new", "tab-next", "tab-new"] {
+                world
+                    .sql(&format!(
+                        "UPDATE plan_steps SET terminal = '{address}' WHERE id = 'w1'"
+                    ))
+                    .await;
+                world.scan(&rows("shell")).await;
+                assert_eq!(world.state(&plan, "w1").await, "running", "{address}");
+            }
+            world.scan(&rows("shell")).await;
+            assert_eq!(world.state(&plan, "w1").await, "blocked");
+            assert_eq!(alerts(&world.fixture), [alert(&plan, "w1", SHELL_REASON)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_and_interrupted_starts_notify() {
+        let log = LogBuf::default();
+        let _capture = log.capture();
+        let mut world = World::new().await;
+        let demo = world.project("demo").await;
+        let program = Fixture::install(&world.fixture.dir, "attention");
+        world.hook(&demo, &program);
+        let interrupted = world.plan(&demo).await;
+        world.claim(&interrupted, PLANNER_ID).await;
+        let failed = world.plan(&demo).await;
+        let healthy = world.plan(&demo).await;
+        world.fixture.answer("hc.run.1", "1", "{}");
+        world.fixture.answer("attention.notify.2", "23", "");
+        let hold = world.fixture.dir.join("attention.notify.hold");
+        std::fs::write(&hold, "").unwrap();
+        let revision = world.revision(&interrupted).await;
+        let other = connect(&world.fixture.dir.join("plans.db")).await.unwrap();
+
+        tokio::join!(world.context.tick(&world.pool, &world.server), async {
+            until(|| alerts(&world.fixture).len() == 1).await;
+            let seen: (String, Option<String>, i64) = sqlx::query_as(
+                "SELECT s.state, s.reason, p.revision FROM plan_steps s \
+                 JOIN plans p ON p.id = s.plan_id WHERE p.id = ?",
+            )
+            .bind(&interrupted)
+            .fetch_one(&other)
+            .await
+            .unwrap();
+            let committed = ("blocked".into(), Some(ABSENT_REASON.into()), revision + 1);
+            assert_eq!(seen, committed, "committed before the hook");
+            std::fs::remove_file(&hold).unwrap();
+        });
+
+        for (plan, state) in [
+            (&interrupted, "blocked"),
+            (&failed, "blocked"),
+            (&healthy, "running"),
+        ] {
+            assert_eq!(world.state(plan, PLANNER_ID).await, state);
+        }
+        for (plan, error) in [
+            (
+                &interrupted,
+                "the launch was interrupted before its result was recorded",
+            ),
+            (&failed, "hc run: exited with status 1"),
+        ] {
+            let found = world.column(plan, PLANNER_ID, "launch_error").await;
+            assert_eq!(found.as_deref(), Some(error));
+        }
+        let mut expected = vec![
+            alert(&interrupted, PLANNER_ID, ABSENT_REASON),
+            alert(&failed, PLANNER_ID, ABSENT_REASON),
+        ];
+        assert_eq!(alerts(&world.fixture), expected);
+        let ran_in = std::fs::read_to_string(world.fixture.dir.join("attention.notify.pwd"));
+        let cwd = std::fs::canonicalize(&demo.1).unwrap();
+        assert_eq!(Path::new(ran_in.unwrap().trim_end()), cwd);
+        world.tick().await;
+        assert_eq!(alerts(&world.fixture), expected, "no replay");
+
+        let late = world.plan(&demo).await;
+        world.workers(&late, &[("w1", &[], None)]).await;
+        world.open(&late, PLANNER_ID).await;
+        let receipt = r#"{"address":"t9","state":"live"}"#;
+        world.fixture.answer("hc.run.3", "1", receipt);
+        let hold = world.fixture.dir.join("hc.run.hold");
+        std::fs::write(&hold, "").unwrap();
+        tokio::join!(world.context.tick(&world.pool, &world.server), async {
+            until(|| calls_of(&world.fixture, &["hc", "run"]).len() == 3).await;
+            let session: String =
+                sqlx::query_scalar("SELECT session_id FROM plan_steps WHERE id = 'w1'")
+                    .fetch_one(&other)
+                    .await
+                    .unwrap();
+            let report = ReportBlocked {
+                session,
+                reason: "No access".into(),
+            };
+            plans::report_blocked(&other, &late, "w1", &report)
+                .await
+                .unwrap();
+            std::fs::remove_file(&hold).unwrap();
+        });
+        let terminal = world.column(&late, "w1", "terminal").await;
+        assert_eq!(terminal.as_deref(), Some("t9"));
+        let reason = world.column(&late, "w1", "reason").await;
+        assert_eq!(reason.as_deref(), Some("No access"));
+        assert_eq!(
+            alerts(&world.fixture),
+            expected,
+            "an address is no new block"
+        );
+
+        let absent = world.project("absent").await;
+        world.hook(&absent, &world.fixture.dir.join("no-such-program"));
+        let unheard = world.plan(&absent).await;
+        world.fixture.answer("hc.run.4", "1", "{}");
+        world.tick().await;
+        assert_eq!(world.state(&unheard, PLANNER_ID).await, "blocked");
+        expected.truncate(2);
+        assert_eq!(alerts(&world.fixture), expected);
+
+        let found = hook_failures(&log);
+        assert_eq!(found.len(), 2, "{found:?}");
+        for ((plan, detail), line) in [
+            (&failed, "exit_code=Some(23)"),
+            (&unheard, "failed to start command"),
+        ]
+        .into_iter()
+        .zip(&found)
+        {
+            for part in [
+                "plan attention command failed",
+                &format!("plan_id=\"{plan}\""),
+                "step_id=\"@planner\"",
+                detail,
+            ] {
+                assert!(line.contains(part), "{part}: {line}");
+            }
+        }
     }
 
     #[tokio::test]

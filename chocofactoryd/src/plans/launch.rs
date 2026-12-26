@@ -12,6 +12,7 @@ use sqlx::SqlitePool;
 
 use crate::db::plans::{self, Claim, LaunchOutcome, StoreError};
 use crate::plans::launcher::{Launcher, Lookup, OpenRequest, Presence};
+use crate::plans::notify_attention;
 
 /// The `launch_error` of a start that [`reconcile`] settles as blocked.
 const INTERRUPTED: &str = "the launch was interrupted before its result was recorded";
@@ -51,7 +52,21 @@ pub async fn launch(
             interpret(lookup, error.address.clone(), error.to_string())
         }
     };
-    plans::record_launch(pool, &plan.summary.id, claim.step_id(), session, &outcome).await
+    record(pool, &plan.summary.id, claim.step_id(), session, &outcome).await
+}
+
+async fn record(
+    pool: &SqlitePool,
+    plan_id: &str,
+    step_id: &str,
+    session: &str,
+    outcome: &LaunchOutcome,
+) -> Result<(), StoreError> {
+    let blocked = plans::record_launch(pool, plan_id, step_id, session, outcome).await?;
+    if blocked && let LaunchOutcome::Blocked { reason, .. } = outcome {
+        notify_attention(pool, plan_id, step_id, reason).await;
+    }
+    Ok(())
 }
 
 /// Why [`reconcile`] stopped.
@@ -79,7 +94,7 @@ pub async fn reconcile(pool: &SqlitePool, launcher: &Launcher) -> Result<(), Rec
         let lookup = launcher.find(&start.session, &start.cli).await;
         let outcome = interpret(lookup, None, INTERRUPTED.to_string());
         let (plan, step) = (&start.plan_id, &start.step_id);
-        plans::record_launch(pool, plan, step, &start.session, &outcome)
+        record(pool, plan, step, &start.session, &outcome)
             .await
             .map_err(|error| ReconcileError {
                 row: Some((plan.clone(), step.clone())),
@@ -142,8 +157,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::db::plans::ControlAssignment;
     use crate::db::plans::tests::{database, stored};
+    use crate::db::plans::{ControlAssignment, Tab};
     use crate::db::{connect, projects};
     use crate::plans::config::{self, SelectedRole};
     use crate::plans::launcher::tests::Fixture;
@@ -575,6 +590,16 @@ mod tests {
             async || plans::record_launch(&rig.pool, &rig.plan, "a", &session, &outcome).await;
         commits_together(&rig, "state = 'running'", receipt).await;
         receipt().await.unwrap();
+
+        let tab = Tab {
+            plan_id: rig.plan.clone(),
+            step_id: "a".into(),
+            session: session.clone(),
+            address: "t49".into(),
+        };
+        let loss = async || plans::block_lost(&rig.pool, &tab, "gone").await;
+        commits_together(&rig, "state = 'blocked'", loss).await;
+        assert!(loss().await.unwrap());
     }
 
     #[tokio::test]
@@ -613,9 +638,10 @@ mod tests {
         {
             let mut expected = rig.row(step).await;
             expected["terminal"] = json!(address);
-            plans::record_launch(&rig.pool, &rig.plan, step, session, &outcome)
+            let blocked = plans::record_launch(&rig.pool, &rig.plan, step, session, &outcome)
                 .await
                 .unwrap();
+            assert!(!blocked, "{step}: filling an address is not a new block");
             assert_eq!(rig.row(step).await, expected);
         }
         assert_eq!(rig.detail().await.summary.revision, revision + 2);

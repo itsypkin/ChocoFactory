@@ -15,10 +15,62 @@ pub mod prompt;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::Path;
+use std::time::Duration;
 
 use chocofactory_core::duration::parse_duration;
 use chocofactory_core::plans::StepSpec;
 use chrono::{DateTime, TimeDelta, Utc};
+use sqlx::SqlitePool;
+use tokio::process::Command;
+
+use crate::db::plans::{self, StoreError};
+use crate::shell::run_command;
+
+const ATTENTION_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) async fn notify_attention(
+    pool: &SqlitePool,
+    plan_id: &str,
+    step_id: &str,
+    reason: &str,
+) {
+    let config = match attention_config(pool, plan_id).await {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::error!(plan_id, step_id, %error, "could not load plan attention command");
+            return;
+        }
+    };
+    let words = config.on_attention().and_then(<[String]>::split_first);
+    let Some((program, args)) = words else {
+        return;
+    };
+    let mut command = Command::new(program);
+    command.args(args).args([plan_id, step_id, reason]);
+    let cwd = Path::new(config.cwd());
+    match run_command(command, cwd, Some(ATTENTION_TIMEOUT)).await {
+        Ok(outcome) if outcome.succeeded() => {}
+        Ok(outcome) => tracing::error!(
+            plan_id,
+            step_id,
+            exit_code = ?outcome.exit_code,
+            timed_out = outcome.timed_out,
+            "plan attention command failed"
+        ),
+        Err(error) => {
+            tracing::error!(plan_id, step_id, %error, "plan attention command failed");
+        }
+    }
+}
+
+async fn attention_config(
+    pool: &SqlitePool,
+    plan_id: &str,
+) -> Result<config::PlanConfig, StoreError> {
+    let (cwd, repo_path) = plans::registration(pool, plan_id).await?;
+    config::load(repo_path.as_deref(), Some(&cwd)).map_err(StoreError::Config)
+}
 
 /// The first problem that makes a list of steps unusable.
 #[derive(Debug, PartialEq, Eq)]
