@@ -166,18 +166,21 @@ fn control_assignment<'r>(
          {own}\
          Submit or change the steps. Applying the list starts the work: ready steps open within \
          seconds, and a step that has started can't be changed or removed, so agree the plan \
-         with the owner before you apply it. Each time, the file holds the whole ordered list \
-         of the steps that have not started, and N is the revision you read:\n\n{apply}\n\
+         with the owner before you apply it. A paused plan opens nothing until it is resumed. \
+         Each time, the file holds the whole ordered list of the steps that have not started, \
+         and N is the revision you read:\n\n{apply}\n\
          PATH may be `-` to read the list from standard input. The file is a YAML list at the \
          top level. Each item has `id`, `role`, optionally `cli`, `brief`, and optionally \
          `needs` and `delay`. The configured roles are: {names}. For example:\n\n\
          ```yaml\n- id: fix\n  role: {example}\n  brief: |\n    fix #425\n```\n\n\
          Keep `brief: |` with the text indented under it: in plain YAML a ` #` starts a \
          comment and the rest of the line is lost.\n\n\
-         The order of the list does not make a step wait. A step waits only for the step IDs \
-         in its `needs`, and receives only their results. Steps without `needs` start at the \
-         same time. `delay` needs `needs`: it counts from the finish of the last needed step, \
-         and looks like `30m` or `24h`.\n",
+         The order of the list does not make a step wait. Of the other steps, a step waits only \
+         for the step IDs in its `needs`, and receives only their results. Steps without \
+         `needs` start at the same time: none waits for another to finish. But no step opens \
+         before the plan's contact has been opened, and agents are opened one after another, so \
+         a slow open delays those behind it. `delay` needs `needs`: it counts from the finish \
+         of the last needed step, and looks like `30m` or `24h`.\n",
         title = plan.summary.title,
         ticket = ticket(plan),
         request = plan.prompt,

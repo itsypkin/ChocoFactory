@@ -339,9 +339,10 @@ async fn main() {
             Ok(())
         }
     };
-    // The cleanup below runs once serving returns, an error included, or the
-    // drain deadline passes; a panic or SIGKILL skips it. This asks for the
-    // stop if nothing has yet.
+    // Serving that returns, with an error or not, and the drain deadline
+    // passing both lead to the cleanup below. It is skipped or cut short if the
+    // process is killed or `main` itself panics; a spawned task's panic only
+    // comes back as a join error. This asks for the stop if nothing has yet.
     dispatch::request_stop(&stop_tx);
 
     engine.turn_gate().stop();

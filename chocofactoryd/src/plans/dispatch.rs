@@ -740,9 +740,11 @@ roles:
         assert!(planner.contains("You are the planner"));
         assert!(
             planner.contains(
-                "The order of the list does not make a step wait. A step waits only for the \
-                 step IDs in its `needs`, and receives only their results. Steps without \
-                 `needs` start at the same time."
+                "The order of the list does not make a step wait. Of the other steps, a step \
+                 waits only for the step IDs in its `needs`, and receives only their results. \
+                 Steps without `needs` start at the same time: none waits for another to \
+                 finish. But no step opens before the plan's contact has been opened, and \
+                 agents are opened one after another, so a slow open delays those behind it."
             ),
             "order does not make a step wait"
         );
@@ -750,7 +752,7 @@ roles:
             planner.contains(
                 "Applying the list starts the work: ready steps open within seconds, and a \
                  step that has started can't be changed or removed, so agree the plan with the \
-                 owner before you apply it."
+                 owner before you apply it. A paused plan opens nothing until it is resumed."
             ),
             "applying starts the work"
         );
