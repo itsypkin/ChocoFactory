@@ -796,7 +796,10 @@ roles:
             (solo.as_str(), PLANNER_ID, "missing"),
             (paused.as_str(), PLANNER_ID, "missing"),
         ];
+        world.hook(&quiet, &program);
         world.scan(&losses).await;
+        let config = quiet.1.join(".chocofactory/plans/config.yaml");
+        std::fs::write(config, CONFIG).unwrap();
         assert_eq!(stored(&world.pool, &solo).await, before, "refused row");
         for (plan, step) in [(&multi, FOLLOWER_ID), (&paused, PLANNER_ID)] {
             assert_eq!(world.state(plan, step).await, "blocked", "{step}");
