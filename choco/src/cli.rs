@@ -5,6 +5,7 @@
 //! driven by data on disk/in the DB, not fixed by this crate.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -112,6 +113,9 @@ pub enum Command {
     /// Project create/list.
     #[command(subcommand)]
     Project(ProjectCmd),
+    /// Plans: ordered steps for independent agents that choco opens in terminal tabs
+    #[command(subcommand)]
+    Plan(PlanCmd),
     /// Start, stop, restart or inspect the chocofactoryd daemon.
     #[command(subcommand)]
     Server(ServerCmd),
@@ -124,7 +128,8 @@ pub enum Command {
     /// step is running unless `--force`. A turn only waiting for an agent slot
     /// is not running: it never blocks, and starts in its place after the
     /// restart. Exit codes: 0 updated or up to date; 1 error or not updatable;
-    /// 3 refused because work is in flight.
+    /// 3 refused because work is in flight. Plan launches are not counted as
+    /// in-flight work, so this command does not refuse for one.
     Update {
         /// Only report whether an update is available.
         #[arg(long)]
@@ -180,6 +185,8 @@ pub enum ServerCmd {
     /// waiting on a poll or a human are not affected, nor are turns waiting
     /// for an agent slot: they start in order after the restart.
     /// Exit codes: 0 stopped or not running; 1 error; 3 refused.
+    /// Plan launches are not counted as in-flight work, so this command does
+    /// not refuse for one.
     Stop {
         /// Stop even if work is in flight; that work is marked stuck.
         #[arg(long)]
@@ -189,6 +196,8 @@ pub enum ServerCmd {
     /// `--port` is given. Starts it if it was not running.
     /// Exit codes: 0 ok; 1 error, or the old daemon had to be killed (a new
     /// one is started only if the old one's lock was released); 3 refused because work is in flight.
+    /// Plan launches are not counted as in-flight work, so this command does
+    /// not refuse for one.
     Restart {
         /// Stop even if work is in flight; that work is marked stuck.
         #[arg(long)]
@@ -199,8 +208,87 @@ pub enum ServerCmd {
     },
     /// Show whether chocofactoryd is running, its version, open tasks and
     /// in-flight work. Exit codes: 0 running; 1 holds the lock but does not
-    /// answer; 3 not running.
+    /// answer; 3 not running. Plan launches are not counted in the in-flight
+    /// work it lists.
     Status,
+}
+
+/// `choco plan …`: stored plans. A plan ID is always given in full.
+#[derive(Subcommand)]
+pub enum PlanCmd {
+    /// Store a new plan. This command does not launch its planner
+    Start(PlanStartArgs),
+    /// List a project's plans
+    List {
+        /// Project name or id.
+        #[arg(long)]
+        project: String,
+    },
+    /// Show one plan. A saved tab address does not show that an agent is running there
+    Status { id: String },
+    /// Replace the steps that have not started with the YAML list in --file (- reads stdin)
+    Apply {
+        id: String,
+        /// The plan's revision, as `plan status` shows it.
+        #[arg(long)]
+        revision: i64,
+        /// The complete ordered list of the steps that have not started.
+        #[arg(long, value_name = "PATH")]
+        file: PathBuf,
+    },
+    /// Report that a step's work is finished
+    Done {
+        id: String,
+        // Steps stored before the current ID rule may start with a hyphen.
+        #[arg(allow_hyphen_values = true)]
+        step: String,
+        /// The session ID the step's agent was given.
+        #[arg(long, value_name = "UUID")]
+        session: String,
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        result: String,
+    },
+    /// Report that a step cannot go on
+    Block {
+        id: String,
+        #[arg(allow_hyphen_values = true)]
+        step: String,
+        /// The session ID the step's agent was given.
+        #[arg(long, value_name = "UUID")]
+        session: String,
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        reason: String,
+    },
+    /// Stop choco from starting further steps
+    Pause { id: String },
+    /// Let choco start steps again
+    Resume { id: String },
+    /// Cancel a plan. Its terminal tabs and any tasks it created are left as they are
+    Cancel { id: String },
+}
+
+#[derive(Args)]
+pub struct PlanStartArgs {
+    /// Project name or id the plan belongs to.
+    #[arg(long)]
+    pub project: String,
+    /// The herdr space the plan's tabs open in, by id or name.
+    #[arg(long)]
+    pub space: String,
+    #[arg(long)]
+    pub title: String,
+    /// The request the planner works from.
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    pub prompt: String,
+    /// A ticket link to keep with the plan.
+    #[arg(long, value_name = "LINK")]
+    pub ticket: Option<String>,
+    /// The planner's role. Default: the plan configuration's `planner_role`.
+    #[arg(long)]
+    pub role: Option<String>,
+    /// The planner's CLI, `claude` or `omp`. Default: the role's.
+    #[arg(long)]
+    pub cli: Option<String>,
 }
 
 #[derive(Args)]

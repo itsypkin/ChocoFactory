@@ -83,23 +83,8 @@ impl fmt::Display for StoreError {
                 f.write_str("the step cannot accept a report for this session")
             }
             StoreError::NotPending => f.write_str("the step is not pending"),
-            StoreError::NotReady(held) => match held {
-                StepReadiness::Ready => f.write_str("the step is not ready"),
-                StepReadiness::Cancelled => f.write_str("the plan is cancelled"),
-                StepReadiness::Paused => f.write_str("the plan is paused"),
-                StepReadiness::Contact { id } => {
-                    write!(f, "waiting for the first successful launch of {id}")
-                }
-                StepReadiness::Needs { ids } => {
-                    write!(f, "waiting for steps: {}", ids.join(", "))
-                }
-                StepReadiness::Delay { due_at } => {
-                    write!(f, "the step is delayed until {}", due_at.to_rfc3339())
-                }
-                StepReadiness::UnusableDueTime => {
-                    f.write_str("the step's due time could not be determined")
-                }
-            },
+            StoreError::NotReady(StepReadiness::Ready) => f.write_str("the step is not ready"),
+            StoreError::NotReady(held) => held.fmt(f),
             StoreError::Config(err) => err.fmt(f),
             StoreError::InvalidGraph(err) => err.fmt(f),
             StoreError::Database(err) => err.fmt(f),
@@ -621,23 +606,28 @@ pub async fn report_done(
 ) -> Result<(), StoreError> {
     let update = report_update!("state = 'done', result = ?6, reason = NULL, finished_at = ?7");
     let (session, text) = (&input.session, &input.result);
-    report(pool, plan_id, step_id, update, session, text, Some(now)).await
+    report(pool, plan_id, step_id, update, session, text, Some(now)).await?;
+    Ok(())
 }
 
-/// Records that the step's current session can't go on.
+/// Records that the step's current session can't go on. Returns whether this
+/// report is what blocked the step: false where it was blocked already, and
+/// then the report only stores its reason.
 pub async fn report_blocked(
     pool: &SqlitePool,
     plan_id: &str,
     step_id: &str,
     input: &ReportBlocked,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     let update = report_update!("state = 'blocked', reason = ?6");
     let (session, text) = (&input.session, &input.reason);
     report(pool, plan_id, step_id, update, session, text, None).await
 }
 
 /// Runs a [`report_update`] with `text` and, for a finished step, its time,
-/// and counts it in the plan's revision.
+/// and counts it in the plan's revision. For a report without a finish time,
+/// which is a block, returns whether the step was not blocked before; for any
+/// other it returns true.
 async fn report(
     pool: &SqlitePool,
     plan_id: &str,
@@ -646,10 +636,11 @@ async fn report(
     session: &str,
     text: &str,
     finished_at: Option<DateTime<Utc>>,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     if text.trim().is_empty() {
         return Err(StoreError::BlankReport);
     }
+    let blocking = finished_at.is_none();
     let mut update = sqlx::query(update)
         .bind(plan_id)
         .bind(step_id)
@@ -661,7 +652,23 @@ async fn report(
         update = update.bind(finished_at);
     }
     let mut tx = pool.begin().await?;
-    // The first statement, as in `replace_pending`.
+    let mut was_blocked = false;
+    if blocking {
+        // A block has to know the state it replaces, so it takes the writer
+        // lock first, with a write that matches nothing: the state read here
+        // is then the one the update below changes.
+        sqlx::query("UPDATE plans SET revision = revision WHERE 0")
+            .execute(&mut *tx)
+            .await?;
+        let state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM plan_steps WHERE plan_id = ? AND id = ?")
+                .bind(plan_id)
+                .bind(step_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        was_blocked = state.as_deref() == Some("blocked");
+    }
+    // For a finished step the first statement, as in `replace_pending`.
     let matched = update.execute(&mut *tx).await?.rows_affected();
     if matched == 0 {
         let found: Option<(bool, bool)> = sqlx::query_as(
@@ -681,7 +688,7 @@ async fn report(
     }
     bump_revision(&mut tx, plan_id).await?;
     tx.commit().await?;
-    Ok(())
+    Ok(!was_blocked)
 }
 
 /// Counts a change to a plan's rows.
@@ -1909,6 +1916,46 @@ pub(crate) mod tests {
             ])
         );
         assert_eq!(read(&pool, &id).await.summary.revision, 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn report_blocked_decides_newness_under_the_writer_lock() {
+        let dir = TempDir(std::env::temp_dir().join(format!("choco-plans-{}", Uuid::new_v4())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let file = dir.0.join("plans.db");
+        let pool = connect(&file).await.unwrap();
+        let other = connect(&file).await.unwrap();
+        let id = planned(&pool, &[step("a", &[])]).await;
+        set_state(&pool, &id, "a", "running").await;
+
+        // Another writer blocks the step and has not committed yet.
+        let mut writer = other.begin().await.unwrap();
+        sqlx::query("UPDATE plan_steps SET state = 'blocked' WHERE id = 'a'")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let state = "SELECT state FROM plan_steps WHERE id = 'a'";
+        let seen: String = sqlx::query_scalar(state).fetch_one(&pool).await.unwrap();
+        assert_eq!(seen, "running");
+        let (reporting, plan) = (pool.clone(), id.clone());
+        let report = tokio::spawn(async move {
+            let input = ReportBlocked {
+                session: "sess-a".into(),
+                reason: "No access".into(),
+            };
+            report_blocked(&reporting, &plan, "a", &input).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        writer.commit().await.unwrap();
+
+        let newly = report.await.unwrap().unwrap();
+        assert!(!newly, "the other writer had blocked the step");
+        let row: (String, String) =
+            sqlx::query_as("SELECT state, reason FROM plan_steps WHERE id = 'a'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row, ("blocked".into(), "No access".into()));
     }
 
     #[tokio::test]

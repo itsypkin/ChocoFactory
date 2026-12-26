@@ -1,6 +1,6 @@
 //! `choco` (P1-10, design §6.2): a thin HTTP client against `chocofactoryd`'s
-//! API, covering task create/status/send/list/events and project
-//! create/list.
+//! API, covering task create/status/send/list/events, project create/list
+//! and plans.
 
 mod cli;
 mod client;
@@ -12,13 +12,18 @@ mod server;
 mod update;
 mod watch;
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use chocofactory_core::models::{
     PauseOutcome, Project, ResumeOutcome, RetryMode, RetryOutcome, SendOutcome, Task,
 };
+use chocofactory_core::plans::{
+    CreatePlan, PlanAck, PlanDetail, PlanSummary, ReplacePending, ReportBlocked, ReportDone,
+    StepSpec,
+};
 use clap::Parser;
-use cli::{Cli, Command, ProjectCmd, RoleOverrideArgs, TaskCmd};
+use cli::{Cli, Command, PlanCmd, ProjectCmd, RoleOverrideArgs, TaskCmd};
 use client::{
     Client, ClientError, CreateTaskParams, EventsPage, InitWorkflowsResult, RoleOverrides,
     build_task_config, workflow_arg,
@@ -306,6 +311,13 @@ enum Output {
     Paused(String, PauseOutcome),
     /// `task resume`'s `202` (#295).
     Resumed(String, ResumeOutcome),
+    /// `plan start`'s stored plan.
+    PlanStarted(PlanDetail),
+    /// `plan status` and `plan apply`.
+    Plan(PlanDetail),
+    Plans(Vec<PlanSummary>),
+    /// A plan report or flag change.
+    PlanAck(PlanAck),
 }
 
 impl Output {
@@ -323,6 +335,9 @@ impl Output {
             Output::Retried(_, r) => serde_json::to_string(r),
             Output::Paused(_, r) => serde_json::to_string(r),
             Output::Resumed(_, r) => serde_json::to_string(r),
+            Output::PlanStarted(p) | Output::Plan(p) => serde_json::to_string(p),
+            Output::Plans(p) => serde_json::to_string(p),
+            Output::PlanAck(a) => serde_json::to_string(a),
         };
         Some(value.expect("API models are always serializable"))
     }
@@ -341,6 +356,10 @@ impl Output {
             Output::Retried(id, r) => render::retried(id, r),
             Output::Paused(id, r) => render::paused(id, r),
             Output::Resumed(id, r) => render::resumed(id, r),
+            Output::PlanStarted(p) => render::plan_started(p),
+            Output::Plan(p) => render::plan(p),
+            Output::Plans(p) => render::plans(p),
+            Output::PlanAck(a) => render::plan_ack(a),
         })
     }
 }
@@ -518,6 +537,7 @@ async fn run(client: &Client, command: Command) -> Result<Output, ClientError> {
         Command::Task(TaskCmd::Events { id, limit, after }) => Ok(Output::Events(
             client.list_events(&id, limit, after.as_deref()).await?,
         )),
+        Command::Plan(cmd) => run_plan(client, cmd).await,
         // `main` returns before ever constructing a `Client`/calling `run`
         // when `cli.command` is `McpServe` — reachable only if that early
         // return is ever removed without updating this arm too.
@@ -526,6 +546,85 @@ async fn run(client: &Client, command: Command) -> Result<Output, ClientError> {
         Command::Update { .. } => unreachable!("Update is handled in main() before run()"),
         Command::Dashboard(_) => unreachable!("Dashboard is handled in main() before run()"),
     }
+}
+
+async fn run_plan(client: &Client, command: PlanCmd) -> Result<Output, ClientError> {
+    Ok(match command {
+        PlanCmd::Start(args) => {
+            let project_id = client.resolve_project(&args.project).await?;
+            let input = CreatePlan {
+                project_id,
+                space: args.space,
+                title: args.title,
+                prompt: args.prompt,
+                ticket: args.ticket,
+                role: args.role,
+                cli: args.cli,
+            };
+            Output::PlanStarted(client.start_plan(&input).await?)
+        }
+        PlanCmd::List { project } => {
+            let project_id = client.resolve_project(&project).await?;
+            Output::Plans(client.list_plans(&project_id).await?)
+        }
+        PlanCmd::Status { id } => Output::Plan(client.plan(&id).await?),
+        PlanCmd::Apply { id, revision, file } => {
+            // Read and checked before anything is sent.
+            let pending = read_step_list(&file)?;
+            let input = ReplacePending { revision, pending };
+            Output::Plan(client.replace_pending(&id, &input).await?)
+        }
+        PlanCmd::Done {
+            id,
+            step,
+            session,
+            result,
+        } => {
+            let input = ReportDone { session, result };
+            Output::PlanAck(client.report_done(&id, &step, &input).await?)
+        }
+        PlanCmd::Block {
+            id,
+            step,
+            session,
+            reason,
+        } => {
+            let input = ReportBlocked { session, reason };
+            Output::PlanAck(client.report_blocked(&id, &step, &input).await?)
+        }
+        PlanCmd::Pause { id } => Output::PlanAck(client.pause_plan(&id).await?),
+        PlanCmd::Resume { id } => Output::PlanAck(client.resume_plan(&id).await?),
+        PlanCmd::Cancel { id } => Output::PlanAck(client.cancel_plan(&id).await?),
+    })
+}
+
+/// The step list in `file`, or from standard input where that is `-`.
+fn read_step_list(file: &Path) -> Result<Vec<StepSpec>, ClientError> {
+    let text = if file.as_os_str() == "-" {
+        std::io::read_to_string(std::io::stdin())
+    } else {
+        std::fs::read_to_string(file)
+    };
+    text.map_err(|err| unreadable_step_list(&err))
+        .and_then(|text| parse_step_list(&text))
+}
+
+fn unreadable_step_list(err: &dyn std::fmt::Display) -> ClientError {
+    ClientError::StepList(format!("could not read the step list: {err}"))
+}
+
+/// A YAML list of steps. Input that holds no value is refused rather than
+/// taken for the empty list, which removes every pending step.
+fn parse_step_list(text: &str) -> Result<Vec<StepSpec>, ClientError> {
+    let steps: Option<Vec<StepSpec>> =
+        serde_yaml::from_str(text).map_err(|err| unreadable_step_list(&err))?;
+    steps.ok_or_else(|| {
+        ClientError::StepList(
+            "the list is empty input, so nothing was changed; write [] to remove every pending \
+             step"
+                .to_string(),
+        )
+    })
 }
 
 /// Keeps the rows matching `text` under the dashboard's rules, in the order
@@ -557,7 +656,7 @@ fn keep_cancel_message(id: &str, detail: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{keep_cancel_message, resolve_base_url_in, search_rows};
+    use super::{keep_cancel_message, parse_step_list, resolve_base_url_in, search_rows};
     use crate::dashboard::search::tests::t;
     use std::os::unix::fs::PermissionsExt;
 
@@ -590,6 +689,20 @@ mod tests {
         assert!(v[1]["usage_total"].is_null());
         assert!(v[1].as_object().unwrap().contains_key("usage_total"));
         assert!(out.to_human().unwrap().contains("t1"));
+    }
+
+    #[test]
+    fn empty_step_input_is_not_the_empty_list() {
+        for text in ["", "# nothing to do\n", "~\n"] {
+            let err = parse_step_list(text).expect_err(text);
+            assert_eq!(
+                err.to_string(),
+                "the list is empty input, so nothing was changed; write [] to remove every \
+                 pending step",
+                "{text:?}"
+            );
+        }
+        assert_eq!(parse_step_list("[]").unwrap(), []);
     }
 
     #[test]

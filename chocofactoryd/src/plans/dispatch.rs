@@ -1,6 +1,8 @@
 //! The daemon's loop over stored plans. At start it settles the launches a
 //! previous daemon left `starting`; then every [`TICK`] it opens the pending
-//! planners and followers and the workers that can start.
+//! planners and followers and the workers that can start. It also checks the
+//! tabs of running workers and of the plan's contact about once a minute, and
+//! blocks one whose tab is gone, or showed only a shell on two checks.
 //!
 //! When shutdown is asked for it admits nothing more. A launch already
 //! admitted has [`STOP_GRACE`] to record its outcome. Then the pass is dropped,
@@ -973,6 +975,9 @@ roles:
         let healthy = world.plan(&demo).await;
         world.fixture.answer("hc.run.1", "1", "{}");
         world.fixture.answer("attention.notify.2", "23", "");
+        // Longer than the log keeps, in characters of more than one byte.
+        let said = format!("cut{} said the hook", "é".repeat(400));
+        std::fs::write(world.fixture.dir.join("attention.notify.err"), &said).unwrap();
         let hold = world.fixture.dir.join("attention.notify.hold");
         std::fs::write(&hold, "").unwrap();
         let revision = world.revision(&interrupted).await;
@@ -1081,6 +1086,10 @@ roles:
                 assert!(line.contains(part), "{part}: {line}");
             }
         }
+        // The last 400 characters of what the failed command said.
+        let kept = format!("stderr=\"{} said the hook\"", "é".repeat(400 - 14));
+        assert!(found[0].contains(&kept), "{kept}: {}", found[0]);
+        assert!(!found[1].contains("stderr="), "{}", found[1]);
     }
 
     #[tokio::test]
