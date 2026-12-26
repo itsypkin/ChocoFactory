@@ -164,11 +164,11 @@ fn control_assignment<'r>(
          The request:\n\nBEGIN REQUEST\n{request}\nEND REQUEST\n\n\
          Read the plan's status and revision:\n\n{status}\n\
          {own}\
-         Submit or change the steps. Applying the list starts the work: ready steps open within \
-         seconds, and a step that has started can't be changed or removed, so agree the plan \
-         with the owner before you apply it. A paused plan opens nothing until it is resumed. \
-         Each time, the file holds the whole ordered list of the steps that have not started, \
-         and N is the revision you read:\n\n{apply}\n\
+         Submit or change the steps. Applying the list starts the work: ready steps are opened \
+         soon after, without asking again, and a step that has started can't be changed or \
+         removed, so agree the plan with the owner before you apply it. Pausing the plan stops \
+         further steps from starting. Each time, the file holds the whole ordered list of the \
+         steps that have not started, and N is the revision you read:\n\n{apply}\n\
          PATH may be `-` to read the list from standard input. The file is a YAML list at the \
          top level. Each item has `id`, `role`, optionally `cli`, `brief`, and optionally \
          `needs` and `delay`. The configured roles are: {names}. For example:\n\n\
@@ -177,10 +177,8 @@ fn control_assignment<'r>(
          comment and the rest of the line is lost.\n\n\
          The order of the list does not make a step wait. Of the other steps, a step waits only \
          for the step IDs in its `needs`, and receives only their results. Steps without \
-         `needs` start at the same time: none waits for another to finish. But no step opens \
-         before the plan's contact has been opened, and agents are opened one after another, so \
-         a slow open delays those behind it. `delay` needs `needs`: it counts from the finish \
-         of the last needed step, and looks like `30m` or `24h`.\n",
+         `needs` don't wait for each other to finish. `delay` needs `needs`: it counts from the \
+         finish of the last needed step, and looks like `30m` or `24h`.\n",
         title = plan.summary.title,
         ticket = ticket(plan),
         request = plan.prompt,

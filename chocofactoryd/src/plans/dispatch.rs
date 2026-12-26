@@ -742,17 +742,16 @@ roles:
             planner.contains(
                 "The order of the list does not make a step wait. Of the other steps, a step \
                  waits only for the step IDs in its `needs`, and receives only their results. \
-                 Steps without `needs` start at the same time: none waits for another to \
-                 finish. But no step opens before the plan's contact has been opened, and \
-                 agents are opened one after another, so a slow open delays those behind it."
+                 Steps without `needs` don't wait for each other to finish."
             ),
             "order does not make a step wait"
         );
         assert!(
             planner.contains(
-                "Applying the list starts the work: ready steps open within seconds, and a \
-                 step that has started can't be changed or removed, so agree the plan with the \
-                 owner before you apply it. A paused plan opens nothing until it is resumed."
+                "Applying the list starts the work: ready steps are opened soon after, without \
+                 asking again, and a step that has started can't be changed or removed, so \
+                 agree the plan with the owner before you apply it. Pausing the plan stops \
+                 further steps from starting."
             ),
             "applying starts the work"
         );
