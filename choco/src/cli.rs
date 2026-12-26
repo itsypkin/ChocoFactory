@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use chocofactory_core::plans::StepSpec;
 use clap::{ArgGroup, Args, Parser, Subcommand};
 
 /// A `--interval`/`--timeout` value: parsed with the same
@@ -128,9 +127,9 @@ pub enum Command {
     /// installed by install.sh). Refuses, exit 3, while a task's agent turn or
     /// shell step is running unless `--force`. A turn only waiting for an agent
     /// slot is not running: it never blocks, and starts in its place after the
-    /// restart. Plan launches are not counted as in-flight work, so this
-    /// command does not refuse for one. Exit codes: 0 updated or up to date;
-    /// 1 error or not updatable; 3 refused because work is in flight.
+    /// restart. Exit codes: 0 updated or up to date; 1 error or not updatable;
+    /// 3 refused because work is in flight. Plan launches are not counted as
+    /// in-flight work, so this command does not refuse for one.
     Update {
         /// Only report whether an update is available.
         #[arg(long)]
@@ -185,9 +184,9 @@ pub enum ServerCmd {
     /// stuck (`choco task retry` continues them); `--force` stops anyway. Tasks
     /// waiting on a poll or a human are not affected, nor are turns waiting
     /// for an agent slot: they start in order after the restart.
+    /// Exit codes: 0 stopped or not running; 1 error; 3 refused.
     /// Plan launches are not counted as in-flight work, so this command does
     /// not refuse for one.
-    /// Exit codes: 0 stopped or not running; 1 error; 3 refused.
     Stop {
         /// Stop even if work is in flight; that work is marked stuck.
         #[arg(long)]
@@ -195,10 +194,10 @@ pub enum ServerCmd {
     },
     /// Stop (as `stop`) then start chocofactoryd, keeping its port unless
     /// `--port` is given. Starts it if it was not running.
-    /// Plan launches are not counted as in-flight work, so this command does
-    /// not refuse for one.
     /// Exit codes: 0 ok; 1 error, or the old daemon had to be killed (a new
     /// one is started only if the old one's lock was released); 3 refused because work is in flight.
+    /// Plan launches are not counted as in-flight work, so this command does
+    /// not refuse for one.
     Restart {
         /// Stop even if work is in flight; that work is marked stuck.
         #[arg(long)]
@@ -208,9 +207,9 @@ pub enum ServerCmd {
         port: Option<u16>,
     },
     /// Show whether chocofactoryd is running, its version, open tasks and
-    /// in-flight work. Plan launches are not counted in the in-flight work it
-    /// lists. Exit codes: 0 running; 1 holds the lock but does not answer;
-    /// 3 not running.
+    /// in-flight work. Exit codes: 0 running; 1 holds the lock but does not
+    /// answer; 3 not running. Plan launches are not counted in the in-flight
+    /// work it lists.
     Status,
 }
 
@@ -236,13 +235,12 @@ pub enum PlanCmd {
         /// The complete ordered list of the steps that have not started.
         #[arg(long, value_name = "PATH")]
         file: PathBuf,
-        /// The list in `file`, read before the daemon is looked for.
-        #[arg(skip)]
-        steps: Vec<StepSpec>,
     },
     /// Report that a step's work is finished
     Done {
         id: String,
+        // Steps stored before the current ID rule may start with a hyphen.
+        #[arg(allow_hyphen_values = true)]
         step: String,
         /// The session ID the step's agent was given.
         #[arg(long, value_name = "UUID")]
@@ -253,6 +251,7 @@ pub enum PlanCmd {
     /// Report that a step cannot go on
     Block {
         id: String,
+        #[arg(allow_hyphen_values = true)]
         step: String,
         /// The session ID the step's agent was given.
         #[arg(long, value_name = "UUID")]
