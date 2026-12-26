@@ -818,13 +818,15 @@ pub enum LaunchOutcome {
 /// tab address is filled in, if the outcome has one. An outcome that matches no
 /// write changes nothing and is not an error.
 /// A pause or cancellation does not stop the record of what happened.
+/// Returns whether the outcome changed the step to blocked. Filling an address
+/// is not a new block.
 pub async fn record_launch(
     pool: &SqlitePool,
     plan_id: &str,
     step_id: &str,
     session: &str,
     outcome: &LaunchOutcome,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     let mut tx = pool.begin().await?;
     let (state, address, reason, launch_error, opened_at) = match outcome {
         LaunchOutcome::Running { address } => {
@@ -859,6 +861,7 @@ pub async fn record_launch(
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    let blocked = changed > 0 && matches!(outcome, LaunchOutcome::Blocked { .. });
     if changed == 0
         && let Some(address) = address
     {
@@ -879,7 +882,7 @@ pub async fn record_launch(
         bump_revision(&mut tx, plan_id).await?;
     }
     tx.commit().await?;
-    Ok(())
+    Ok(blocked)
 }
 
 /// A claimed step whose launch has no recorded outcome.
@@ -926,22 +929,118 @@ pub struct Candidate {
     pub step_id: String,
 }
 
+macro_rules! unfinished_plan {
+    () => {
+        "(NOT EXISTS (SELECT 1 FROM plan_steps w WHERE w.plan_id = p.id \
+         AND w.id NOT IN (?1, ?2)) \
+         OR EXISTS (SELECT 1 FROM plan_steps w WHERE w.plan_id = p.id \
+         AND w.id NOT IN (?1, ?2) AND w.state != 'done'))"
+    };
+}
+
 /// Every pending row, controls included, of the plans that are not paused,
 /// cancelled or finished: plans in `(created_at, id)` order, and each plan's
 /// rows in `(position, id)` order. A snapshot for [`claim`] to decide on.
 pub async fn pending(pool: &SqlitePool) -> Result<Vec<Candidate>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(concat!(
         "SELECT s.plan_id, s.id FROM plan_steps s JOIN plans p ON p.id = s.plan_id \
-         WHERE s.state = 'pending' AND NOT p.paused AND NOT p.cancelled \
-         AND (NOT EXISTS (SELECT 1 FROM plan_steps w WHERE w.plan_id = p.id \
-         AND w.id NOT IN (?1, ?2)) \
-         OR EXISTS (SELECT 1 FROM plan_steps w WHERE w.plan_id = p.id \
-         AND w.id NOT IN (?1, ?2) AND w.state != 'done')) \
-         ORDER BY p.created_at, p.id, s.position, s.id",
-    )
+         WHERE s.state = 'pending' AND NOT p.paused AND NOT p.cancelled AND ",
+        unfinished_plan!(),
+        " ORDER BY p.created_at, p.id, s.position, s.id"
+    ))
     .bind(PLANNER_ID)
     .bind(FOLLOWER_ID)
     .fetch_all(pool)
+    .await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Tab {
+    pub plan_id: String,
+    pub step_id: String,
+    pub session: String,
+    pub address: String,
+}
+
+pub struct RunningTab {
+    pub tab: Tab,
+    pub cli: String,
+}
+
+pub async fn running_tabs(pool: &SqlitePool) -> Result<Vec<RunningTab>, sqlx::Error> {
+    type Row = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(concat!(
+        "SELECT s.plan_id, s.id, s.session_id, s.terminal, s.cli \
+         FROM plan_steps s JOIN plans p ON p.id = s.plan_id \
+         WHERE s.state = 'running' AND NOT p.cancelled AND ",
+        unfinished_plan!(),
+        " AND (s.id != ?1 OR NOT EXISTS (SELECT 1 FROM plan_steps f \
+         WHERE f.plan_id = p.id AND f.id = ?2)) \
+         ORDER BY p.created_at, p.id, s.position, s.id"
+    ))
+    .bind(PLANNER_ID)
+    .bind(FOLLOWER_ID)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|(plan_id, step_id, session, address, cli)| {
+            let missing = |column| sqlx::Error::ColumnDecode {
+                index: format!("{plan_id}/{step_id}/{column}"),
+                source: Box::new(sqlx::error::UnexpectedNullError),
+            };
+            let session = session.ok_or_else(|| missing("session_id"))?;
+            let address = address.ok_or_else(|| missing("terminal"))?;
+            let cli = cli.ok_or_else(|| missing("cli"))?;
+            let tab = Tab {
+                plan_id,
+                step_id,
+                session,
+                address,
+            };
+            Ok(RunningTab { tab, cli })
+        })
+        .collect()
+}
+
+pub async fn block_lost(pool: &SqlitePool, tab: &Tab, reason: &str) -> Result<bool, StoreError> {
+    let mut tx = pool.begin().await?;
+    let matched = sqlx::query(
+        "UPDATE plan_steps SET state = 'blocked', reason = ?5 \
+         WHERE plan_id = ?1 AND id = ?2 AND state = 'running' \
+         AND session_id = ?3 AND terminal = ?4 \
+         AND EXISTS (SELECT 1 FROM plans WHERE plans.id = ?1 AND NOT plans.cancelled)",
+    )
+    .bind(&tab.plan_id)
+    .bind(&tab.step_id)
+    .bind(&tab.session)
+    .bind(&tab.address)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if matched > 0 {
+        bump_revision(&mut tx, &tab.plan_id).await?;
+    }
+    tx.commit().await?;
+    Ok(matched > 0)
+}
+
+pub async fn registration(
+    pool: &SqlitePool,
+    plan_id: &str,
+) -> Result<(String, Option<String>), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.cwd, r.repo_path FROM plans p \
+         LEFT JOIN projects r ON r.id = p.project_id WHERE p.id = ?",
+    )
+    .bind(plan_id)
+    .fetch_one(pool)
     .await
 }
 
