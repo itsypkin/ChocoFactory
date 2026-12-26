@@ -5331,6 +5331,18 @@ async fn plan_reports_take_an_option_like_step_as_data() {
         "text",
     ];
     report(&args, "/plans/p/steps/--help/done".to_string()).await;
+    // A step written after the options is read as it always was.
+    let args = [
+        "plan",
+        "done",
+        "p",
+        "--session",
+        "s",
+        "--result",
+        "text",
+        "a",
+    ];
+    report(&args, "/plans/p/steps/a/done".to_string()).await;
 
     // Anywhere else, help is still help.
     let out = run_choco(&base_url, &["plan", "done", "p", "--help"]).await;
