@@ -110,9 +110,8 @@ pub async fn done(
 
 /// After a report that newly blocks a step is committed, the project's
 /// attention command, if it has one, is tried once. The reply waits for that
-/// attempt; its failure is logged and does not undo or fail the report. A
-/// caller that goes away while the command is still running cuts it short, and
-/// it is not run again.
+/// attempt; its failure is logged and does not undo or fail the report. Client
+/// loss may cut the command short, and the saved report does not run it again.
 pub async fn block(
     State(state): State<AppState>,
     Path((id, step)): Path<(String, String)>,
