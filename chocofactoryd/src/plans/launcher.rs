@@ -398,14 +398,7 @@ pub(crate) mod tests {
             let dir = std::env::temp_dir().join(format!("choco launcher {}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             for name in ["hc", "herdr-app"] {
-                write_executable(&dir.join(name), RECORDER);
-                // The first exec of a fresh file pays a one-time check on
-                // macOS; pay it outside any timeout under test.
-                let warm = std::process::Command::new(dir.join(name))
-                    .arg("--choco-warm-up")
-                    .status()
-                    .unwrap();
-                assert!(warm.success());
+                Fixture::install(&dir, name);
             }
             let launcher = Launcher {
                 hc: dir.join("hc"),
@@ -414,6 +407,19 @@ pub(crate) mod tests {
                 query_timeout: LOAD_ALLOWANCE,
             };
             Fixture { dir, launcher }
+        }
+
+        pub(crate) fn install(dir: &Path, name: &str) -> PathBuf {
+            let path = dir.join(name);
+            write_executable(&path, RECORDER);
+            // The first exec of a fresh file pays a one-time check on
+            // macOS; pay it outside any timeout under test.
+            let warm = std::process::Command::new(&path)
+                .arg("--choco-warm-up")
+                .status()
+                .unwrap();
+            assert!(warm.success());
+            path
         }
 
         /// Each call so far, in order: the program's name and its arguments.
