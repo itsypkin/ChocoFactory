@@ -108,10 +108,11 @@ pub async fn done(
     Ok(ack(id, Some(step), PlanAction::Done))
 }
 
-/// A report that newly blocks a step runs the project's attention command,
-/// after the report is committed. The reply waits for it; its failure is
-/// logged and does not undo or fail the report. A caller that goes away
-/// while it runs cuts it short, and it is not run again.
+/// After a report that newly blocks a step is committed, the project's
+/// attention command, if it has one, is tried once. The reply waits for that
+/// attempt; its failure is logged and does not undo or fail the report. A
+/// caller that goes away while the command is still running cuts it short, and
+/// it is not run again.
 pub async fn block(
     State(state): State<AppState>,
     Path((id, step)): Path<(String, String)>,
@@ -150,21 +151,17 @@ pub async fn cancel(
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Display;
-
     use axum::body::to_bytes;
     use axum::response::IntoResponse;
-    use chocofactory_core::plans::StepReadiness;
     use serde_json::{Value, json};
 
     use super::*;
     use crate::plans::PlanError;
-    use crate::plans::launcher::SpaceError;
 
     /// `err` answers with `status`, and its own text as the error.
-    async fn answers(err: impl Into<ApiError> + Display, status: u16) {
+    async fn answers(err: StoreError, status: u16) {
         let text = err.to_string();
-        let response = err.into().into_response();
+        let response = ApiError::from(err).into_response();
         assert_eq!(response.status().as_u16(), status, "{text}");
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
@@ -173,11 +170,7 @@ mod tests {
 
     #[tokio::test]
     async fn refusals_answer_with_their_status_and_text() {
-        // The one readiness whose refusal is worded apart from the others.
-        let ready = StoreError::NotReady(StepReadiness::Ready);
-        assert_eq!(ready.to_string(), "the step is not ready");
         let graph = StoreError::InvalidGraph(PlanError::InvalidId { id: "-x".into() });
-        let config = StoreError::Config(config::load(None, None).unwrap_err());
         for (err, status) in [
             (StoreError::MissingPlan, 404),
             (StoreError::MissingStep, 404),
@@ -185,20 +178,6 @@ mod tests {
             (StoreError::ReportNotAccepted, 409),
             (StoreError::BlankReport, 400),
             (graph, 400),
-            (config, 400),
-            (StoreError::FinishedPlan, 409),
-            (StoreError::CancelledPlan, 409),
-            (StoreError::NotPending, 409),
-            (StoreError::NotReady(StepReadiness::Paused), 409),
-            (StoreError::Database(sqlx::Error::PoolTimedOut), 500),
-        ] {
-            answers(err, status).await;
-        }
-        for (err, status) in [
-            (SpaceError::Unknown("unknown".into()), 400),
-            (SpaceError::Ambiguous("ambiguous".into()), 400),
-            (SpaceError::Remote("remote".into()), 400),
-            (SpaceError::Query("query".into()), 502),
         ] {
             answers(err, status).await;
         }

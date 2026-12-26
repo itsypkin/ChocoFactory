@@ -611,8 +611,9 @@ pub async fn report_done(
 }
 
 /// Records that the step's current session can't go on. Returns whether this
-/// report is what blocked the step: false where it was blocked already, and
-/// then the report only stores its reason.
+/// report is what blocked the step. False where it was blocked already, which
+/// is still a write: the report stores its reason, clears any launch error and
+/// raises the plan's revision.
 pub async fn report_blocked(
     pool: &SqlitePool,
     plan_id: &str,

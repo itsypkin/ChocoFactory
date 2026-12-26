@@ -498,8 +498,9 @@ impl Client {
             .map_err(|err| ClientError::Decode(err.to_string()))
     }
 
-    /// Sends a plan request and reads its JSON answer. No timeout is set: a
-    /// block report is answered only after the attention command has run.
+    /// Sends a plan request and reads its JSON answer. No timeout is set: the
+    /// answer to a report that newly blocks a step waits for the daemon's
+    /// attempt to run the attention command.
     async fn answer<T: serde::de::DeserializeOwned>(
         &self,
         request: reqwest::RequestBuilder,

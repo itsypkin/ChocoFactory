@@ -12,6 +12,7 @@ mod server;
 mod update;
 mod watch;
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -121,9 +122,55 @@ fn resolve_base_url_in(
     Ok(("http://127.0.0.1:4141".to_string(), warning))
 }
 
+/// Parses the command line. In `plan done ID STEP --session …` and `plan block
+/// ID STEP --session …`, the forms the agents' prompts print, STEP is data even
+/// where it reads as an option: a step stored before the current ID rule may be
+/// named `--help` or `--`.
+fn parse_args(mut args: Vec<OsString>) -> Cli {
+    let step = printed_step(&args).map(|(at, step)| {
+        args[at] = "step".into();
+        step
+    });
+    let mut cli = Cli::parse_from(args);
+    if let Some(data) = step
+        && let Command::Plan(PlanCmd::Done { step, .. } | PlanCmd::Block { step, .. }) =
+            &mut cli.command
+    {
+        *step = data;
+    }
+    cli
+}
+
+/// Where the step operand stands in a `plan done` or `plan block` line of the
+/// printed form, right after the plan ID and right before `--session`, and what
+/// it says.
+fn printed_step(args: &[OsString]) -> Option<(usize, String)> {
+    // The three words that lead to it, passing over the global flags.
+    let mut words = Vec::new();
+    let mut at = 1;
+    while words.len() < 3 {
+        match args.get(at)?.to_str()? {
+            "--base-url" => at += 2,
+            flag if flag.starts_with('-') => at += 1,
+            word => {
+                words.push(word);
+                at += 1;
+            }
+        }
+    }
+    let ["plan", "done" | "block", _] = words[..] else {
+        return None;
+    };
+    let next = args.get(at + 1)?.to_str()?;
+    if next != "--session" && !next.starts_with("--session=") {
+        return None;
+    }
+    Some((at, args[at].to_str()?.to_string()))
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let mut cli = Cli::parse();
+    let mut cli = parse_args(std::env::args_os().collect());
 
     // Handled before `Client::new` and outside the `Output`/`run` path
     // entirely: serving the MCP tools must never depend on `chocofactoryd`
@@ -199,6 +246,17 @@ async fn main() -> ExitCode {
             }
         };
         return dashboard::run(base_url, args).await;
+    }
+
+    // A bad step list is the list's own error, whatever state the daemon is in.
+    if let Command::Plan(PlanCmd::Apply { file, steps, .. }) = &mut cli.command {
+        match read_step_list(file) {
+            Ok(read) => *steps = read,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     let base_url = match resolve_base_url(cli.base_url) {
@@ -568,10 +626,16 @@ async fn run_plan(client: &Client, command: PlanCmd) -> Result<Output, ClientErr
             Output::Plans(client.list_plans(&project_id).await?)
         }
         PlanCmd::Status { id } => Output::Plan(client.plan(&id).await?),
-        PlanCmd::Apply { id, revision, file } => {
-            // Read and checked before anything is sent.
-            let pending = read_step_list(&file)?;
-            let input = ReplacePending { revision, pending };
+        PlanCmd::Apply {
+            id,
+            revision,
+            file: _,
+            steps,
+        } => {
+            let input = ReplacePending {
+                revision,
+                pending: steps,
+            };
             Output::Plan(client.replace_pending(&id, &input).await?)
         }
         PlanCmd::Done {
@@ -614,7 +678,8 @@ fn unreadable_step_list(err: &dyn std::fmt::Display) -> ClientError {
 }
 
 /// A YAML list of steps. Input that holds no value is refused rather than
-/// taken for the empty list, which removes every pending step.
+/// taken for the empty list, which removes every pending step where a started
+/// step would remain.
 fn parse_step_list(text: &str) -> Result<Vec<StepSpec>, ClientError> {
     let steps: Option<Vec<StepSpec>> =
         serde_yaml::from_str(text).map_err(|err| unreadable_step_list(&err))?;

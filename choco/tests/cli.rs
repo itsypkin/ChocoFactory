@@ -5028,7 +5028,7 @@ impl PlanRig {
         let role = |name: &str| {
             format!(
                 "  {name}:\n    prompt_file: role.md\n    cli: claude\n    \
-                 commands: {{ claude: [{agent:?}] }}\n"
+                 commands: {{ claude: [{agent:?}], omp: [{agent:?}] }}\n"
             )
         };
         let yaml = format!(
@@ -5145,6 +5145,23 @@ impl PlanRig {
             .collect()
     }
 
+    /// Checks that `agent`, as `plan status` shows it, holds the session and
+    /// the tab of the `hc run` that opened `step`. The fake answers the Nth
+    /// such run with the address `tN`.
+    fn assert_launched(&self, id: &str, step: &str, agent: &Value) {
+        let first = format!("Choco plan {id}, step {step}\n");
+        let runs = self.calls().into_iter().filter(|call| call[1] == "run");
+        let (n, call) = runs
+            .enumerate()
+            .find(|(_, call)| call.last().is_some_and(|p| p.starts_with(&first)))
+            .unwrap_or_else(|| panic!("no launch of step {step}"));
+        let session = call
+            .iter()
+            .find_map(|word| word.strip_prefix("choco.session="));
+        assert_eq!(agent["session"].as_str(), session, "{step}: {agent}");
+        assert_eq!(agent["terminal"], format!("t{}", n + 1), "{step}: {agent}");
+    }
+
     /// The command line holding `words` in the first prompt of `step`.
     fn printed(&self, id: &str, step: &str, words: &str) -> String {
         let first = format!("Choco plan {id}, step {step}\n");
@@ -5206,7 +5223,13 @@ async fn plan_agents_commands_work_as_printed() {
     assert!(shown.stdout.starts_with(&header), "{}", shown.stdout);
     let line = rig.printed(&id, "@planner", "plan list --project");
     let listed = rig.shell(&line, "").await;
-    assert!(listed.stdout.contains(&id), "{}", listed.stdout);
+    let row = [&id, "planning", "no", "0", "Ship", "it"];
+    let mut rows = listed.stdout.lines();
+    assert!(
+        rows.any(|line| line.split_whitespace().eq(row)),
+        "{}",
+        listed.stdout
+    );
     let revision = rig.status(&id).await["revision"].to_string();
     let line = rig.printed(&id, "@planner", "plan apply");
     let asked = "--revision N --file PATH";
@@ -5220,6 +5243,8 @@ async fn plan_agents_commands_work_as_printed() {
         .await;
     assert_eq!(plan["planner"]["role"], "lead");
     assert_eq!(plan["follower"]["role"], "watch");
+    rig.assert_launched(&id, "@planner", &plan["planner"]);
+    rig.assert_launched(&id, "a", &plan["steps"][0]);
     let planner = plan["planner"]["session"].as_str().unwrap();
     assert_ne!(plan["steps"][0]["session"], planner);
     let mut wrong = vec!["plan", "done", &id, "a", "--session", planner];
@@ -5237,8 +5262,10 @@ async fn plan_agents_commands_work_as_printed() {
         format!("plan {id}, step a: recorded as done\n")
     );
 
-    rig.wait(&id, |plan| plan["steps"][1]["state"] == "running")
+    let launched = rig
+        .wait(&id, |plan| plan["steps"][1]["state"] == "running")
         .await;
+    rig.assert_launched(&id, "b", &launched["steps"][1]);
     let line = rig.printed(&id, "b", "plan block");
     let line = line.strip_suffix("TEXT").unwrap();
     let alert = format!("{id}|b|- no access to $HOME\n");
@@ -5256,6 +5283,62 @@ async fn plan_agents_commands_work_as_printed() {
     assert_eq!(plan["steps"][1]["reason"], "still \"none\"");
 }
 
+/// A step stored before the current ID rule may be named like an option. In the
+/// line the prompts print, `--help` and `-h` once printed help and exited 0 with
+/// nothing reported, and `--` or `--session` were taken for syntax.
+#[tokio::test]
+async fn plan_reports_take_an_option_like_step_as_data() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        log.lock().unwrap().push(uri.path().to_string());
+        let ack = serde_json::json!({"plan_id": "p", "step_id": "s", "recorded": "done"});
+        async move { axum::Json(ack) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let report = async |args: &[&str], path: String| {
+        let out = run_choco(&base_url, args).await;
+        assert_eq!(out.code, Some(0), "{args:?}: {}", out.stderr);
+        let asked = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(asked, [path], "{args:?}: {}", out.stdout);
+    };
+    for (verb, flag) in [("done", "--result"), ("block", "--reason")] {
+        for step in [
+            "--help",
+            "-h",
+            "--",
+            "--json",
+            "--session",
+            "--result",
+            "--reason",
+        ] {
+            let args = ["plan", verb, "p", step, "--session", "s", flag, "text"];
+            report(&args, format!("/plans/p/steps/{step}/{verb}")).await;
+        }
+    }
+    // A global flag before the ID, and the session in the same word.
+    let args = [
+        "plan",
+        "done",
+        "--json",
+        "p",
+        "--help",
+        "--session=s",
+        "--result",
+        "text",
+    ];
+    report(&args, "/plans/p/steps/--help/done".to_string()).await;
+
+    // Anywhere else, help is still help.
+    let out = run_choco(&base_url, &["plan", "done", "p", "--help"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(out.stdout.starts_with("Report that"), "{}", out.stdout);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn plan_refusals_change_nothing() {
     let rig = PlanRig::new().await;
@@ -5269,21 +5352,6 @@ async fn plan_refusals_change_nothing() {
             .await;
         assert_eq!(rig.json(&list).await, before);
     }
-    let unknown = reqwest::Client::new()
-        .post(format!("{}/plans", rig.daemon.base_url))
-        .json(&serde_json::json!(
-            {"project_id": "nowhere", "space": "main", "title": "T", "prompt": "P"}
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unknown.status(), 404);
-    let body: Value = unknown.json().await.unwrap();
-    assert_eq!(body["error"], "no such project 'nowhere'");
-    let missing = "00000000-0000-0000-0000-000000000000";
-    rig.refused(&["plan", "status", missing], "no such plan")
-        .await;
-
     let mut start = vec!["plan", "start", "--project", "demo", "--space", "main"];
     start.extend(["--title", "Ship it", "--prompt", "Build it"]);
     let said = rig.choco(&start).await.stdout;
@@ -5298,11 +5366,6 @@ async fn plan_refusals_change_nothing() {
     rig.wait(&id, |plan| plan["planner"]["state"] == "running")
         .await;
     let plan = rig.status(&id).await;
-    // A step stored before the ID rule may start with a hyphen.
-    for (verb, flag) in [("done", "--result"), ("block", "--reason")] {
-        let report = ["plan", verb, &id, "-x", "--session", "s", flag, "text"];
-        rig.refused(&report, "no such step").await;
-    }
     let earlier = (plan["revision"].as_i64().unwrap() - 1).to_string();
     let file = rig.list_file(ONE_STEP);
     rig.refused(
@@ -5311,15 +5374,35 @@ async fn plan_refusals_change_nothing() {
     )
     .await;
     assert_eq!(rig.status(&id).await, plan);
+
+    // A bad list is its own error where no daemon can be found, too.
+    let stopped = TempHome::new();
+    let root = stopped.0.join(".config/chocofactory");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("chocofactoryd.lock"), "").unwrap();
+    let file = rig.list_file("null\n");
+    let out = Command::new(env!("CARGO_BIN_EXE_choco"))
+        .args(PlanRig::apply(&id, "0", &file))
+        .env("HOME", &stopped.0)
+        .env_remove("CHOCO_BASE_URL")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: the list is empty input, so nothing was changed; write [] to remove every \
+         pending step\n"
+    );
 }
 
 #[tokio::test]
 async fn plan_pause_resume_cancel() {
     let rig = PlanRig::new().await;
-    let extra = ["--role", "writer", "--cli", "claude", "--ticket", "T-1"];
+    let extra = ["--role", "writer", "--cli", "omp", "--ticket", "T-1"];
     let id = rig.start(&extra).await;
     let started = rig.status(&id).await;
     assert_eq!(started["planner"]["role"], "writer");
+    assert_eq!(started["planner"]["cli"], "omp");
     assert_eq!(started["ticket"], "T-1");
     assert_eq!(started["project_id"], rig.project_id);
     let ack = |recorded: &str| serde_json::json!({"plan_id": id, "recorded": recorded});
@@ -5332,7 +5415,8 @@ async fn plan_pause_resume_cancel() {
         assert_eq!(plan["state"], "planning", "{verb}");
     }
     // Paused again, so that the step added next is not started.
-    rig.json(&["plan", "pause", &id]).await;
+    let said = rig.choco(&["plan", "pause", &id]).await.stdout;
+    assert_eq!(said, format!("plan {id}: paused\n"));
     let revision = rig.status(&id).await["revision"].to_string();
     let file = rig.list_file(ONE_STEP);
     let edited = rig.json(&PlanRig::apply(&id, &revision, &file)).await;

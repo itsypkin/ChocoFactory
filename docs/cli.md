@@ -560,9 +560,10 @@ choco plan cancel ID
 steps, a YAML list in `--file` (`-` reads standard input), and the revision
 from `status`. Empty input is refused and `[]` removes every pending step, and
 is refused if no started step would remain. The agents of a plan report with
-`done` and `block`; a report that newly blocks a step runs the configured
-`on_attention` command. `pause` stops further steps from starting, and
-`cancel` leaves terminal tabs and tasks as they are.
+`done` and `block`. A report that newly blocks a step is followed by one
+attempt to run the `on_attention` command, if one is configured; an attempt
+that fails or is cut short is not repeated. `pause` stops further steps from
+starting, and `cancel` leaves terminal tabs and tasks as they are.
 
 Recovering a lost agent is not available yet: there is no `plan reopen` or
 `plan retry` in this version, although the follower's instructions name them.
