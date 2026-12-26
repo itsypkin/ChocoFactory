@@ -589,7 +589,7 @@ mod tests {
         let receipt =
             async || plans::record_launch(&rig.pool, &rig.plan, "a", &session, &outcome).await;
         commits_together(&rig, "state = 'running'", receipt).await;
-        receipt().await.unwrap();
+        assert!(!receipt().await.unwrap(), "a running receipt is no block");
 
         let tab = Tab {
             plan_id: rig.plan.clone(),
