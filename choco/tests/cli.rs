@@ -5218,6 +5218,8 @@ async fn plan_agents_commands_work_as_printed() {
     let plan = rig
         .wait(&id, |plan| plan["steps"][0]["state"] == "running")
         .await;
+    assert_eq!(plan["planner"]["role"], "lead");
+    assert_eq!(plan["follower"]["role"], "watch");
     let planner = plan["planner"]["session"].as_str().unwrap();
     assert_ne!(plan["steps"][0]["session"], planner);
     let mut wrong = vec!["plan", "done", &id, "a", "--session", planner];
