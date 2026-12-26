@@ -1,6 +1,6 @@
 //! The first prompt of a plan's agent: which plan and step it is, the
-//! project's and role's instructions, how to reach the plan's contact, and its
-//! assignment.
+//! project's and role's instructions, how to reach the plan's contact (the
+//! follower is told that it is the contact), and its assignment.
 //!
 //! The text is one argument of the agent's command. The first line is fixed,
 //! so neither CLI can read the prompt as an option, a file or a subcommand,
@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 
-use chocofactory_core::plans::{PLANNER_ID, PlanDetail, PlanStep};
+use chocofactory_core::plans::{FOLLOWER_ID, PLANNER_ID, PlanDetail, PlanStep};
 
 use crate::api::ServerInfo;
 use crate::db::plans::Claim;
@@ -70,7 +70,15 @@ pub fn compose<'r>(
          Before you use them, run `hc --skill` to learn how to read and message other \
          terminals, and `herdr-app --skill` to learn how to change what the person sees.\n",
     );
-    prompt.push_str(&contact(&commands));
+    if step == FOLLOWER_ID {
+        prompt.push_str(
+            "\n## The plan's contact\n\n\
+             You are the plan's contact yourself, so other agents of the plan write to you. \
+             Choco sends no messages itself.\n",
+        );
+    } else {
+        prompt.push_str(&contact(&commands));
+    }
     match plan.steps.iter().find(|found| found.spec.id == step) {
         Some(worker) => prompt.push_str(&worker_assignment(&commands, plan, worker, claim)),
         None => prompt.push_str(&control_assignment(&commands, plan, step, roles)),
@@ -156,14 +164,20 @@ fn control_assignment<'r>(
          The request:\n\nBEGIN REQUEST\n{request}\nEND REQUEST\n\n\
          Read the plan's status and revision:\n\n{status}\n\
          {own}\
-         Submit or change the steps. Each time, the file holds the whole ordered list of the \
-         steps that have not started, and N is the revision you read:\n\n{apply}\n\
+         Submit or change the steps. Applying the list starts the work: ready steps open within \
+         seconds, and a step that has started can't be changed or removed, so agree the plan \
+         with the owner before you apply it. Each time, the file holds the whole ordered list \
+         of the steps that have not started, and N is the revision you read:\n\n{apply}\n\
          PATH may be `-` to read the list from standard input. The file is a YAML list at the \
          top level. Each item has `id`, `role`, optionally `cli`, `brief`, and optionally \
          `needs` and `delay`. The configured roles are: {names}. For example:\n\n\
          ```yaml\n- id: fix\n  role: {example}\n  brief: |\n    fix #425\n```\n\n\
          Keep `brief: |` with the text indented under it: in plain YAML a ` #` starts a \
-         comment and the rest of the line is lost.\n",
+         comment and the rest of the line is lost.\n\n\
+         The order of the list does not make a step wait. A step waits only for the step IDs \
+         in its `needs`, and receives only their results. Steps without `needs` start at the \
+         same time. `delay` needs `needs`: it counts from the finish of the last needed step, \
+         and looks like `30m` or `24h`.\n",
         title = plan.summary.title,
         ticket = ticket(plan),
         request = plan.prompt,

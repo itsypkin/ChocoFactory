@@ -339,7 +339,9 @@ async fn main() {
             Ok(())
         }
     };
-    // Serving may have ended with no signal; the cleanup below is the same.
+    // The cleanup below runs once serving returns, an error included, or the
+    // drain deadline passes; a panic or SIGKILL skips it. This asks for the
+    // stop if nothing has yet.
     dispatch::request_stop(&stop_tx);
 
     engine.turn_gate().stop();
@@ -350,8 +352,9 @@ async fn main() {
     // Kill every shell/poll runner's process group *before* releasing the
     // lock, so a successor never overlaps with live runners of this daemon.
     engine.abort_all_detached_runners().await;
-    // The plan loop too: it returns with its launch recorded, or with the
-    // helper of one still in flight killed.
+    // The plan loop too: it returns once the pass in flight has ended, or has
+    // been dropped at the end of the grace with any active helper killed.
+    // Neither means that a launch's outcome was saved.
     if let Err(err) = plan_loop.await {
         tracing::error!(%err, "the plan loop ended abnormally");
     }

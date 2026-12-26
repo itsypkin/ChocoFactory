@@ -680,6 +680,11 @@ roles:
             for tool in ["`hc --skill`", "`herdr-app --skill`"] {
                 assert!(prompt.contains(tool), "{tool}");
             }
+            // The follower is the contact, so it is not told how to send to it.
+            if *step == FOLLOWER_ID {
+                prompts.push(prompt);
+                continue;
+            }
             for (what, needed) in [
                 (
                     "label",
@@ -733,6 +738,22 @@ roles:
             assert!(!control.contains("BEGIN RESULT"), "{control}");
         }
         assert!(planner.contains("You are the planner"));
+        assert!(
+            planner.contains(
+                "The order of the list does not make a step wait. A step waits only for the \
+                 step IDs in its `needs`, and receives only their results. Steps without \
+                 `needs` start at the same time."
+            ),
+            "order does not make a step wait"
+        );
+        assert!(
+            planner.contains(
+                "Applying the list starts the work: ready steps open within seconds, and a \
+                 step that has started can't be changed or removed, so agree the plan with the \
+                 owner before you apply it."
+            ),
+            "applying starts the work"
+        );
         assert!(follower.contains("You are the follower"));
         assert!(follower.contains("`reopen` resumes the saved conversation if that is possible"));
         assert!(follower.contains("ask the owner before you repeat its work"));
@@ -798,7 +819,6 @@ roles:
         assert_eq!(
             shell(follower),
             expected(&[
-                status,
                 status,
                 &["plan", "reopen", id, "TARGET"],
                 &["plan", "retry", id, "TARGET"],
