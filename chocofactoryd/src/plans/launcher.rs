@@ -14,7 +14,7 @@ use tokio::process::Command;
 use crate::shell::{ShellError, ShellOutcome, run_command};
 
 /// The tab label that says which session a tab belongs to.
-const SESSION_LABEL: &str = "choco.session";
+pub(crate) const SESSION_LABEL: &str = "choco.session";
 
 /// hc's documented exit code for `not_found`.
 const NOT_FOUND: i32 = 3;
@@ -383,28 +383,8 @@ pub(crate) mod tests {
 
     const OURS: &str = "s-1";
 
-    /// Stands in for `hc` and `herdr-app`: logs its arguments NUL-separated,
-    /// then answers from the files named after itself and its first argument.
-    /// Its `HOME` is its own directory, never the one the tests were run with.
-    const RECORDER: &str = r#"#!/bin/sh
-dir=${0%/*}
-export HOME="$dir"
-[ "$1" = --choco-warm-up ] && exit 0
-call=${0##*/}.$1
-for arg in "$@"; do printf '%s\000' "$arg"; done >> "$dir/${0##*/}.log"
-pwd -P > "$dir/$call.pwd"
-[ -f "$dir/$call.reply" ] && cat "$dir/$call.reply"
-[ -f "$dir/$call.err" ] && cat "$dir/$call.err" >&2
-if [ -f "$dir/$call.hang" ]; then
-    sleep 600 &
-    echo $! > "$dir/pid"
-    wait
-fi
-code=0
-[ -f "$dir/$call.code" ] && read -r code < "$dir/$call.code"
-[ "$code" = signal ] && kill -TERM $$
-exit "$code"
-"#;
+    /// Stands in for `hc` and `herdr-app`; its own comment says how.
+    const RECORDER: &str = include_str!("../../tests/fixtures/fake_herdr.sh");
 
     /// The two recorders in a directory of their own, and a launcher that
     /// runs them.
@@ -434,6 +414,18 @@ exit "$code"
                 query_timeout: LOAD_ALLOWANCE,
             };
             Fixture { dir, launcher }
+        }
+
+        /// Each call so far, in order: the program's name and its arguments.
+        pub(crate) fn calls(&self) -> Vec<Vec<String>> {
+            (1..)
+                .map_while(|n| std::fs::read_to_string(self.dir.join(format!("call.{n}"))).ok())
+                .map(|call| {
+                    let mut args: Vec<String> = call.split('\0').map(str::to_string).collect();
+                    assert_eq!(args.pop().as_deref(), Some(""));
+                    args
+                })
+                .collect()
         }
 
         fn set(&self, file: &str, contents: impl AsRef<str>) {

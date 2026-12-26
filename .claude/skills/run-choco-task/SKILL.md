@@ -80,8 +80,8 @@ choco --version
   differ from what this skill describes.
 - `choco: command not found`: install it as in the
   [README](https://github.com/itsypkin/ChocoFactory#install), then go on.
-- `choco update` refuses while work is in flight, meaning an agent turn or
-  shell step that is running. A turn only waiting for an agent slot is not in
+- `choco update` refuses while work is in flight, meaning a task's agent turn
+  or shell step that is running. A turn only waiting for an agent slot is not in
   flight; see [Cost and safety](#cost-and-safety).
 - It refuses with exit 1 for a copy that wasn't installed by the install
   script; the error says what to run instead.
@@ -556,7 +556,7 @@ instruction, or needs cancelling. In short:
 
 ## Cost and safety
 
-- **Every role runs at effort `high` by default** on both CLIs, which is
+- **Every workflow role runs at effort `high` by default** on both CLIs, which is
   slower and costs more than `medium`; add `:medium` to a role's model to
   lower it.
 - **Every stage runs a real agent CLI** (`claude`, or `omp` for a role with

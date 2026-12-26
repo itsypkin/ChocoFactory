@@ -196,8 +196,8 @@ roles:
   A skill name containing `,` `*` `?` `[` `]` `{` or `}` is rejected, with the
   role's name, when the workflow loads, when a task is created or
   reconfigured, and when a turn starts: omp would read it as a pattern.
-- **omp's own files.** For every omp process choco starts (isolated roles,
-  the chat role, and `omp --version`), omp's bookkeeping files live in
+- **omp's own files.** For every omp process choco starts for a workflow
+  (isolated roles, the chat role, and `omp --version`), omp's bookkeeping files live in
   `~/.config/chocofactory/omp/xdg-state/omp/`, not in your `~/.omp`: the
   session registry, session locks, logs (`logs/`; look there for omp's log of
   a choco turn), the terminal "last session" pointer and the per-process
@@ -245,5 +245,6 @@ roles:
   service that omp does not report as pending is not waited for, and the turn
   follows the ordinary nudge rule (see
   [When a turn counts as complete](workflows.md#when-a-turn-counts-as-complete)).
-- **Telemetry.** No telemetry is sent: omp's QA reporting and OpenTelemetry
-  export are switched off for every omp process choco starts.
+- **Telemetry.** For every omp process choco starts for a workflow, omp's QA
+  reporting and OpenTelemetry export are switched off, so it sends no
+  telemetry.

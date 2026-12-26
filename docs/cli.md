@@ -95,7 +95,7 @@ the lock file: the operating system releases the lock when the daemon dies,
 even by `kill -9`, so a leftover file from a dead daemon is harmless.
 
 SIGTERM and Ctrl-C stop the daemon cleanly: every agent and shell process it
-started is stopped with it. Tasks that were in the middle of an agent turn or
+runs for a task or chat is stopped with it. Tasks that were in the middle of an agent turn or
 a shell command become `stuck`, and `choco task retry` continues them (an
 agent turn resumes its session when it can; a shell command runs again from
 the start). Waits that live in the database survive a restart untouched:
@@ -209,8 +209,8 @@ two versions differ (`--version` chooses which release is checked, and
 makes `update` print nothing on stdout: its messages (`choco is up to date`,
 `updated …`, the daemon stop and start lines, the refusal, the note about a
 daemon from another directory) go to stderr. A daemon running from the install directory is stopped and restarted
-on the same port with the new binary; if an agent turn or shell step is in
-flight, `update` refuses (exit 3) unless `--force`, which parks that work like
+on the same port with the new binary; if a task's agent turn or shell step is
+in flight, `update` refuses (exit 3) unless `--force`, which parks that work like
 `choco server stop --force` (`choco task retry` continues it). The new daemon
 is launched with [`daemon.env`](#the-daemons-environment) applied. A daemon running
 from another directory is left alone. The built-in workflows are inside the

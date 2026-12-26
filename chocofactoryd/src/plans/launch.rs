@@ -54,18 +54,37 @@ pub async fn launch(
     plans::record_launch(pool, &plan.summary.id, claim.step_id(), session, &outcome).await
 }
 
+/// Why [`reconcile`] stopped.
+#[derive(Debug)]
+pub struct ReconcileError {
+    /// The plan and step whose outcome could not be recorded. `None`: the
+    /// `starting` rows could not be listed.
+    pub row: Option<(String, String)>,
+    pub error: StoreError,
+}
+
 /// Settles every `starting` step, of every plan, from what its tab shows now.
 /// It opens nothing. No launch may be in flight, as at daemon start: a start
 /// that is still being opened would be settled from under it.
 ///
 /// Stops at the first database error. What was recorded before it stays, and
 /// a row that is still `starting` waits for another call.
-pub async fn reconcile(pool: &SqlitePool, launcher: &Launcher) -> Result<(), StoreError> {
-    for start in plans::starting(pool).await? {
+pub async fn reconcile(pool: &SqlitePool, launcher: &Launcher) -> Result<(), ReconcileError> {
+    let starts = plans::starting(pool).await;
+    let starts = starts.map_err(|error| ReconcileError {
+        row: None,
+        error: error.into(),
+    })?;
+    for start in starts {
         let lookup = launcher.find(&start.session, &start.cli).await;
         let outcome = interpret(lookup, None, INTERRUPTED.to_string());
         let (plan, step) = (&start.plan_id, &start.step_id);
-        plans::record_launch(pool, plan, step, &start.session, &outcome).await?;
+        plans::record_launch(pool, plan, step, &start.session, &outcome)
+            .await
+            .map_err(|error| ReconcileError {
+                row: Some((plan.clone(), step.clone())),
+                error,
+            })?;
     }
     Ok(())
 }

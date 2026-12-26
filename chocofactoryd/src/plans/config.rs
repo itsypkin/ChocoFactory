@@ -302,6 +302,11 @@ impl PlanConfig {
         self.on_attention.as_deref()
     }
 
+    /// Every configured role, in alphabetical order.
+    pub fn role_names(&self) -> impl Iterator<Item = &str> {
+        self.roles.keys().map(String::as_str)
+    }
+
     /// The harnesses `role` has a command for, in alphabetical order, or `None`
     /// for an unknown role.
     pub fn role_clis(&self, role: &str) -> Option<Vec<String>> {

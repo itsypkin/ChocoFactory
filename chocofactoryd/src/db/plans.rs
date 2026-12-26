@@ -918,6 +918,33 @@ pub async fn starting(pool: &SqlitePool) -> Result<Vec<Start>, sqlx::Error> {
         .collect()
 }
 
+/// A pending row the dispatcher may try to claim.
+#[derive(Debug, PartialEq, Eq, FromRow)]
+pub struct Candidate {
+    pub plan_id: String,
+    #[sqlx(rename = "id")]
+    pub step_id: String,
+}
+
+/// Every pending row, controls included, of the plans that are not paused,
+/// cancelled or finished: plans in `(created_at, id)` order, and each plan's
+/// rows in `(position, id)` order. A snapshot for [`claim`] to decide on.
+pub async fn pending(pool: &SqlitePool) -> Result<Vec<Candidate>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.plan_id, s.id FROM plan_steps s JOIN plans p ON p.id = s.plan_id \
+         WHERE s.state = 'pending' AND NOT p.paused AND NOT p.cancelled \
+         AND (NOT EXISTS (SELECT 1 FROM plan_steps w WHERE w.plan_id = p.id \
+         AND w.id NOT IN (?1, ?2)) \
+         OR EXISTS (SELECT 1 FROM plan_steps w WHERE w.plan_id = p.id \
+         AND w.id NOT IN (?1, ?2) AND w.state != 'done')) \
+         ORDER BY p.created_at, p.id, s.position, s.id",
+    )
+    .bind(PLANNER_ID)
+    .bind(FOLLOWER_ID)
+    .fetch_all(pool)
+    .await
+}
+
 /// The write of a change to an unfinished plan's flags: `$set`, refused once
 /// the plan is cancelled or all of its workers are done.
 macro_rules! lifecycle_update {
