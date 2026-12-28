@@ -30,12 +30,12 @@ use sqlx::SqlitePool;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::api::ServerInfo;
+use crate::api::{ApiError, ServerInfo};
 use crate::db::plans::{self, Candidate, RunningTab, StoreError, Tab};
 use crate::db::projects;
 use crate::plans::launch::{ReconcileError, launch, reconcile};
 use crate::plans::launcher::{Launcher, Presence};
-use crate::plans::recover::{self, RecoverError, Request, Requests};
+use crate::plans::recover::{self, Request};
 use crate::plans::{config, notify_attention, prompt};
 
 /// The time between passes.
@@ -204,12 +204,17 @@ impl Context {
             let (launcher, stop) = (&self.launcher, &self.stop);
             recover::recover(pool, server, launcher, stop, recovery, &plan_id, &target).await
         } else {
-            Err(RecoverError::Refused(
-                "the daemon is still settling earlier launches; try again".to_string(),
-            ))
+            let why = "the daemon is still settling earlier launches; try again";
+            Err(ApiError::Conflict(why.to_string()))
         };
         if let Err(error) = &outcome {
-            tracing::warn!(plan_id, target, ?recovery, %error, "a plan step was not recovered");
+            tracing::warn!(
+                plan_id,
+                target,
+                ?recovery,
+                ?error,
+                "a plan step was not recovered"
+            );
         }
         if reply.send(outcome).is_err() {
             tracing::info!(plan_id, target, ?recovery, "nobody waited for the recovery");
@@ -397,9 +402,13 @@ pub(crate) async fn stopped(stop: &mut Stop) -> Instant {
 /// Runs the loop until `stop`, and returns once the pass or recovery in flight
 /// has ended, or [`STOP_GRACE`] after the request with it dropped and its helper
 /// killed. The requests still waiting are dropped unanswered.
-pub async fn run(pool: SqlitePool, server: Arc<ServerInfo>, mut stop: Stop, requests: Requests) {
+pub async fn run(
+    pool: SqlitePool,
+    server: Arc<ServerInfo>,
+    mut stop: Stop,
+    mut requests: mpsc::Receiver<Request>,
+) {
     let mut context = Context::new(Launcher::default(), stop.clone());
-    let Requests(mut requests) = requests;
     let passes = async move { context.serve(&pool, &server, &mut requests).await };
     let grace = async {
         let at = stopped(&mut stop).await;
@@ -423,20 +432,18 @@ mod tests {
     use axum::body::to_bytes;
     use axum::response::IntoResponse;
     use chocofactory_core::plans::{
-        CreatePlan, ReplacePending, ReportBlocked, ReportDone, StepSpec,
+        CreatePlan, PlanAck, ReplacePending, ReportBlocked, ReportDone, StepSpec,
     };
     use serde_json::json;
 
     use super::*;
     use uuid::Uuid;
 
-    use crate::api::ApiError;
     use crate::db::connect;
     use crate::db::plans::tests::stored;
     use crate::db::plans::{ControlAssignment, LaunchOutcome, Recovery};
     use crate::plans::config::SelectedRole;
     use crate::plans::launcher::tests::Fixture;
-    use crate::plans::recover::Recovered;
     use crate::test_support::{LOAD_ALLOWANCE, LogBuf, write_executable};
 
     const SHELL_REASON: &str = "the tab showed only a shell; close it before reopening";
@@ -691,7 +698,7 @@ roles:
             recovery: Recovery,
             plan: &str,
             step: &str,
-        ) -> Result<Recovered, RecoverError> {
+        ) -> Result<PlanAck, ApiError> {
             let (recoveries, mut requests) = recover::channel(self.context.stop.clone());
             let asked = recoveries.submit(recovery, plan.into(), step.into());
             tokio::select! {
@@ -794,8 +801,8 @@ roles:
     }
 
     /// The HTTP status and error of a refused recovery.
-    async fn refusal(answer: Result<Recovered, RecoverError>) -> (u16, String) {
-        let response = ApiError::from(answer.expect_err("recovered")).into_response();
+    async fn refusal(answer: Result<PlanAck, ApiError>) -> (u16, String) {
+        let response = answer.expect_err("recovered").into_response();
         let status = response.status().as_u16();
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -917,7 +924,7 @@ roles:
             }
             (first, second, ()) = async { tokio::join!(ask(), ask(), held) } => (first, second),
         };
-        assert_eq!(first.unwrap().address, "t49");
+        assert_eq!(first.unwrap().terminal.as_deref(), Some("t49"));
         let error = "the step is not blocked".to_string();
         assert_eq!(refusal(second).await, (409, error));
         assert_eq!(world.fixture.calls().len(), 3);

@@ -11,6 +11,7 @@ use chocofactory_core::plans::{
 };
 use chrono::Utc;
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{ApiError, AppState};
 use crate::db::plans::{self, ControlAssignment, Recovery, StoreError};
@@ -106,35 +107,34 @@ fn ack(plan_id: String, step_id: Option<String>, recorded: PlanAction) -> Json<P
 pub async fn reopen(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(body): Json<RecoverStep>,
+    Json(body): Json<Value>,
 ) -> Result<Json<PlanAck>, ApiError> {
-    recover(state, id, body, Recovery::Reopen, PlanAction::Reopened).await
+    recover(state, id, body, Recovery::Reopen).await
 }
 
 /// Starts a new agent for a blocked step.
 pub async fn retry(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(body): Json<RecoverStep>,
+    Json(body): Json<Value>,
 ) -> Result<Json<PlanAck>, ApiError> {
-    recover(state, id, body, Recovery::Retry, PlanAction::Retried).await
+    recover(state, id, body, Recovery::Retry).await
 }
 
 async fn recover(
     state: AppState,
     id: String,
-    body: RecoverStep,
+    body: Value,
     recovery: Recovery,
-    recorded: PlanAction,
 ) -> Result<Json<PlanAck>, ApiError> {
-    let recoveries = &state.recoveries;
-    let done = recoveries.submit(recovery, id.clone(), body.target).await?;
-    Ok(Json(PlanAck {
-        plan_id: id,
-        step_id: Some(done.step_id),
-        recorded,
-        terminal: Some(done.address),
-    }))
+    // serde alone would also read a `RecoverStep` from an array.
+    let body = Some(body).filter(Value::is_object);
+    let body = body.and_then(|body| serde_json::from_value::<RecoverStep>(body).ok());
+    let Some(RecoverStep { target }) = body else {
+        let wanted = "the body must be an object with a string `target`";
+        return Err(ApiError::BadRequest(wanted.to_string()));
+    };
+    Ok(Json(state.recoveries.submit(recovery, id, target).await?))
 }
 
 pub async fn done(

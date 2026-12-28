@@ -574,25 +574,31 @@ An agent is lost when its tab is closed, its program exits, or it never
 started. `TARGET` is a step ID, `@planner` or `@follower`; on a plan with no
 follower, `@follower` is the planner.
 
-- `reopen` opens a new tab on the **same saved conversation**, with the command
-  saved when that agent was started; the configuration is not read again. The
-  step has to be `running` or `blocked`. It needs a saved conversation, so for a
-  first launch that never succeeded use `retry`. Tell the reopened agent to
-  continue: it is given no prompt. Work done after `/clear` or a fresh-session
-  handoff is not in that conversation.
+- `reopen` opens a new tab on the **same saved conversation**, reusing the
+  launch command saved when that agent was started, so a later change to the
+  role's command or prompt does not reach it. The step has to be `running` or
+  `blocked`. It needs a saved conversation, so for a first launch that never
+  succeeded use `retry`. The agent is given no prompt: tell it to continue. Work
+  done after `/clear` or a fresh-session handoff is not in that conversation.
 - `retry` starts a **fresh agent** for a `blocked` step, with a new session. It
   uses the step's saved role and CLI, and reads that role's command and prompts
   again.
 
-Neither undoes or repeats anything the earlier agent did: check what it already
-changed before the work is repeated. Both work on a paused plan, and are refused
-for a cancelled or finished one. Close the old tab first: both open nothing
-while the daemon sees a live tab for the agent, even one showing only a shell,
-or can't tell whether there is one. The command waits for its turn in the daemon
-and for the launch to be recorded. Success says a tab was opened, not that the
-agent goes on running in it: a later check of the plan's workers and contact
-blocks one that has exited. A failed launch leaves the step `blocked` with the
-reason.
+Neither undoes anything the earlier agent did. `retry` sends the new agent its
+work at once, so check what the earlier one already changed **before** you run
+it. After `reopen`, check before you tell the agent to continue. Both work on a
+paused plan, and are refused for a cancelled or finished one. Close the old tab
+first: both open nothing while the daemon sees a live tab for the agent, even
+one showing only a shell, or can't tell whether there is one.
+
+The command waits for its turn in the daemon and for the launch to be recorded.
+Success says a tab was opened, not that the agent goes on running in it. The
+daemon's check of running workers and of the plan's contact, about once a
+minute, blocks a step only once it has confirmed the loss: its tab is finished
+or removed, or showed only a shell on two checks. A tab it can't read is left
+running, and a planner is not checked once there is a follower. A failed launch
+leaves the step `blocked` with the reason, unless the agent had already reported
+on it: then the report stands, and the command says that the step changed.
 
 ## Stuck tasks
 

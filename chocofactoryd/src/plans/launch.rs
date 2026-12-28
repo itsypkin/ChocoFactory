@@ -17,8 +17,9 @@ use crate::plans::notify_attention;
 /// The `launch_error` of a start that [`reconcile`] settles as blocked.
 const INTERRUPTED: &str = "the launch was interrupted before its result was recorded";
 
-/// Opens a tab for `claim` with `prompt` and records the outcome. A step that
-/// ends up blocked is recorded, not an error.
+/// Opens a tab for `claim` with `prompt` and records the outcome, which it
+/// returns as [`open_and_record`] does. A step that ends up blocked is
+/// recorded, not an error.
 ///
 /// `prompt` is passed as it is, as the last argument, and the agent's own
 /// command line reads it: a leading `-` can be taken for an option, a leading
@@ -33,7 +34,7 @@ pub async fn launch(
     launcher: &Launcher,
     claim: Claim<'_>,
     prompt: &str,
-) -> Result<(), StoreError> {
+) -> Result<(LaunchOutcome, bool), StoreError> {
     let plan = claim.detail();
     let session = claim.session();
     let mut argv = claim.role().argv.to_vec();
@@ -46,8 +47,7 @@ pub async fn launch(
         argv: &argv,
     };
     let (plan, step, cli) = (&plan.summary.id, claim.step_id(), claim.role().cli);
-    open_and_record(pool, launcher, plan, step, cli, &request).await?;
-    Ok(())
+    open_and_record(pool, launcher, plan, step, cli, &request).await
 }
 
 /// Makes the one open attempt for a claimed step, whose harness is `cli`, and

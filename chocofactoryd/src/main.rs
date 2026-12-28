@@ -312,7 +312,7 @@ async fn main() {
     // Beside serving, not before it: it first settles the plan launches a
     // previous daemon left unfinished, which may wait on the terminal tools.
     // It also recovers lost agents, when the API asks it to.
-    let (recoveries, requests) = recover::recoveries(stop_rx.clone());
+    let (recoveries, requests) = recover::channel(stop_rx.clone());
     let plan_loop = tokio::spawn(dispatch::run(
         pool.clone(),
         Arc::clone(&server),

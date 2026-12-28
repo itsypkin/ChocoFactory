@@ -15,7 +15,6 @@ use crate::engine::{
     SendMessageOrResumeError,
 };
 use crate::plans::launcher::SpaceError;
-use crate::plans::recover::RecoverError;
 use crate::session::SessionError;
 use crate::workflow_def::WorkflowDefError;
 use crate::worktree::{BaseError, WorktreeError};
@@ -90,19 +89,8 @@ impl From<StoreError> for ApiError {
             | StoreError::NotReopenable
             | StoreError::NotBlocked
             | StoreError::StepChanged => ApiError::Conflict(message),
+            StoreError::Stopping => ApiError::Unavailable(message),
             StoreError::Database(_) => ApiError::Internal(message),
-        }
-    }
-}
-
-impl From<RecoverError> for ApiError {
-    fn from(err: RecoverError) -> Self {
-        let message = err.to_string();
-        match err {
-            RecoverError::Store(err) => err.into(),
-            RecoverError::Refused(_) => ApiError::Conflict(message),
-            RecoverError::LaunchFailed(_) => ApiError::BadGateway(message),
-            RecoverError::Stopping => ApiError::Unavailable(message),
         }
     }
 }

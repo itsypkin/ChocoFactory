@@ -575,14 +575,16 @@ impl Client {
             .await
     }
 
-    pub async fn reopen_step(&self, id: &str, input: &RecoverStep) -> Result<PlanAck, ClientError> {
-        let url = self.plan_url(id, "/reopen");
-        self.answer(self.http.post(url).json(input)).await
-    }
-
-    pub async fn retry_step(&self, id: &str, input: &RecoverStep) -> Result<PlanAck, ClientError> {
-        let url = self.plan_url(id, "/retry");
-        self.answer(self.http.post(url).json(input)).await
+    /// `verb` is `reopen` or `retry`.
+    pub async fn recover_step(
+        &self,
+        id: &str,
+        verb: &str,
+        target: String,
+    ) -> Result<PlanAck, ClientError> {
+        let url = self.plan_url(id, &format!("/{verb}"));
+        let input = RecoverStep { target };
+        self.answer(self.http.post(url).json(&input)).await
     }
 
     /// `repo_path` must already be an absolute, existing directory — the

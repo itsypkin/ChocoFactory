@@ -24,6 +24,7 @@ use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use crate::plans::config::{ConfigError, SelectedRole};
+use crate::plans::dispatch::Stop;
 use crate::plans::{PlanError, validate_pending};
 
 /// The `position` of each control; workers start at 0.
@@ -73,6 +74,8 @@ pub enum StoreError {
     NotBlocked,
     /// A recovery of a step, or a plan, that is no longer as it was inspected.
     StepChanged,
+    /// A recovery that shutdown overtook.
+    Stopping,
     InvalidGraph(PlanError),
     Database(sqlx::Error),
 }
@@ -96,6 +99,9 @@ impl fmt::Display for StoreError {
             StoreError::NotReopenable => f.write_str("the step is not running or blocked"),
             StoreError::NotBlocked => f.write_str("the step is not blocked"),
             StoreError::StepChanged => f.write_str("the step changed; read status and try again"),
+            StoreError::Stopping => {
+                f.write_str("the daemon is stopping; read status after it starts again")
+            }
             StoreError::InvalidGraph(err) => err.fmt(f),
             StoreError::Database(err) => err.fmt(f),
         }
@@ -123,17 +129,6 @@ impl From<sqlx::Error> for StoreError {
     fn from(err: sqlx::Error) -> Self {
         StoreError::Database(err)
     }
-}
-
-/// Whether the plan `p` still has work to do: it has no worker yet, or one that
-/// isn't done. `?1` and `?2` are [`PLANNER_ID`] and [`FOLLOWER_ID`].
-macro_rules! unfinished_plan {
-    () => {
-        "(NOT EXISTS (SELECT 1 FROM plan_steps w WHERE w.plan_id = p.id \
-         AND w.id NOT IN (?1, ?2)) \
-         OR EXISTS (SELECT 1 FROM plan_steps w WHERE w.plan_id = p.id \
-         AND w.id NOT IN (?1, ?2) AND w.state != 'done'))"
-    };
 }
 
 macro_rules! summary_columns {
@@ -197,12 +192,12 @@ impl SummaryRow {
     }
 }
 
-#[derive(FromRow)]
-struct StepRow {
-    id: String,
+#[derive(Debug, FromRow)]
+pub struct StepRow {
+    pub(crate) id: String,
     position: i64,
-    role: String,
-    cli: Option<String>,
+    pub(crate) role: String,
+    pub(crate) cli: Option<String>,
     brief: String,
     needs: Json<Vec<String>>,
     delay: Option<String>,
@@ -210,8 +205,8 @@ struct StepRow {
     result: Option<String>,
     reason: Option<String>,
     finished_at: Option<DateTime<Utc>>,
-    session_id: Option<String>,
-    terminal: Option<String>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) terminal: Option<String>,
     launch_error: Option<String>,
     /// When a launch of this row first succeeded.
     first_opened_at: Option<DateTime<Utc>>,
@@ -828,151 +823,6 @@ pub async fn claim<'a>(
     })
 }
 
-/// The way to recover a lost agent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Recovery {
-    /// The saved conversation, in a new tab.
-    Reopen,
-    /// A new agent.
-    Retry,
-}
-
-/// A step that may be recovered, as one moment saw it and its plan.
-#[derive(Debug, Clone)]
-pub struct Recoverable {
-    pub plan_id: String,
-    /// The row's own ID: `@follower` is resolved.
-    pub step_id: String,
-    pub state: StepState,
-    pub role: String,
-    pub cli: Option<String>,
-    pub session: Option<String>,
-    pub terminal: Option<String>,
-    /// The stored base command, as its JSON text.
-    pub argv: Option<String>,
-    pub space_id: String,
-    pub cwd: String,
-}
-
-/// The step `target` names, if the plan and the step allow `recovery`. It
-/// writes nothing: the claim decides again under the writer.
-pub async fn recoverable(
-    pool: &SqlitePool,
-    plan_id: &str,
-    target: &str,
-    recovery: Recovery,
-) -> Result<Recoverable, StoreError> {
-    let mut tx = pool.begin().await?;
-    let plan = load(&mut tx, plan_id).await?;
-    let plan = plan.ok_or(StoreError::MissingPlan)?;
-    let row = |id: &str| plan.steps.iter().find(|step| step.id == id);
-    let step = match row(target) {
-        None if target == FOLLOWER_ID => row(PLANNER_ID),
-        found => found,
-    };
-    let step = step.ok_or(StoreError::MissingStep)?;
-    match plan.summary().state {
-        PlanState::Cancelled => return Err(StoreError::CancelledPlan),
-        PlanState::Done => return Err(StoreError::FinishedPlan),
-        PlanState::Planning | PlanState::Active | PlanState::Paused => {}
-    }
-    match (recovery, step.state.0) {
-        (Recovery::Reopen, StepState::Running | StepState::Blocked)
-        | (Recovery::Retry, StepState::Blocked) => {}
-        (Recovery::Reopen, _) => return Err(StoreError::NotReopenable),
-        (Recovery::Retry, _) => return Err(StoreError::NotBlocked),
-    }
-    let argv = sqlx::query_scalar("SELECT argv FROM plan_steps WHERE plan_id = ? AND id = ?")
-        .bind(plan_id)
-        .bind(&step.id)
-        .fetch_one(&mut *tx)
-        .await?;
-    let seen = Recoverable {
-        plan_id: plan_id.to_string(),
-        step_id: step.id.clone(),
-        state: step.state.0,
-        role: step.role.clone(),
-        cli: step.cli.clone(),
-        session: step.session_id.clone(),
-        terminal: step.terminal.clone(),
-        argv,
-        space_id: plan.row.space_id.clone(),
-        cwd: plan.row.cwd.clone(),
-    };
-    tx.commit().await?;
-    Ok(seen)
-}
-
-/// The one write of a recovery: the step becomes `starting`, with what `fresh`
-/// gives of a new session, CLI and command, only if its state, session and
-/// saved address are still those `seen`, and its plan is neither cancelled nor
-/// finished. Otherwise nothing is written. Another step's change doesn't count.
-async fn take_over(
-    conn: &mut SqliteConnection,
-    seen: &Recoverable,
-    fresh: Option<(&str, &SelectedRole<'_>)>,
-) -> Result<(), StoreError> {
-    let (session, role) = fresh.unzip();
-    // The first statement, as in `replace_pending`.
-    let matched = sqlx::query(concat!(
-        "UPDATE plan_steps SET state = 'starting', terminal = NULL, reason = NULL, \
-         launch_error = NULL, session_id = COALESCE(?8, session_id), \
-         cli = COALESCE(?9, cli), argv = COALESCE(?10, argv) \
-         WHERE plan_id = ?3 AND id = ?4 AND json_quote(state) = ?5 \
-         AND session_id IS ?6 AND terminal IS ?7 \
-         AND EXISTS (SELECT 1 FROM plans p WHERE p.id = ?3 AND NOT p.cancelled AND ",
-        unfinished_plan!(),
-        ")"
-    ))
-    .bind(PLANNER_ID)
-    .bind(FOLLOWER_ID)
-    .bind(&seen.plan_id)
-    .bind(&seen.step_id)
-    .bind(Json(seen.state))
-    .bind(&seen.session)
-    .bind(&seen.terminal)
-    .bind(session)
-    .bind(role.map(|role| role.cli))
-    .bind(role.map(|role| Json(role.argv)))
-    .execute(&mut *conn)
-    .await?
-    .rows_affected();
-    if matched == 0 {
-        return Err(StoreError::StepChanged);
-    }
-    bump_revision(conn, &seen.plan_id).await?;
-    Ok(())
-}
-
-/// Claims the step `seen` to reopen its conversation: its session, CLI and
-/// command stay.
-pub async fn reopen_claim(pool: &SqlitePool, seen: &Recoverable) -> Result<(), StoreError> {
-    let mut tx = pool.begin().await?;
-    take_over(&mut tx, seen, None).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-/// Claims the step `seen` for a new agent: a new session, with `role`'s CLI and
-/// command.
-pub async fn retry_claim<'a>(
-    pool: &SqlitePool,
-    seen: &Recoverable,
-    role: SelectedRole<'a>,
-) -> Result<Claim<'a>, StoreError> {
-    let session = Uuid::new_v4().to_string();
-    let mut tx = pool.begin().await?;
-    take_over(&mut tx, seen, Some((&session, &role))).await?;
-    let detail = written(&mut tx, &seen.plan_id, Utc::now()).await?;
-    tx.commit().await?;
-    Ok(Claim {
-        detail,
-        step_id: seen.step_id.clone(),
-        session,
-        role,
-    })
-}
-
 /// How a claimed step's launch went, as far as could be told.
 #[derive(Debug)]
 pub enum LaunchOutcome {
@@ -1101,6 +951,163 @@ pub struct Candidate {
     pub plan_id: String,
     #[sqlx(rename = "id")]
     pub step_id: String,
+}
+
+macro_rules! unfinished_plan {
+    () => {
+        "(NOT EXISTS (SELECT 1 FROM plan_steps w WHERE w.plan_id = p.id \
+         AND w.id NOT IN (?1, ?2)) \
+         OR EXISTS (SELECT 1 FROM plan_steps w WHERE w.plan_id = p.id \
+         AND w.id NOT IN (?1, ?2) AND w.state != 'done'))"
+    };
+}
+
+/// The way to recover a lost agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovery {
+    /// The saved conversation, in a new tab.
+    Reopen,
+    /// A new agent.
+    Retry,
+}
+
+/// A step that may be recovered, as one moment saw it and its plan.
+#[derive(Debug)]
+pub struct Recoverable {
+    plan_id: String,
+    /// Its `id` is the row's own: `@follower` is resolved.
+    pub step: StepRow,
+    /// The stored base command, as its JSON text.
+    pub argv: Option<String>,
+    pub space_id: String,
+    pub cwd: String,
+}
+
+/// The step `target` names, if the plan and the step allow `recovery`. It
+/// writes nothing: the claim decides again under the writer.
+pub async fn recoverable(
+    pool: &SqlitePool,
+    plan_id: &str,
+    target: &str,
+    recovery: Recovery,
+) -> Result<Recoverable, StoreError> {
+    let mut tx = pool.begin().await?;
+    let plan = load(&mut tx, plan_id).await?;
+    let mut plan = plan.ok_or(StoreError::MissingPlan)?;
+    let row = |id: &str| plan.steps.iter().position(|step| step.id == id);
+    let found = match row(target) {
+        None if target == FOLLOWER_ID => row(PLANNER_ID),
+        found => found,
+    };
+    let found = found.ok_or(StoreError::MissingStep)?;
+    match plan.summary().state {
+        PlanState::Cancelled => return Err(StoreError::CancelledPlan),
+        PlanState::Done => return Err(StoreError::FinishedPlan),
+        PlanState::Planning | PlanState::Active | PlanState::Paused => {}
+    }
+    let step = plan.steps.swap_remove(found);
+    match (recovery, step.state.0) {
+        (Recovery::Reopen, StepState::Running | StepState::Blocked)
+        | (Recovery::Retry, StepState::Blocked) => {}
+        (Recovery::Reopen, _) => return Err(StoreError::NotReopenable),
+        (Recovery::Retry, _) => return Err(StoreError::NotBlocked),
+    }
+    let argv = sqlx::query_scalar("SELECT argv FROM plan_steps WHERE plan_id = ? AND id = ?")
+        .bind(plan_id)
+        .bind(&step.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Recoverable {
+        plan_id: plan_id.to_string(),
+        step,
+        argv,
+        space_id: plan.row.space_id,
+        cwd: plan.row.cwd,
+    })
+}
+
+/// The one write of a recovery: the step becomes `starting`, with what `fresh`
+/// gives of a new session, CLI and command, only if its state, session and
+/// saved address are still those `seen`, and its plan is neither cancelled nor
+/// finished. Otherwise, or once `stop` is asked for, nothing is written.
+/// Another step's change doesn't count.
+async fn take_over(
+    conn: &mut SqliteConnection,
+    seen: &Recoverable,
+    fresh: Option<(&str, &SelectedRole<'_>)>,
+    stop: &Stop,
+) -> Result<(), StoreError> {
+    // The writer lock first, so that no wait for it follows the look at `stop`.
+    sqlx::query("UPDATE plans SET revision = revision WHERE 0")
+        .execute(&mut *conn)
+        .await?;
+    if stop.borrow().is_some() {
+        return Err(StoreError::Stopping);
+    }
+    let (session, role) = fresh.unzip();
+    let matched = sqlx::query(concat!(
+        "UPDATE plan_steps SET state = 'starting', terminal = NULL, reason = NULL, \
+         launch_error = NULL, session_id = COALESCE(?8, session_id), \
+         cli = COALESCE(?9, cli), argv = COALESCE(?10, argv) \
+         WHERE plan_id = ?3 AND id = ?4 AND json_quote(state) = ?5 \
+         AND session_id IS ?6 AND terminal IS ?7 \
+         AND EXISTS (SELECT 1 FROM plans p WHERE p.id = ?3 AND NOT p.cancelled AND ",
+        unfinished_plan!(),
+        ")"
+    ))
+    .bind(PLANNER_ID)
+    .bind(FOLLOWER_ID)
+    .bind(&seen.plan_id)
+    .bind(&seen.step.id)
+    .bind(Json(seen.step.state.0))
+    .bind(&seen.step.session_id)
+    .bind(&seen.step.terminal)
+    .bind(session)
+    .bind(role.map(|role| role.cli))
+    .bind(role.map(|role| Json(role.argv)))
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if matched == 0 {
+        return Err(StoreError::StepChanged);
+    }
+    bump_revision(conn, &seen.plan_id).await?;
+    Ok(())
+}
+
+/// Claims the step `seen` to reopen its conversation: its session, CLI and
+/// command stay.
+pub async fn reopen_claim(
+    pool: &SqlitePool,
+    seen: &Recoverable,
+    stop: &Stop,
+) -> Result<(), StoreError> {
+    let mut tx = pool.begin().await?;
+    take_over(&mut tx, seen, None, stop).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Claims the step `seen` for a new agent: a new session, with `role`'s CLI and
+/// command.
+pub async fn retry_claim<'a>(
+    pool: &SqlitePool,
+    seen: &Recoverable,
+    role: SelectedRole<'a>,
+    stop: &Stop,
+) -> Result<Claim<'a>, StoreError> {
+    let session = Uuid::new_v4().to_string();
+    let mut tx = pool.begin().await?;
+    take_over(&mut tx, seen, Some((&session, &role)), stop).await?;
+    let detail = written(&mut tx, &seen.plan_id, Utc::now()).await?;
+    tx.commit().await?;
+    Ok(Claim {
+        detail,
+        step_id: seen.step.id.clone(),
+        session,
+        role,
+    })
 }
 
 /// Every pending row, controls included, of the plans that are not paused,
@@ -2206,6 +2213,11 @@ pub(crate) mod tests {
         assert!(matches!(err, StoreError::StaleRevision), "{err:?}");
     }
 
+    /// No shutdown has been asked for.
+    fn running() -> Stop {
+        tokio::sync::watch::channel(None).1
+    }
+
     #[tokio::test]
     async fn recovery_claim_keeps_a_report_made_after_the_inspection() {
         let pool = connect_in_memory().await.unwrap();
@@ -2220,7 +2232,8 @@ pub(crate) mod tests {
         };
         report_blocked(&pool, &id, "a", &report).await.unwrap();
         let before = stored(&pool, &id).await;
-        let err = reopen_claim(&pool, &seen).await.expect_err("claimed");
+        let err = reopen_claim(&pool, &seen, &running()).await;
+        let err = err.expect_err("claimed");
         assert_eq!(
             said(err),
             "StepChanged: the step changed; read status and try again"
@@ -2251,7 +2264,8 @@ pub(crate) mod tests {
             let before = stored(&pool, &id).await;
             let err = recoverable(&pool, &id, PLANNER_ID, Recovery::Retry).await;
             assert_eq!(said(err.expect_err("eligible")), refused);
-            let err = reopen_claim(&pool, &seen).await.expect_err(refused);
+            let err = reopen_claim(&pool, &seen, &running()).await;
+            let err = err.expect_err(refused);
             assert!(matches!(err, StoreError::StepChanged), "{err:?}");
             assert_eq!(stored(&pool, &id).await, before, "{refused}");
         }
