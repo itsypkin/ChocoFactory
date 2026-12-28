@@ -853,6 +853,7 @@ roles:
             }
             let before = stored(&world.pool, &plan).await;
             let answer = world.ask(recovery, &plan, "w1").await;
+            assert!(answer.is_err(), "{recovery:?} went on despite: {error}");
             assert_eq!(refusal(answer).await, (409, error.to_string()));
             assert_eq!(stored(&world.pool, &plan).await, before, "{error}");
             assert_eq!(world.runs(), [], "{error}");
