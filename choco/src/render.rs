@@ -7,8 +7,11 @@ use chocofactory_core::models::{
     Event, EventType, PauseOutcome, Project, QueuedTurn, ResumeOutcome, RetryOutcome, ReviewRef,
     SendAction, SendOutcome, Task, TaskSummary,
 };
+use chocofactory_core::plans::{
+    PlanAck, PlanAction, PlanContact, PlanDetail, PlanStep, PlanSummary,
+};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client::EventsPage;
@@ -131,6 +134,154 @@ pub fn init_workflows(result: &crate::client::InitWorkflowsResult) -> String {
          git add .chocofactory/ && git commit",
     );
     out
+}
+
+/// Text stored with a plan, made safe to print: a control character other
+/// than a newline becomes a space, and every further line is indented by
+/// `indent` spaces, so that none of it can pass for a field or a row.
+fn stored_text(text: &str, indent: usize) -> String {
+    let printable = |c: char| if c != '\n' && c.is_control() { ' ' } else { c };
+    let text: String = text.chars().map(printable).collect();
+    text.replace('\n', &format!("\n{:indent$}", ""))
+}
+
+/// The name a state has on the wire, such as `running`.
+fn wire_name(state: &impl Serialize) -> String {
+    let value = serde_json::to_value(state).expect("a state is serializable");
+    value_text(&value)
+}
+
+fn yes_no(flag: bool) -> String {
+    if flag { "yes" } else { "no" }.to_string()
+}
+
+/// `label  value` lines behind `margin` spaces, leaving out absent values.
+/// Further lines of a value start in the value column.
+fn plan_fields(margin: usize, pairs: Vec<(&str, Option<String>)>) -> Vec<String> {
+    // The width of `launch error`, the longest label.
+    const LABEL: usize = 12;
+    let lines = pairs.into_iter().filter_map(|(label, value)| {
+        let value = stored_text(&value?, margin + LABEL + 2);
+        Some(format!("{:margin$}{label:<LABEL$}  {value}", ""))
+    });
+    lines.collect()
+}
+
+pub fn plan_started(plan: &PlanDetail) -> String {
+    let id = &plan.summary.id;
+    format!(
+        "plan {id} stored; this command does not launch its planner. Read it with: choco plan \
+         status {id}"
+    )
+}
+
+pub fn plans(list: &[PlanSummary]) -> String {
+    if list.is_empty() {
+        return "No plans.".to_string();
+    }
+    let rows: Vec<Vec<String>> = list
+        .iter()
+        .map(|plan| {
+            vec![
+                plan.id.clone(),
+                wire_name(&plan.state),
+                yes_no(plan.paused),
+                plan.blocked_workers.to_string(),
+                stored_text(&plan.title, 4),
+            ]
+        })
+        .collect();
+    table(&["ID", "STATE", "PAUSED", "BLOCKED", "TITLE"], &rows)
+}
+
+pub fn plan(plan: &PlanDetail) -> String {
+    let summary = &plan.summary;
+    let mut lines = plan_fields(
+        0,
+        vec![
+            ("plan", Some(summary.id.clone())),
+            ("title", Some(summary.title.clone())),
+            ("state", Some(wire_name(&summary.state))),
+            ("paused", Some(yes_no(summary.paused))),
+            ("revision", Some(summary.revision.to_string())),
+            ("project", Some(summary.project_id.clone())),
+            ("space", Some(plan.space_id.clone())),
+            ("folder", Some(plan.cwd.clone())),
+            ("created", Some(timestamp(&summary.created_at))),
+            ("ticket", plan.ticket.clone()),
+            ("request", Some(plan.prompt.clone())),
+        ],
+    );
+    let contact = |name: &str, contact: &PlanContact| {
+        let mut lines = vec![String::new(), name.to_string()];
+        lines.extend(plan_fields(
+            2,
+            vec![
+                ("role", Some(contact.role.clone())),
+                ("cli", Some(contact.cli.clone())),
+                ("state", Some(wire_name(&contact.state))),
+                ("session", contact.session.clone()),
+                ("saved tab", contact.terminal.clone()),
+                ("reason", contact.reason.clone()),
+                ("launch error", contact.launch_error.clone()),
+            ],
+        ));
+        lines
+    };
+    lines.extend(contact("planner", &plan.planner));
+    if let Some(follower) = &plan.follower {
+        lines.extend(contact("follower", follower));
+    }
+    for step in &plan.steps {
+        lines.extend(plan_step(step));
+    }
+    lines.push(String::new());
+    lines.push("A saved tab address does not show that an agent is running there.".to_string());
+    lines.join("\n")
+}
+
+fn plan_step(step: &PlanStep) -> Vec<String> {
+    let spec = &step.spec;
+    let needs = (!spec.needs.is_empty()).then(|| spec.needs.join(", "));
+    let mut lines = vec![String::new(), format!("step {}", stored_text(&spec.id, 4))];
+    lines.extend(plan_fields(
+        2,
+        vec![
+            ("state", Some(wire_name(&step.state))),
+            (
+                "readiness",
+                step.readiness.as_ref().map(|held| held.to_string()),
+            ),
+            ("role", Some(spec.role.clone())),
+            ("cli", spec.cli.clone()),
+            ("needs", needs),
+            ("delay", spec.delay.clone()),
+            ("brief", Some(spec.brief.clone())),
+            ("session", step.session.clone()),
+            ("saved tab", step.terminal.clone()),
+            ("result", step.result.clone()),
+            ("reason", step.reason.clone()),
+            ("launch error", step.launch_error.clone()),
+            ("finished", step.finished_at.as_ref().map(timestamp)),
+        ],
+    ));
+    lines
+}
+
+/// What a report or a flag change committed; not the plan's state since.
+pub fn plan_ack(ack: &PlanAck) -> String {
+    let recorded = match ack.recorded {
+        PlanAction::Done => "recorded as done",
+        PlanAction::Blocked => "recorded as blocked",
+        PlanAction::Paused => "paused",
+        PlanAction::Resumed => "resumed",
+        PlanAction::Cancelled => "cancelled",
+    };
+    let step = ack.step_id.as_deref();
+    let step = step
+        .map(|step| format!(", step {step}"))
+        .unwrap_or_default();
+    format!("plan {}{step}: {recorded}", ack.plan_id)
 }
 
 pub fn task(t: &Task) -> String {
@@ -1905,6 +2056,52 @@ pub fn server_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_status_shows_the_plan() {
+        let detail: PlanDetail = serde_json::from_value(serde_json::json!({
+            "id": "plan-1", "project_id": "proj-1", "title": "Ship it", "state": "active",
+            "paused": false, "blocked_workers": 0, "revision": 7,
+            "created_at": "2026-01-02T03:04:05Z", "prompt": "Build", "ticket": null,
+            "space_id": "space-1", "cwd": "/Users/me/repo",
+            "planner": {"id": "@planner", "role": "lead", "cli": "claude", "state": "running",
+                "session": "sess-p", "terminal": "t1", "reason": null, "launch_error": null},
+            "follower": {"id": "@follower", "role": "watch", "cli": "omp", "state": "starting",
+                "session": "sess-f", "terminal": "t2", "reason": null, "launch_error": null},
+            "steps": [
+                {"spec": {"id": "a", "role": "writer", "cli": null, "brief": "Write",
+                        "needs": [], "delay": null},
+                    "state": "done", "session": null, "terminal": null,
+                    "result": "first\u{1b}[31m\nstate         pending", "reason": null,
+                    "launch_error": null, "finished_at": "2026-01-03T03:04:05Z",
+                    "readiness": null},
+                {"spec": {"id": "c", "role": "writer", "cli": null, "brief": "Check",
+                        "needs": [], "delay": null},
+                    "state": "running", "session": "sess-c", "terminal": "t3",
+                    "result": null, "reason": null, "launch_error": null, "finished_at": null,
+                    "readiness": null},
+                {"spec": {"id": "b", "role": "writer", "cli": null, "brief": "Review",
+                        "needs": ["c"], "delay": null},
+                    "state": "pending", "session": null, "terminal": null, "result": null,
+                    "reason": null, "launch_error": null, "finished_at": null,
+                    "readiness": {"kind": "needs", "ids": ["c"]}}
+            ]
+        }))
+        .unwrap();
+        let shown = plan(&detail);
+        assert!(!shown.contains('\u{1b}'), "{shown}");
+        for part in [
+            "  result        first [31m\n                state         pending\n",
+            "\nrevision      7\n",
+            "\nfollower\n  role          watch\n  cli           omp\n  state         starting\n  \
+             session       sess-f\n  saved tab     t2\n",
+            "  readiness     waiting for steps: c\n",
+        ] {
+            assert!(shown.contains(part), "{part:?}: {shown}");
+        }
+        let warning = "A saved tab address does not show that an agent is running there.";
+        assert_eq!(shown.matches(warning).count(), 1, "{shown}");
+    }
 
     pub(super) fn sample_status_pub() -> chocofactory_core::models::ServerStatus {
         sample_status()

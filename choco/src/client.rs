@@ -2,7 +2,8 @@
 //! per endpoint; request bodies are built with `serde_json::json!()` rather
 //! than importing `chocofactoryd`'s own request structs — it's a bin-only
 //! crate, and depending on the daemon's internal API-layer types here would
-//! be backwards coupling.
+//! be backwards coupling. The plan endpoints' bodies are the shared types of
+//! `chocofactory_core::plans`.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +12,9 @@ use std::time::Duration;
 use chocofactory_core::models::{
     Event, PauseOutcome, Project, ResumeOutcome, RetryMode, RetryOutcome, SendAction, SendOutcome,
     Task,
+};
+use chocofactory_core::plans::{
+    CreatePlan, PlanAck, PlanDetail, PlanSummary, ReplacePending, ReportBlocked, ReportDone,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -102,6 +106,9 @@ pub enum ClientError {
     /// `task create --workflow <path>` named a file that couldn't be
     /// canonicalized or isn't a regular file. Carries the value and why.
     InvalidWorkflowPath(String),
+    /// `plan apply` could not get a step list from its `--file`, so nothing
+    /// was sent. Holds the full message.
+    StepList(String),
     /// `task status --live/--until` lost the daemon mid-watch and gave up
     /// after repeated connection failures. Holds the full message.
     LostContact(String),
@@ -158,8 +165,18 @@ impl fmt::Display for ClientError {
             ClientError::InvalidConfig(msg) => write!(f, "{msg}"),
             ClientError::InvalidRepoPath(msg) => write!(f, "{msg}"),
             ClientError::InvalidWorkflowPath(msg) => write!(f, "{msg}"),
+            ClientError::StepList(msg) => write!(f, "{msg}"),
         }
     }
+}
+
+/// `id` as one segment of a URL path: a `/`, `?` or `#` in it is escaped.
+fn segment(id: &str) -> String {
+    let mut url = reqwest::Url::parse("http://host").expect("a valid URL");
+    url.path_segments_mut()
+        .expect("an http URL has a path")
+        .push(id);
+    url.path().trim_start_matches('/').to_string()
 }
 
 /// What `--workflow` resolved to: a name for the daemon to resolve, or an
@@ -479,6 +496,82 @@ impl Client {
         resp.json()
             .await
             .map_err(|err| ClientError::Decode(err.to_string()))
+    }
+
+    /// Sends a plan request and reads its JSON answer. No timeout is set: the
+    /// answer to a report that newly blocks a step waits for the daemon's
+    /// attempt to run the attention command.
+    async fn answer<T: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, ClientError> {
+        let resp = self.send(request).await?;
+        let resp = self.check_status(resp).await?;
+        self.decode(resp).await
+    }
+
+    /// The URL of one plan, with `rest` after it.
+    fn plan_url(&self, id: &str, rest: &str) -> String {
+        format!("{}/plans/{}{rest}", self.base_url, segment(id))
+    }
+
+    pub async fn start_plan(&self, input: &CreatePlan) -> Result<PlanDetail, ClientError> {
+        let url = format!("{}/plans", self.base_url);
+        self.answer(self.http.post(url).json(input)).await
+    }
+
+    pub async fn list_plans(&self, project_id: &str) -> Result<Vec<PlanSummary>, ClientError> {
+        let url = format!("{}/plans", self.base_url);
+        let request = self.http.get(url).query(&[("project_id", project_id)]);
+        self.answer(request).await
+    }
+
+    pub async fn plan(&self, id: &str) -> Result<PlanDetail, ClientError> {
+        self.answer(self.http.get(self.plan_url(id, ""))).await
+    }
+
+    pub async fn replace_pending(
+        &self,
+        id: &str,
+        input: &ReplacePending,
+    ) -> Result<PlanDetail, ClientError> {
+        let url = self.plan_url(id, "/pending");
+        self.answer(self.http.put(url).json(input)).await
+    }
+
+    pub async fn report_done(
+        &self,
+        id: &str,
+        step: &str,
+        input: &ReportDone,
+    ) -> Result<PlanAck, ClientError> {
+        let url = self.plan_url(id, &format!("/steps/{}/done", segment(step)));
+        self.answer(self.http.post(url).json(input)).await
+    }
+
+    pub async fn report_blocked(
+        &self,
+        id: &str,
+        step: &str,
+        input: &ReportBlocked,
+    ) -> Result<PlanAck, ClientError> {
+        let url = self.plan_url(id, &format!("/steps/{}/block", segment(step)));
+        self.answer(self.http.post(url).json(input)).await
+    }
+
+    pub async fn pause_plan(&self, id: &str) -> Result<PlanAck, ClientError> {
+        self.answer(self.http.post(self.plan_url(id, "/pause")))
+            .await
+    }
+
+    pub async fn resume_plan(&self, id: &str) -> Result<PlanAck, ClientError> {
+        self.answer(self.http.post(self.plan_url(id, "/resume")))
+            .await
+    }
+
+    pub async fn cancel_plan(&self, id: &str) -> Result<PlanAck, ClientError> {
+        self.answer(self.http.post(self.plan_url(id, "/cancel")))
+            .await
     }
 
     /// `repo_path` must already be an absolute, existing directory — the

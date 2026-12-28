@@ -183,8 +183,8 @@ roles:
   memory from a claude role's. omp roles share one memory per choco project,
   kept by choco in `~/.config/chocofactory/omp/memory/<project-id>/` (the id
   is in `choco project list`). It stays until you delete that folder by hand:
-  deleting the project removes it, but a project with any task can't be
-  deleted and tasks are never deleted. The agent gets
+  deleting the project removes it, but a project with any task or plan can't
+  be deleted and neither is ever deleted. The agent gets
   omp's `recall` and `retain` tools only; no embeddings are downloaded and
   the memory makes no model calls of its own. If omp can't open the
   store at startup, the turn fails naming the role and the store path. That

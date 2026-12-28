@@ -85,6 +85,9 @@ choco server status                # version, pid, port, uptime, open tasks, in-
   queued, in order, across the restart. When any turn is queued, these
   commands add a line below their output: `N queued turns will wait and start
   in order after the restart.`
+- **Stop and plans:** Plan launches and plan agents are not counted as
+  in-flight work: `stop`, `restart` and `update` do not refuse for them, and
+  terminal tabs are left open.
 
 **One daemon per config directory.** It holds a lock on
 `~/.config/chocofactory/chocofactoryd.lock` for as long as it runs and writes
@@ -534,6 +537,36 @@ stage it stopped in stay readable, which is the point of cancelling rather
 than deleting. It can't be undone — a cancelled task accepts no further
 messages, and cancelling one twice (or cancelling a task that already
 finished) is a `409`.
+
+## Plans
+
+A plan is an ordered list of steps, each done by an agent in its own terminal
+tab. The daemon opens the tabs on its own schedule. A project's plan roles live
+in `.chocofactory/plans/config.yaml`, under the project's repo directory.
+
+```
+choco plan start --project P --space S --title T --prompt TEXT [--ticket LINK] [--role R] [--cli C]
+choco plan list --project P
+choco plan status ID
+choco plan apply ID --revision N --file PATH
+choco plan done ID STEP --session UUID --result TEXT
+choco plan block ID STEP --session UUID --reason TEXT
+choco plan pause ID
+choco plan resume ID
+choco plan cancel ID
+```
+
+`ID` is a plan's full ID. `apply` takes the whole list of not-yet-started
+steps, a YAML list in `--file` (`-` reads standard input), and the revision
+from `status`. Empty input is refused and `[]` removes every pending step, and
+is refused if no started step would remain. The agents of a plan report with
+`done` and `block`. The reply to a report that newly blocks a step waits for
+one attempt to run the `on_attention` command, if one is configured, and an
+attempt that fails or is cut short is not repeated. `pause` stops further steps
+from starting, and `cancel` leaves terminal tabs and tasks as they are.
+
+Recovering a lost agent is not available yet: there is no `plan reopen` or
+`plan retry` in this version, although the follower's instructions name them.
 
 ## Stuck tasks
 

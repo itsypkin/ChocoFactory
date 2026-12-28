@@ -553,9 +553,9 @@ runs on either, but the two never share:
 - **Where and how long.** omp: `~/.config/chocofactory/omp/memory/<project-id>/`
   (the id is shown by `choco project list`), kept until you delete
   the folder by hand. Choco removes it when its project is deleted, but
-  `DELETE /projects/{id}` refuses a project that has any task and tasks are
-  never deleted, so in practice it stays. Delete the folder while no omp turn
-  of the project runs.
+  `DELETE /projects/{id}` refuses a project that has any task or plan, and
+  neither is ever deleted, so in practice it stays. Delete the folder while no
+  omp turn of the project runs.
 - **Scope.** Claude: per repo. omp: per choco project, so two projects on one
   repo don't share.
 - **Failure.** If omp can't open the store at startup, the turn fails naming

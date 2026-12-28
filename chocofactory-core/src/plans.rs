@@ -1,6 +1,8 @@
 //! The wire shapes of a plan: ordered steps for independent agents, each of
 //! which may wait for other steps and then for a delay.
 
+use std::fmt;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -81,6 +83,28 @@ pub struct ReportDone {
 pub struct ReportBlocked {
     pub session: String,
     pub reason: String,
+}
+
+/// What a report or a change of a plan's flags recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanAction {
+    Done,
+    Blocked,
+    Paused,
+    Resumed,
+    Cancelled,
+}
+
+/// The answer to a report or a change of a plan's flags: the action that was
+/// committed. It says nothing about the plan's state since.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanAck {
+    pub plan_id: String,
+    /// The step reported on; absent for a change of the plan's flags.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    pub recorded: PlanAction,
 }
 
 /// A request to recover one agent of a plan.
@@ -173,6 +197,27 @@ pub enum StepReadiness {
     },
     /// The needed steps are done, but there is no instant for the delay to end.
     UnusableDueTime,
+}
+
+/// The wording of a readiness, for people.
+impl fmt::Display for StepReadiness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StepReadiness::Ready => f.write_str("ready"),
+            StepReadiness::Cancelled => f.write_str("the plan is cancelled"),
+            StepReadiness::Paused => f.write_str("the plan is paused"),
+            StepReadiness::Contact { id } => {
+                write!(f, "waiting for the first successful launch of {id}")
+            }
+            StepReadiness::Needs { ids } => write!(f, "waiting for steps: {}", ids.join(", ")),
+            StepReadiness::Delay { due_at } => {
+                write!(f, "the step is delayed until {}", due_at.to_rfc3339())
+            }
+            StepReadiness::UnusableDueTime => {
+                f.write_str("the step's due time could not be determined")
+            }
+        }
+    }
 }
 
 #[cfg(test)]

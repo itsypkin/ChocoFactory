@@ -1,10 +1,11 @@
 //! chocofactoryd's HTTP/WS API layer (P1-9, design §6.1, §6.2): project
-//! CRUD, task create/list/status, send-message, and a live events
-//! WebSocket. No auth — bound to `127.0.0.1` only by whoever calls
+//! CRUD, task create/list/status, send-message, a live events WebSocket,
+//! and plans (store, read, edit, report on, pause and cancel). No auth — bound to `127.0.0.1` only by whoever calls
 //! [`router`] (Q15).
 
 mod error;
 mod events;
+mod plans;
 mod projects;
 mod server;
 pub(crate) mod tasks;
@@ -16,7 +17,7 @@ use axum::Router;
 use axum::http::HeaderValue;
 use axum::middleware;
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use sqlx::SqlitePool;
 use tokio::sync::Notify;
 
@@ -58,6 +59,14 @@ pub fn router(state: AppState) -> Router {
         .route("/tasks/{id}/context", get(tasks::context))
         .route("/tasks/{id}/events", get(events::list))
         .route("/tasks/{id}/events/live", get(ws::task_events))
+        .route("/plans", post(plans::create).get(plans::list))
+        .route("/plans/{id}", get(plans::get))
+        .route("/plans/{id}/pending", put(plans::replace_pending))
+        .route("/plans/{id}/steps/{step}/done", post(plans::done))
+        .route("/plans/{id}/steps/{step}/block", post(plans::block))
+        .route("/plans/{id}/pause", post(plans::pause))
+        .route("/plans/{id}/resume", post(plans::resume))
+        .route("/plans/{id}/cancel", post(plans::cancel))
         .route("/server", get(server::get))
         .with_state(state)
         // Every response, 404s and error bodies included, names the daemon's

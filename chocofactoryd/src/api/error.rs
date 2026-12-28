@@ -8,11 +8,13 @@ use axum::response::{IntoResponse, Response};
 use chocofactory_core::models::SendOutcome;
 use serde_json::json;
 
+use crate::db::plans::StoreError;
 use crate::engine::{
     CancelTaskError, CreateTaskError, EngineError, InitWorkflowsError, LoadTaskWorkflowError,
     PauseTaskError, ResolveError, ResumeTaskError, RetryTaskError, SendMessageError,
     SendMessageOrResumeError,
 };
+use crate::plans::launcher::SpaceError;
 use crate::session::SessionError;
 use crate::workflow_def::WorkflowDefError;
 use crate::worktree::{BaseError, WorktreeError};
@@ -64,6 +66,36 @@ impl IntoResponse for ApiError {
 impl From<sqlx::Error> for ApiError {
     fn from(err: sqlx::Error) -> Self {
         ApiError::Internal(err.to_string())
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(err: StoreError) -> Self {
+        let message = err.to_string();
+        match err {
+            StoreError::MissingPlan | StoreError::MissingStep => ApiError::NotFound(message),
+            StoreError::BlankReport | StoreError::Config(_) | StoreError::InvalidGraph(_) => {
+                ApiError::BadRequest(message)
+            }
+            StoreError::StaleRevision
+            | StoreError::FinishedPlan
+            | StoreError::CancelledPlan
+            | StoreError::ReportNotAccepted
+            | StoreError::NotPending
+            | StoreError::NotReady(_) => ApiError::Conflict(message),
+            StoreError::Database(_) => ApiError::Internal(message),
+        }
+    }
+}
+
+impl From<SpaceError> for ApiError {
+    fn from(err: SpaceError) -> Self {
+        match err {
+            SpaceError::Unknown(message)
+            | SpaceError::Ambiguous(message)
+            | SpaceError::Remote(message) => ApiError::BadRequest(message),
+            SpaceError::Query(message) => ApiError::BadGateway(message),
+        }
     }
 }
 

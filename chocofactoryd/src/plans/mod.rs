@@ -29,6 +29,15 @@ use crate::shell::run_command;
 
 const ATTENTION_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How many characters of a failed attention command's stderr are logged.
+const LOGGED_STDERR: usize = 400;
+
+/// The last `max` characters of `text`, or all of it if it has no more.
+fn tail(text: &str, max: usize) -> &str {
+    let start = text.char_indices().rev().take(max).last();
+    start.map_or("", |(at, _)| &text[at..])
+}
+
 pub(crate) async fn notify_attention(
     pool: &SqlitePool,
     plan_id: &str,
@@ -56,6 +65,7 @@ pub(crate) async fn notify_attention(
             step_id,
             exit_code = ?outcome.exit_code,
             timed_out = outcome.timed_out,
+            stderr = ?tail(&outcome.stderr, LOGGED_STDERR),
             "plan attention command failed"
         ),
         Err(error) => {
@@ -126,7 +136,8 @@ impl fmt::Display for PlanError {
             PlanError::Empty => f.write_str("the plan has no steps"),
             PlanError::InvalidId { id } => write!(
                 f,
-                "step id {id:?} is not valid: use only ASCII letters, digits, \"_\" and \"-\""
+                "step id {id:?} is not valid: use only ASCII letters, digits, \"_\" and \"-\", and do \
+                 not start with \"-\""
             ),
             PlanError::RetainedId { id } => write!(
                 f,
@@ -191,7 +202,8 @@ pub fn validate_pending(
     for (i, step) in steps.iter().enumerate().skip(retained.len()) {
         let id = || step.id.clone();
         let id_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-        if step.id.is_empty() || !step.id.chars().all(id_char) {
+        // A leading hyphen would read as a flag on a command line.
+        if step.id.is_empty() || step.id.starts_with('-') || !step.id.chars().all(id_char) {
             return Err(PlanError::InvalidId { id: id() });
         }
         let first = index[step.id.as_str()];
@@ -549,7 +561,7 @@ mod tests {
             ),
             (vec![step("r", &["ghost"])], vec![root()], cycle(&["r"])),
         ];
-        for id in ["", "a b", "é", "@planner", "@follower", "a\"b\n"] {
+        for id in ["", "-x", "a b", "é", "@planner", "@follower", "a\"b\n"] {
             let error = PlanError::InvalidId { id: id.into() };
             rows.push((vec![], with(step(id, &[])), error));
         }
@@ -684,7 +696,7 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            r#"step id "a\"b\n" is not valid: use only ASCII letters, digits, "_" and "-""#
+            r#"step id "a\"b\n" is not valid: use only ASCII letters, digits, "_" and "-", and do not start with "-""#
         );
         assert_eq!(
             cycle(&["r", "p"]).to_string(),

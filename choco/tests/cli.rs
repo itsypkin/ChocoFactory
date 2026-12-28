@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use chocofactory_test_support::{LOAD_ALLOWANCE, wait_until};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 struct TempHome(PathBuf);
@@ -101,6 +101,11 @@ const MAX_SPAWN_ATTEMPTS: u32 = 5;
 
 impl Daemon {
     async fn spawn(home: TempHome) -> Self {
+        Self::spawn_with(home, &[]).await
+    }
+
+    /// [`Daemon::spawn`] with more variables in the daemon's environment.
+    async fn spawn_with(home: TempHome, env: &[(&str, String)]) -> Self {
         let daemon_bin = workspace_binary("chocofactoryd");
         let mock_claude_bin = workspace_binary("mock-claude");
         assert!(
@@ -138,6 +143,7 @@ impl Daemon {
                 .env("CHOCOFACTORY_CLAUDE_BINARY", &mock_claude_bin)
                 .env("CHOCOFACTORY_PORT", port.to_string())
                 .env("RUST_LOG", "error")
+                .envs(env.iter().map(|(key, value)| (key, value)))
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
@@ -4989,4 +4995,346 @@ async fn task_prefix_interrupted_lookup() {
         .map(|t| t.status.to_string())
         .collect();
     assert_eq!(after, before);
+}
+
+// ---- Plans (#432) ----
+
+/// A daemon whose `hc` and `herdr-app` are recording fakes, and a registered
+/// project `demo` with a plan configuration and an attention hook.
+struct PlanRig {
+    daemon: Daemon,
+    project_id: String,
+    /// The project's directory, under the daemon's `HOME`.
+    repo: PathBuf,
+    /// The fake `hc`'s own directory, holding its records.
+    hc: PathBuf,
+    /// One line for each run of the attention hook.
+    alerts: PathBuf,
+}
+
+impl PlanRig {
+    async fn new() -> Self {
+        let home = TempHome::new();
+        let repo = home.0.join("my project");
+        let config = repo.join(".chocofactory/plans");
+        std::fs::create_dir_all(&config).unwrap();
+        let alerts = home.0.join("alerts.log");
+        let hook = home.0.join("attention");
+        chocofactory_test_support::write_executable(
+            &hook,
+            "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$2\" \"$3\" \"$4\" >> \"$1\"\n",
+        );
+        let agent = workspace_binary("mock-claude");
+        let role = |name: &str| {
+            format!(
+                "  {name}:\n    prompt_file: role.md\n    cli: claude\n    \
+                 commands: {{ claude: [{agent:?}] }}\n"
+            )
+        };
+        let yaml = format!(
+            "planner_role: lead\nfollower_role: watch\non_attention: [{hook:?}, {alerts:?}]\n\
+             roles:\n{}{}{}",
+            role("lead"),
+            role("watch"),
+            role("writer"),
+        );
+        std::fs::write(config.join("config.yaml"), yaml).unwrap();
+        std::fs::write(config.join("role.md"), "Do your part.\n").unwrap();
+
+        // A directory each, so that calls made at once keep their own records.
+        let fake = include_str!("../../chocofactoryd/tests/fixtures/fake_herdr.sh");
+        let (hc, app) = (home.0.join("hc-fake"), home.0.join("app-fake"));
+        for (dir, name) in [(&hc, "hc"), (&app, "herdr-app")] {
+            std::fs::create_dir_all(dir).unwrap();
+            chocofactory_test_support::write_executable(&dir.join(name), fake);
+        }
+        let spaces = r#"{"spaces":[{"id":"s1","name":"main","machine":null}]}"#;
+        std::fs::write(app.join("herdr-app.ls.reply"), spaces).unwrap();
+        for n in 1..10 {
+            let receipt = format!(r#"{{"state":"live","address":"t{n}"}}"#);
+            std::fs::write(hc.join(format!("hc.run.{n}.reply")), receipt).unwrap();
+            std::fs::write(hc.join(format!("hc.run.{n}.code")), "0").unwrap();
+        }
+        // A tab with no session label: can't tell, which changes nothing.
+        std::fs::write(hc.join("hc.get.reply"), r#"{"state":"live"}"#).unwrap();
+        std::fs::write(hc.join("hc.ls.reply"), r#"{"terminals":[]}"#).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let env = [
+            ("PATH", format!("{}:{}:{path}", hc.display(), app.display())),
+            (
+                "CHOCOFACTORY_CHOCO_BINARY",
+                env!("CARGO_BIN_EXE_choco").to_string(),
+            ),
+        ];
+        let daemon = Daemon::spawn_with(home, &env).await;
+        let create = [
+            "project",
+            "create",
+            "demo",
+            "--repo",
+            repo.to_str().unwrap(),
+        ];
+        let project = run_choco_json(&daemon.base_url, &create).await;
+        assert_eq!(project.code, Some(0), "stderr: {}", project.stderr);
+        let project_id = project.json()["id"].as_str().unwrap().to_string();
+        PlanRig {
+            daemon,
+            project_id,
+            repo,
+            hc,
+            alerts,
+        }
+    }
+
+    async fn choco(&self, args: &[&str]) -> ChocoOutput {
+        run_choco(&self.daemon.base_url, args).await
+    }
+
+    async fn json(&self, args: &[&str]) -> Value {
+        let out = run_choco_json(&self.daemon.base_url, args).await;
+        assert_eq!(out.code, Some(0), "{args:?}: {}", out.stderr);
+        out.json()
+    }
+
+    /// Runs `args`, which must fail saying exactly `error`.
+    async fn refused(&self, args: &[&str], error: &str) {
+        let out = self.choco(args).await;
+        assert_ne!(out.code, Some(0), "{args:?}: {}", out.stdout);
+        assert_eq!(out.stderr, format!("error: {error}\n"), "{args:?}");
+    }
+
+    /// Starts a plan and waits until its planner is recorded as running.
+    async fn start(&self, extra: &[&str]) -> String {
+        let mut args = vec!["plan", "start", "--project", "demo", "--space", "main"];
+        args.extend(["--title", "Ship it", "--prompt", "- build all of it"]);
+        args.extend_from_slice(extra);
+        let plan = self.json(&args).await;
+        let id = plan["id"].as_str().unwrap().to_string();
+        self.wait(&id, |plan| plan["planner"]["state"] == "running")
+            .await;
+        id
+    }
+
+    async fn status(&self, id: &str) -> Value {
+        self.json(&["plan", "status", id]).await
+    }
+
+    /// `plan apply` of the list in `file` against `revision`.
+    fn apply<'a>(id: &'a str, revision: &'a str, file: &'a str) -> [&'a str; 7] {
+        ["plan", "apply", id, "--revision", revision, "--file", file]
+    }
+
+    /// Polls the stored plan until `ready` accepts it.
+    async fn wait(&self, id: &str, ready: impl Fn(&Value) -> bool) -> Value {
+        wait_until("the plan to get there", || async {
+            let plan = self.status(id).await;
+            if ready(&plan) {
+                Ok(plan)
+            } else {
+                Err(plan.to_string())
+            }
+        })
+        .await
+    }
+
+    /// Each call of the fake `hc`, in order: its arguments.
+    fn calls(&self) -> Vec<Vec<String>> {
+        (1..)
+            .map_while(|n| std::fs::read_to_string(self.hc.join(format!("call.{n}"))).ok())
+            .map(|call| call.split_terminator('\0').map(str::to_string).collect())
+            .collect()
+    }
+
+    /// The command line holding `words` in the first prompt of `step`.
+    fn printed(&self, id: &str, step: &str, words: &str) -> String {
+        let first = format!("Choco plan {id}, step {step}\n");
+        let prompt = self
+            .calls()
+            .into_iter()
+            .filter_map(|mut call| call.pop())
+            .find(|prompt| prompt.starts_with(&first))
+            .unwrap_or_else(|| panic!("no prompt for step {step}"));
+        let line = prompt.lines().find(|line| line.contains(words));
+        let line = line.unwrap_or_else(|| panic!("no {words:?} line: {prompt}"));
+        line.trim_start().to_string()
+    }
+
+    /// Runs a printed line as an agent would, through `/bin/sh`.
+    async fn shell(&self, line: &str, stdin: &str) -> ChocoOutput {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", line])
+            .current_dir(&self.repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(stdin.as_bytes()).await.unwrap();
+        drop(input);
+        let output = tokio::time::timeout(LOAD_ALLOWANCE, child.wait_with_output())
+            .await
+            .unwrap_or_else(|_| panic!("still running: {line}"))
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(0), "{line}: {stderr}");
+        ChocoOutput {
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr,
+            code: output.status.code(),
+        }
+    }
+
+    /// Writes `yaml` for `plan apply --file` and returns the path.
+    fn list_file(&self, yaml: &str) -> String {
+        let path = self.repo.join("steps.yaml");
+        std::fs::write(&path, yaml).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+}
+
+const ONE_STEP: &str = "- id: a\n  role: writer\n  brief: Do a\n";
+
+#[tokio::test]
+async fn plan_agents_commands_work_as_printed() {
+    let rig = PlanRig::new().await;
+    let id = rig.start(&[]).await;
+    let line = rig.printed(&id, "@planner", &format!("plan status '{id}'"));
+    let shown = rig.shell(&line, "").await;
+    let header = format!("plan          {id}\n");
+    assert!(shown.stdout.starts_with(&header), "{}", shown.stdout);
+    let line = rig.printed(&id, "@planner", "plan list --project");
+    let listed = rig.shell(&line, "").await;
+    assert!(listed.stdout.contains(&id), "{}", listed.stdout);
+    let revision = rig.status(&id).await["revision"].to_string();
+    let line = rig.printed(&id, "@planner", "plan apply");
+    let asked = "--revision N --file PATH";
+    assert!(line.contains(asked), "{line}");
+    let line = line.replace(asked, &format!("--revision {revision} --file -"));
+    let steps = format!("{ONE_STEP}- id: b\n  role: writer\n  brief: Do b\n  needs: [a]\n");
+    rig.shell(&line, &steps).await;
+
+    let plan = rig
+        .wait(&id, |plan| plan["steps"][0]["state"] == "running")
+        .await;
+    assert_eq!(plan["planner"]["role"], "lead");
+    assert_eq!(plan["follower"]["role"], "watch");
+    let planner = plan["planner"]["session"].as_str().unwrap();
+    assert_ne!(plan["steps"][0]["session"], planner);
+    let mut wrong = vec!["plan", "done", &id, "a", "--session", planner];
+    wrong.extend(["--result", "x"]);
+    rig.refused(&wrong, "the step cannot accept a report for this session")
+        .await;
+    assert_eq!(rig.status(&id).await, plan);
+
+    let result = "- it \"worked\" in $HOME";
+    let line = rig.printed(&id, "a", "plan done");
+    let line = format!("{}'{result}'", line.strip_suffix("TEXT").unwrap());
+    let done = rig.shell(&line, "").await;
+    assert_eq!(
+        done.stdout,
+        format!("plan {id}, step a: recorded as done\n")
+    );
+
+    rig.wait(&id, |plan| plan["steps"][1]["state"] == "running")
+        .await;
+    let line = rig.printed(&id, "b", "plan block");
+    let line = line.strip_suffix("TEXT").unwrap();
+    let alert = format!("{id}|b|- no access to $HOME\n");
+    for reason in ["- no access to $HOME", "still \"none\""] {
+        let blocked = rig.shell(&format!("{line}'{reason}'"), "").await;
+        let said = format!("plan {id}, step b: recorded as blocked\n");
+        assert_eq!(blocked.stdout, said);
+        assert_eq!(std::fs::read_to_string(&rig.alerts).unwrap(), alert);
+    }
+
+    let plan = rig.status(&id).await;
+    assert_eq!(plan["steps"][0]["state"], "done");
+    assert_eq!(plan["steps"][0]["result"], result);
+    assert_eq!(plan["steps"][1]["state"], "blocked");
+    assert_eq!(plan["steps"][1]["reason"], "still \"none\"");
+}
+
+#[tokio::test]
+async fn plan_refusals_change_nothing() {
+    let rig = PlanRig::new().await;
+    let list = ["plan", "list", "--project", "demo"];
+    assert_eq!(rig.choco(&list).await.stdout, "No plans.\n");
+    let before = rig.json(&list).await;
+    for (title, prompt, blank) in [(" \t", "Build it", "title"), ("Ship it", " \n", "prompt")] {
+        let mut start = vec!["plan", "start", "--project", "demo", "--space", "main"];
+        start.extend(["--title", title, "--prompt", prompt]);
+        rig.refused(&start, &format!("{blank} must not be blank"))
+            .await;
+        assert_eq!(rig.json(&list).await, before);
+    }
+    let mut start = vec!["plan", "start", "--project", "demo", "--space", "main"];
+    start.extend(["--title", "Ship it", "--prompt", "Build it"]);
+    let said = rig.choco(&start).await.stdout;
+    let id = said.split_whitespace().nth(1).unwrap().to_string();
+    assert_eq!(
+        said,
+        format!(
+            "plan {id} stored; this command does not launch its planner. Read it with: choco plan \
+             status {id}\n"
+        )
+    );
+    rig.wait(&id, |plan| plan["planner"]["state"] == "running")
+        .await;
+    let plan = rig.status(&id).await;
+    let earlier = (plan["revision"].as_i64().unwrap() - 1).to_string();
+    let file = rig.list_file(ONE_STEP);
+    rig.refused(
+        &PlanRig::apply(&id, &earlier, &file),
+        "plan changed; read status and apply again",
+    )
+    .await;
+    assert_eq!(rig.status(&id).await, plan);
+}
+
+#[tokio::test]
+async fn plan_pause_resume_cancel() {
+    let rig = PlanRig::new().await;
+    let extra = ["--role", "writer", "--cli", "claude", "--ticket", "T-1"];
+    let id = rig.start(&extra).await;
+    let started = rig.status(&id).await;
+    assert_eq!(started["planner"]["role"], "writer");
+    assert_eq!(started["ticket"], "T-1");
+    assert_eq!(started["project_id"], rig.project_id);
+    let ack = |recorded: &str| serde_json::json!({"plan_id": id, "recorded": recorded});
+
+    // With no steps yet a plan is `planning`, paused or not.
+    for (verb, recorded, paused) in [("pause", "paused", true), ("resume", "resumed", false)] {
+        assert_eq!(rig.json(&["plan", verb, &id]).await, ack(recorded));
+        let plan = rig.status(&id).await;
+        assert_eq!(plan["paused"], paused, "{verb}");
+        assert_eq!(plan["state"], "planning", "{verb}");
+    }
+    // Paused again, so that the step added next is not started.
+    rig.json(&["plan", "pause", &id]).await;
+    let revision = rig.status(&id).await["revision"].to_string();
+    let file = rig.list_file(ONE_STEP);
+    let edited = rig.json(&PlanRig::apply(&id, &revision, &file)).await;
+    assert_eq!(edited["state"], "paused");
+
+    assert_eq!(rig.json(&["plan", "cancel", &id]).await, ack("cancelled"));
+    let cancelled = rig.status(&id).await;
+    assert_eq!(cancelled["state"], "cancelled");
+    for kept in ["session", "terminal"] {
+        assert!(cancelled["planner"][kept].is_string(), "{cancelled}");
+        assert_eq!(cancelled["planner"][kept], started["planner"][kept]);
+    }
+    let revision = cancelled["revision"].to_string();
+    rig.refused(
+        &PlanRig::apply(&id, &revision, &file),
+        "the plan is cancelled",
+    )
+    .await;
+    assert_eq!(rig.status(&id).await, cancelled);
+
+    let verbs: Vec<String> = rig.calls().into_iter().map(|c| c[1].clone()).collect();
+    assert!(verbs.iter().any(|verb| verb == "run"), "{verbs:?}");
+    let known = |verb: &String| ["run", "get", "ls"].contains(&verb.as_str());
+    assert!(verbs.iter().all(known), "{verbs:?}");
 }
