@@ -1,6 +1,6 @@
 //! chocofactoryd's HTTP/WS API layer (P1-9, design §6.1, §6.2): project
 //! CRUD, task create/list/status, send-message, a live events WebSocket,
-//! and plans (store, read, edit, report on, pause and cancel). No auth — bound to `127.0.0.1` only by whoever calls
+//! and plans (store, read, edit, report on, pause, cancel and recover). No auth — bound to `127.0.0.1` only by whoever calls
 //! [`router`] (Q15).
 
 mod error;
@@ -22,6 +22,7 @@ use sqlx::SqlitePool;
 use tokio::sync::Notify;
 
 use crate::engine::WorkflowEngine;
+use crate::plans::recover::Recoveries;
 
 pub use error::ApiError;
 pub use server::{ExeStamp, ServerInfo};
@@ -34,6 +35,8 @@ pub struct AppState {
     pub engine: Arc<WorkflowEngine>,
     pub events_notify: Arc<Notify>,
     pub server: Arc<ServerInfo>,
+    /// The way to the plan loop, which recovers lost agents.
+    pub recoveries: Recoveries,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -67,6 +70,8 @@ pub fn router(state: AppState) -> Router {
         .route("/plans/{id}/pause", post(plans::pause))
         .route("/plans/{id}/resume", post(plans::resume))
         .route("/plans/{id}/cancel", post(plans::cancel))
+        .route("/plans/{id}/reopen", post(plans::reopen))
+        .route("/plans/{id}/retry", post(plans::retry))
         .route("/server", get(server::get))
         .with_state(state)
         // Every response, 404s and error bodies included, names the daemon's
@@ -303,6 +308,9 @@ stages:
                     exe: ExeStamp::capture().ok(),
                     choco_binary: choco_binary.to_string(),
                 }),
+                // No plan loop runs here, so a recovery answers as when
+                // stopping.
+                recoveries: crate::plans::recover::channel(tokio::sync::watch::channel(None).1).0,
             };
             let handler_state = state.clone();
             tokio::spawn(async move {

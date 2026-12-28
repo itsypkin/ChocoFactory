@@ -19,8 +19,8 @@ use chocofactory_core::models::{
     PauseOutcome, Project, ResumeOutcome, RetryMode, RetryOutcome, SendOutcome, Task,
 };
 use chocofactory_core::plans::{
-    CreatePlan, PlanAck, PlanDetail, PlanSummary, ReplacePending, ReportBlocked, ReportDone,
-    StepSpec,
+    CreatePlan, PlanAck, PlanDetail, PlanSummary, RecoverStep, ReplacePending, ReportBlocked,
+    ReportDone, StepSpec,
 };
 use clap::Parser;
 use cli::{Cli, Command, PlanCmd, ProjectCmd, RoleOverrideArgs, TaskCmd};
@@ -316,7 +316,7 @@ enum Output {
     /// `plan status` and `plan apply`.
     Plan(PlanDetail),
     Plans(Vec<PlanSummary>),
-    /// A plan report or flag change.
+    /// A plan report, flag change or recovery.
     PlanAck(PlanAck),
 }
 
@@ -595,6 +595,14 @@ async fn run_plan(client: &Client, command: PlanCmd) -> Result<Output, ClientErr
         PlanCmd::Pause { id } => Output::PlanAck(client.pause_plan(&id).await?),
         PlanCmd::Resume { id } => Output::PlanAck(client.resume_plan(&id).await?),
         PlanCmd::Cancel { id } => Output::PlanAck(client.cancel_plan(&id).await?),
+        PlanCmd::Reopen { id, target } => {
+            let input = RecoverStep { target };
+            Output::PlanAck(client.reopen_step(&id, &input).await?)
+        }
+        PlanCmd::Retry { id, target } => {
+            let input = RecoverStep { target };
+            Output::PlanAck(client.retry_step(&id, &input).await?)
+        }
     })
 }
 

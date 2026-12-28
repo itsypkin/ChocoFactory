@@ -259,12 +259,24 @@ pub enum PlanCmd {
         #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         reason: String,
     },
-    /// Stop choco from starting further steps
+    /// Stop choco from launching further steps on its own. `reopen` and `retry` still work
     Pause { id: String },
     /// Let choco start steps again
     Resume { id: String },
     /// Cancel a plan. Its terminal tabs and any tasks it created are left as they are
     Cancel { id: String },
+    /// Open a new tab on a lost agent's saved conversation
+    Reopen {
+        id: String,
+        /// A step ID, `@planner` or `@follower`.
+        target: String,
+    },
+    /// Start a fresh agent for a blocked step
+    Retry {
+        id: String,
+        /// A step ID, `@planner` or `@follower`.
+        target: String,
+    },
 }
 
 #[derive(Args)]

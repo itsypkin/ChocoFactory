@@ -6,14 +6,14 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chocofactory_core::plans::{
-    CreatePlan, PlanAck, PlanAction, PlanDetail, PlanSummary, ReplacePending, ReportBlocked,
-    ReportDone,
+    CreatePlan, PlanAck, PlanAction, PlanDetail, PlanSummary, RecoverStep, ReplacePending,
+    ReportBlocked, ReportDone,
 };
 use chrono::Utc;
 use serde::Deserialize;
 
 use super::{ApiError, AppState};
-use crate::db::plans::{self, ControlAssignment, StoreError};
+use crate::db::plans::{self, ControlAssignment, Recovery, StoreError};
 use crate::db::projects;
 use crate::plans::launcher::Launcher;
 use crate::plans::{config, notify_attention};
@@ -96,7 +96,45 @@ fn ack(plan_id: String, step_id: Option<String>, recorded: PlanAction) -> Json<P
         plan_id,
         step_id,
         recorded,
+        terminal: None,
     })
+}
+
+/// Resumes a lost agent's saved conversation in a new tab. Like [`retry`], it
+/// is carried out by the plan loop, and the reply waits for the launch to be
+/// recorded.
+pub async fn reopen(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RecoverStep>,
+) -> Result<Json<PlanAck>, ApiError> {
+    recover(state, id, body, Recovery::Reopen, PlanAction::Reopened).await
+}
+
+/// Starts a new agent for a blocked step.
+pub async fn retry(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RecoverStep>,
+) -> Result<Json<PlanAck>, ApiError> {
+    recover(state, id, body, Recovery::Retry, PlanAction::Retried).await
+}
+
+async fn recover(
+    state: AppState,
+    id: String,
+    body: RecoverStep,
+    recovery: Recovery,
+    recorded: PlanAction,
+) -> Result<Json<PlanAck>, ApiError> {
+    let recoveries = &state.recoveries;
+    let done = recoveries.submit(recovery, id.clone(), body.target).await?;
+    Ok(Json(PlanAck {
+        plan_id: id,
+        step_id: Some(done.step_id),
+        recorded,
+        terminal: Some(done.address),
+    }))
 }
 
 pub async fn done(

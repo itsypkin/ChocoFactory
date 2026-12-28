@@ -45,14 +45,31 @@ pub async fn launch(
         session,
         argv: &argv,
     };
-    let outcome = match launcher.open(&request).await {
+    let (plan, step, cli) = (&plan.summary.id, claim.step_id(), claim.role().cli);
+    open_and_record(pool, launcher, plan, step, cli, &request).await?;
+    Ok(())
+}
+
+/// Makes the one open attempt for a claimed step, whose harness is `cli`, and
+/// records what came of it. Returns that, and whether it is what blocked the
+/// step: a blocked outcome that didn't was beaten by a report.
+pub(crate) async fn open_and_record(
+    pool: &SqlitePool,
+    launcher: &Launcher,
+    plan_id: &str,
+    step_id: &str,
+    cli: &str,
+    request: &OpenRequest<'_>,
+) -> Result<(LaunchOutcome, bool), StoreError> {
+    let outcome = match launcher.open(request).await {
         Ok(address) => LaunchOutcome::Running { address },
         Err(error) => {
-            let lookup = launcher.find(session, claim.role().cli).await;
+            let lookup = launcher.find(request.session, cli).await;
             interpret(lookup, error.address.clone(), error.to_string())
         }
     };
-    record(pool, &plan.summary.id, claim.step_id(), session, &outcome).await
+    let blocked = record(pool, plan_id, step_id, request.session, &outcome).await?;
+    Ok((outcome, blocked))
 }
 
 async fn record(
@@ -61,12 +78,12 @@ async fn record(
     step_id: &str,
     session: &str,
     outcome: &LaunchOutcome,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     let blocked = plans::record_launch(pool, plan_id, step_id, session, outcome).await?;
     if blocked && let LaunchOutcome::Blocked { reason, .. } = outcome {
         notify_attention(pool, plan_id, step_id, reason).await;
     }
-    Ok(())
+    Ok(blocked)
 }
 
 /// Why [`reconcile`] stopped.

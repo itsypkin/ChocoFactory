@@ -14,7 +14,8 @@ use chocofactory_core::models::{
     Task,
 };
 use chocofactory_core::plans::{
-    CreatePlan, PlanAck, PlanDetail, PlanSummary, ReplacePending, ReportBlocked, ReportDone,
+    CreatePlan, PlanAck, PlanDetail, PlanSummary, RecoverStep, ReplacePending, ReportBlocked,
+    ReportDone,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -572,6 +573,16 @@ impl Client {
     pub async fn cancel_plan(&self, id: &str) -> Result<PlanAck, ClientError> {
         self.answer(self.http.post(self.plan_url(id, "/cancel")))
             .await
+    }
+
+    pub async fn reopen_step(&self, id: &str, input: &RecoverStep) -> Result<PlanAck, ClientError> {
+        let url = self.plan_url(id, "/reopen");
+        self.answer(self.http.post(url).json(input)).await
+    }
+
+    pub async fn retry_step(&self, id: &str, input: &RecoverStep) -> Result<PlanAck, ClientError> {
+        let url = self.plan_url(id, "/retry");
+        self.answer(self.http.post(url).json(input)).await
     }
 
     /// `repo_path` must already be an absolute, existing directory — the

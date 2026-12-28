@@ -85,7 +85,7 @@ pub struct ReportBlocked {
     pub reason: String,
 }
 
-/// What a report or a change of a plan's flags recorded.
+/// What a report, a change of a plan's flags or a recovery recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanAction {
@@ -94,17 +94,25 @@ pub enum PlanAction {
     Paused,
     Resumed,
     Cancelled,
+    /// A tab was opened on the saved conversation.
+    Reopened,
+    /// A tab was opened with a new agent.
+    Retried,
 }
 
-/// The answer to a report or a change of a plan's flags: the action that was
-/// committed. It says nothing about the plan's state since.
+/// The answer to a report, a change of a plan's flags or a recovery: the action
+/// that was committed. It says nothing about the plan's state since.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlanAck {
     pub plan_id: String,
-    /// The step reported on; absent for a change of the plan's flags.
+    /// The step reported on or recovered; absent for a change of the plan's
+    /// flags.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step_id: Option<String>,
     pub recorded: PlanAction,
+    /// The address of the tab a recovery opened; absent for every other action.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
 }
 
 /// A request to recover one agent of a plan.

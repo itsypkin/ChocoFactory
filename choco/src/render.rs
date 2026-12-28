@@ -268,20 +268,38 @@ fn plan_step(step: &PlanStep) -> Vec<String> {
     lines
 }
 
-/// What a report or a flag change committed; not the plan's state since.
+/// What a report, a flag change or a recovery committed; not the plan's state
+/// since.
 pub fn plan_ack(ack: &PlanAck) -> String {
-    let recorded = match ack.recorded {
-        PlanAction::Done => "recorded as done",
-        PlanAction::Blocked => "recorded as blocked",
-        PlanAction::Paused => "paused",
-        PlanAction::Resumed => "resumed",
-        PlanAction::Cancelled => "cancelled",
+    // Stored values, so none of them can start a line of its own.
+    let line = |text: &str| single_line(&stored_text(text, 0));
+    let tab = line(ack.terminal.as_deref().unwrap_or_default());
+    let (recorded, warning) = match ack.recorded {
+        PlanAction::Done => ("recorded as done".to_string(), None),
+        PlanAction::Blocked => ("recorded as blocked".to_string(), None),
+        PlanAction::Paused => ("paused".to_string(), None),
+        PlanAction::Resumed => ("resumed".to_string(), None),
+        PlanAction::Cancelled => ("cancelled".to_string(), None),
+        PlanAction::Reopened => (
+            format!("conversation reopened in {tab}; tell it to continue"),
+            Some(
+                "This is the original saved conversation; work after /clear or a fresh-session \
+                 handoff is not in it.",
+            ),
+        ),
+        PlanAction::Retried => (
+            format!("fresh agent started in {tab}"),
+            Some("Check what the earlier agent already changed before the work is repeated."),
+        ),
     };
     let step = ack.step_id.as_deref();
     let step = step
-        .map(|step| format!(", step {step}"))
+        .map(|step| format!(", step {}", line(step)))
         .unwrap_or_default();
-    format!("plan {}{step}: {recorded}", ack.plan_id)
+    let warning = warning
+        .map(|warning| format!("\n{warning}"))
+        .unwrap_or_default();
+    format!("plan {}{step}: {recorded}{warning}", ack.plan_id)
 }
 
 pub fn task(t: &Task) -> String {
