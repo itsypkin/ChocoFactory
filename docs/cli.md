@@ -575,10 +575,11 @@ started. `TARGET` is a step ID, `@planner` or `@follower`; on a plan with no
 follower, `@follower` is the planner.
 
 - `reopen` opens a new tab on the **same saved conversation**, with the command
-  the step was last launched with. The step has to be `running` or `blocked`.
-  It needs a saved conversation, so for a first launch that never succeeded use
-  `retry`. Tell the reopened agent to continue: it is given no prompt. Work done
-  after `/clear` or a fresh-session handoff is not in that conversation.
+  saved when that agent was started; the configuration is not read again. The
+  step has to be `running` or `blocked`. It needs a saved conversation, so for a
+  first launch that never succeeded use `retry`. Tell the reopened agent to
+  continue: it is given no prompt. Work done after `/clear` or a fresh-session
+  handoff is not in that conversation.
 - `retry` starts a **fresh agent** for a `blocked` step, with a new session. It
   uses the step's saved role and CLI, and reads that role's command and prompts
   again.
@@ -586,8 +587,8 @@ follower, `@follower` is the planner.
 Neither undoes or repeats anything the earlier agent did: check what it already
 changed before the work is repeated. Both work on a paused plan, and are refused
 for a cancelled or finished one. Close the old tab first: both open nothing
-while the daemon sees a tab for the agent, even one showing only a shell, or
-can't tell whether there is one. The command waits for its turn in the daemon
+while the daemon sees a live tab for the agent, even one showing only a shell,
+or can't tell whether there is one. The command waits for its turn in the daemon
 and for the launch to be recorded. Success says a tab was opened, not that the
 agent goes on running in it: a later check of the plan's workers and contact
 blocks one that has exited. A failed launch leaves the step `blocked` with the
