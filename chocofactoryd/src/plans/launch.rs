@@ -17,8 +17,12 @@ use crate::plans::notify_attention;
 /// The `launch_error` of a start that [`reconcile`] settles as blocked.
 const INTERRUPTED: &str = "the launch was interrupted before its result was recorded";
 
-/// Opens a tab for `claim` with `prompt` and records the outcome. A step that
-/// ends up blocked is recorded, not an error.
+/// Opens a tab for `claim` and records the outcome. A step that ends up blocked
+/// is recorded, not an error. Returns the outcome, and whether it is what
+/// blocked the step: a blocked outcome that didn't was beaten by a report.
+///
+/// With a `prompt` the agent starts the claimed session and is told it; with
+/// none it resumes that session.
 ///
 /// `prompt` is passed as it is, as the last argument, and the agent's own
 /// command line reads it: a leading `-` can be taken for an option, a leading
@@ -28,17 +32,19 @@ const INTERRUPTED: &str = "the launch was interrupted before its result was reco
 /// Dropping this may leave a tab. A drop before the outcome's commit is sent
 /// records nothing; a commit already sent may still land. [`reconcile`] settles
 /// only a row that is still `starting`.
-pub async fn launch(
+pub async fn launch<'a>(
     pool: &SqlitePool,
     launcher: &Launcher,
     claim: Claim<'_>,
-    prompt: &str,
-) -> Result<(), StoreError> {
+    prompt: impl Into<Option<&'a str>>,
+) -> Result<(LaunchOutcome, bool), StoreError> {
+    let prompt = prompt.into();
     let plan = claim.detail();
     let session = claim.session();
     let mut argv = claim.role().argv.to_vec();
-    argv.extend(["--session-id", session].map(String::from));
-    argv.push(prompt.to_string());
+    let flag = prompt.map_or("--resume", |_| "--session-id");
+    argv.extend([flag, session].map(String::from));
+    argv.extend(prompt.map(String::from));
     let request = OpenRequest {
         space_id: &plan.space_id,
         cwd: Path::new(&plan.cwd),
@@ -52,7 +58,8 @@ pub async fn launch(
             interpret(lookup, error.address.clone(), error.to_string())
         }
     };
-    record(pool, &plan.summary.id, claim.step_id(), session, &outcome).await
+    let blocked = record(pool, &plan.summary.id, claim.step_id(), session, &outcome).await?;
+    Ok((outcome, blocked))
 }
 
 async fn record(
@@ -61,12 +68,12 @@ async fn record(
     step_id: &str,
     session: &str,
     outcome: &LaunchOutcome,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     let blocked = plans::record_launch(pool, plan_id, step_id, session, outcome).await?;
     if blocked && let LaunchOutcome::Blocked { reason, .. } = outcome {
         notify_attention(pool, plan_id, step_id, reason).await;
     }
-    Ok(())
+    Ok(blocked)
 }
 
 /// Why [`reconcile`] stopped.

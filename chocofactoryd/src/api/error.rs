@@ -32,6 +32,8 @@ pub enum ApiError {
     Conflict(String),
     /// A remote the daemon had to reach (to resolve a task's base) failed.
     BadGateway(String),
+    /// The daemon is stopping and can't answer for the request.
+    Unavailable(String),
     Internal(String),
 }
 
@@ -46,6 +48,7 @@ impl ApiError {
             ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
             ApiError::Conflict(msg) => (StatusCode::CONFLICT, msg),
             ApiError::BadGateway(msg) => (StatusCode::BAD_GATEWAY, msg),
+            ApiError::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
             ApiError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
         };
         (status, message, None)
@@ -82,7 +85,11 @@ impl From<StoreError> for ApiError {
             | StoreError::CancelledPlan
             | StoreError::ReportNotAccepted
             | StoreError::NotPending
-            | StoreError::NotReady(_) => ApiError::Conflict(message),
+            | StoreError::NotReady(_)
+            | StoreError::NotReopenable
+            | StoreError::NotBlocked
+            | StoreError::StepChanged => ApiError::Conflict(message),
+            StoreError::Stopping => ApiError::Unavailable(message),
             StoreError::Database(_) => ApiError::Internal(message),
         }
     }

@@ -5159,8 +5159,15 @@ impl PlanRig {
         line.trim_start().to_string()
     }
 
-    /// Runs a printed line as an agent would, through `/bin/sh`.
+    /// [`PlanRig::sh`], of a line that must succeed.
     async fn shell(&self, line: &str, stdin: &str) -> ChocoOutput {
+        let output = self.sh(line, stdin).await;
+        assert_eq!(output.code, Some(0), "{line}: {}", output.stderr);
+        output
+    }
+
+    /// Runs a printed line as an agent would, through `/bin/sh`.
+    async fn sh(&self, line: &str, stdin: &str) -> ChocoOutput {
         let mut child = Command::new("/bin/sh")
             .args(["-c", line])
             .current_dir(&self.repo)
@@ -5177,13 +5184,46 @@ impl PlanRig {
             .await
             .unwrap_or_else(|_| panic!("still running: {line}"))
             .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert_eq!(output.status.code(), Some(0), "{line}: {stderr}");
         ChocoOutput {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             code: output.status.code(),
         }
+    }
+
+    /// Each `hc run` so far: the session its label names, and the agent's
+    /// command.
+    fn runs(&self) -> Vec<(String, Vec<String>)> {
+        let calls = self.calls().into_iter().filter(|call| call[1] == "run");
+        let run = |call: Vec<String>| {
+            let session = call
+                .iter()
+                .find_map(|arg| arg.strip_prefix("choco.session="));
+            let argv = call.iter().position(|arg| arg == "--").unwrap() + 1;
+            (session.unwrap().to_string(), call[argv..].to_vec())
+        };
+        calls.map(run).collect()
+    }
+
+    /// What the next `hc get`, and only that one, prints and exits with.
+    fn next_get(&self, code: &str, reply: &str) {
+        let asked = std::fs::read_to_string(self.hc.join("hc.get.n"));
+        let next: usize = asked.map_or(1, |n| n.trim().parse::<usize>().unwrap() + 1);
+        std::fs::write(self.hc.join(format!("hc.get.{next}.code")), code).unwrap();
+        std::fs::write(self.hc.join(format!("hc.get.{next}.reply")), reply).unwrap();
+    }
+
+    /// Gives the `writer` role a `--model` of `model`, and every role a prompt
+    /// that names it.
+    fn configure_writer(&self, model: &str) {
+        let dir = self.repo.join(".chocofactory/plans");
+        let config = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
+        let (others, writer) = config.split_once("  writer:").unwrap();
+        let (command, rest) = writer.split_once("] }").unwrap();
+        let command = command.split(", \"--model\"").next().unwrap();
+        let config = format!("{others}  writer:{command}, \"--model\", \"{model}\"] }}{rest}");
+        std::fs::write(dir.join("config.yaml"), config).unwrap();
+        std::fs::write(dir.join("role.md"), format!("Work as {model}.\n")).unwrap();
     }
 
     /// Writes `yaml` for `plan apply --file` and returns the path.
@@ -5337,4 +5377,87 @@ async fn plan_pause_resume_cancel() {
     assert!(verbs.iter().any(|verb| verb == "run"), "{verbs:?}");
     let known = |verb: &String| ["run", "get", "ls"].contains(&verb.as_str());
     assert!(verbs.iter().all(known), "{verbs:?}");
+}
+
+#[tokio::test]
+async fn plan_recovers_a_lost_agent() {
+    let rig = PlanRig::new().await;
+    let id = rig.start(&[]).await;
+    // `b` waits for `a`, so nothing else starts while `a` is blocked.
+    let steps = format!("{ONE_STEP}- id: b\n  role: writer\n  brief: Do b\n  needs: [a]\n");
+    let file = rig.list_file(&steps);
+    let revision = rig.status(&id).await["revision"].to_string();
+    rig.json(&PlanRig::apply(&id, &revision, &file)).await;
+    let plan = rig
+        .wait(&id, |plan| plan["steps"][0]["state"] == "running")
+        .await;
+    let old = plan["steps"][0]["session"].as_str().unwrap().to_string();
+    let done = rig.printed(&id, "a", "plan done");
+    let done = format!("{}'shipped'", done.strip_suffix("TEXT").unwrap());
+    let block = rig.printed(&id, "a", "plan block");
+    let block = format!("{}'lost'", block.strip_suffix("TEXT").unwrap());
+    rig.shell(&block, "").await;
+    rig.json(&["plan", "pause", &id]).await;
+    let runs = rig.runs().len();
+
+    // hc lists no tab for the session, and finds nothing at the saved address.
+    rig.next_get("3", "");
+    rig.configure_writer("first");
+    let retry = rig.printed(&id, "@follower", "plan retry");
+    let retried = rig.shell(&retry.replace("TARGET", "a"), "").await;
+    assert_eq!(
+        retried.stdout,
+        format!(
+            "plan {id}, step a: fresh agent started in t4\n\
+             Check what the earlier agent already changed before the work is repeated.\n"
+        )
+    );
+    assert_eq!(rig.runs().len(), runs + 1);
+    let before = rig.status(&id).await;
+    let refused = rig.sh(&done, "").await;
+    assert_eq!(
+        refused.stderr,
+        "error: the step cannot accept a report for this session\n"
+    );
+    assert_ne!(refused.code, Some(0));
+    assert_eq!(rig.status(&id).await, before);
+
+    let (session, argv) = rig.runs().pop().unwrap();
+    assert_ne!(session, old);
+    assert_eq!(before["steps"][0]["session"], session.as_str());
+    assert_eq!(before["steps"][0]["state"], "running");
+    assert_eq!(before["steps"][0]["terminal"], "t4");
+    let agent = workspace_binary("mock-claude").display().to_string();
+    let base = [agent.as_str(), "--model", "first"];
+    assert_eq!(argv[..5], [&base[..], &["--session-id", &session]].concat());
+    let [prompt] = &argv[5..] else {
+        panic!("{argv:?}");
+    };
+    let header = format!("Choco plan {id}, step a\n");
+    assert!(prompt.starts_with(&header), "{prompt}");
+    assert!(prompt.contains("Work as first."), "{prompt}");
+    let report = format!("--session '{session}' --result TEXT");
+    assert!(prompt.contains(&report), "{prompt}");
+
+    // As the minute check would leave a step whose tab has gone.
+    let gone = "terminal finished or not found";
+    let mut block = vec!["plan", "block", &id, "a", "--session", &session];
+    block.extend(["--reason", gone]);
+    rig.json(&block).await;
+    let tab = serde_json::json!({"state": "finished", "labels": {"choco.session": session}});
+    rig.next_get("0", &tab.to_string());
+    rig.configure_writer("later");
+    let ack = rig.json(&["plan", "reopen", &id, "a"]).await;
+    let expected = serde_json::json!({"plan_id": id, "step_id": "a", "recorded": "reopened",
+        "terminal": "t5"});
+    assert_eq!(ack, expected);
+    assert_eq!(rig.runs().len(), runs + 2);
+    let (label, argv) = rig.runs().pop().unwrap();
+    assert_eq!(label, session);
+    assert_eq!(argv, [&base[..], &["--resume", &session]].concat());
+    let step = &rig.status(&id).await["steps"][0];
+    assert_eq!(step["state"], "running");
+    assert_eq!(step["session"], session.as_str());
+    assert_eq!(step["terminal"], "t5");
+    assert_eq!(step["reason"], Value::Null);
 }

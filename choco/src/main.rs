@@ -316,7 +316,7 @@ enum Output {
     /// `plan status` and `plan apply`.
     Plan(PlanDetail),
     Plans(Vec<PlanSummary>),
-    /// A plan report or flag change.
+    /// A plan report, flag change or recovery.
     PlanAck(PlanAck),
 }
 
@@ -595,6 +595,12 @@ async fn run_plan(client: &Client, command: PlanCmd) -> Result<Output, ClientErr
         PlanCmd::Pause { id } => Output::PlanAck(client.pause_plan(&id).await?),
         PlanCmd::Resume { id } => Output::PlanAck(client.resume_plan(&id).await?),
         PlanCmd::Cancel { id } => Output::PlanAck(client.cancel_plan(&id).await?),
+        PlanCmd::Reopen { id, target } => {
+            Output::PlanAck(client.recover_step(&id, "reopen", target).await?)
+        }
+        PlanCmd::Retry { id, target } => {
+            Output::PlanAck(client.recover_step(&id, "retry", target).await?)
+        }
     })
 }
 

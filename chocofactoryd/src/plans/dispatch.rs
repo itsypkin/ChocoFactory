@@ -4,6 +4,10 @@
 //! tabs of running workers and of the plan's contact about once a minute, and
 //! blocks one whose tab is gone, or showed only a shell on two checks.
 //!
+//! It also carries out the requests to recover a lost agent ([`recover`]), one
+//! at a time, between passes. A request waits behind the pass or recovery in
+//! flight. One taken before the `starting` rows are settled is refused.
+//!
 //! When shutdown is asked for it admits nothing more. A launch already
 //! admitted has [`STOP_GRACE`] to record its outcome. Then the pass is dropped,
 //! and with it `run_command` has its helper's process group killed. A claimed
@@ -23,14 +27,15 @@ use std::time::Duration;
 use chocofactory_core::plans::{FOLLOWER_ID, PLANNER_ID, PlanDetail, StepReadiness};
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::api::ServerInfo;
+use crate::api::{ApiError, ServerInfo};
 use crate::db::plans::{self, Candidate, RunningTab, StoreError, Tab};
 use crate::db::projects;
 use crate::plans::launch::{ReconcileError, launch, reconcile};
 use crate::plans::launcher::{Launcher, Presence};
+use crate::plans::recover::{self, Request};
 use crate::plans::{config, notify_attention, prompt};
 
 /// The time between passes.
@@ -154,6 +159,55 @@ impl Context {
         dispatch_once(pool, server, Utc::now(), self).await;
     }
 
+    /// The loop: a pass every [`TICK`] and the recoveries asked for, one thing
+    /// at a time, until shutdown is asked for.
+    pub(crate) async fn serve(
+        &mut self,
+        pool: &SqlitePool,
+        server: &ServerInfo,
+        requests: &mut mpsc::Receiver<Request>,
+    ) {
+        let mut idle = self.stop.clone();
+        let mut ticks = tokio::time::interval(TICK);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            // Not biased: a slow pass must not starve the requests, nor a
+            // queue of requests the passes.
+            let next = async {
+                tokio::select! {
+                    _ = ticks.tick() => None,
+                    Some(request) = requests.recv() => Some(request),
+                }
+            };
+            let request = tokio::select! {
+                biased;
+                _ = stopped(&mut idle) => return,
+                request = next => request,
+            };
+            match request {
+                Some(request) => self.recover(pool, server, request).await,
+                None => self.tick(pool, server).await,
+            }
+        }
+    }
+
+    /// Carries out one request and answers it, whether or not anyone still
+    /// waits for the answer.
+    async fn recover(&mut self, pool: &SqlitePool, server: &ServerInfo, request: Request) {
+        let outcome = if self.recovered {
+            let (launcher, stop) = (&self.launcher, &self.stop);
+            recover::recover(pool, server, launcher, stop, &request).await
+        } else {
+            let why = "the daemon is still settling earlier launches; try again";
+            Err(ApiError::Conflict(why.to_string()))
+        };
+        // Its client is gone, so the log alone says what became of it.
+        if let Err(outcome) = request.reply.send(outcome) {
+            let (plan_id, target) = (request.plan_id, request.target);
+            tracing::warn!(plan_id, target, ?outcome, "nobody waited for a recovery");
+        }
+    }
+
     async fn check_presence(&mut self, pool: &SqlitePool, now: Instant) {
         if now < self.presence_due {
             return;
@@ -265,7 +319,7 @@ impl Context {
                 self.faults.succeeded(operation, plan, step);
             }
             let prompt = prompt::compose(&claim, config.role_names(), server);
-            if let Err(error) = launch(pool, &self.launcher, claim, &prompt).await {
+            if let Err(error) = launch(pool, &self.launcher, claim, prompt.as_str()).await {
                 self.faults.failed(RECORD, plan, step, error);
             }
             // A control's first successful open is what the workers wait for.
@@ -326,30 +380,23 @@ pub(crate) async fn dispatch_once(
 }
 
 /// Resolves to the instant shutdown was asked for.
-async fn stopped(stop: &mut Stop) -> Instant {
+pub(crate) async fn stopped(stop: &mut Stop) -> Instant {
     // A sender that is gone is a process that is ending: stop now.
     let at = stop.wait_for(Option::is_some).await.ok().and_then(|at| *at);
     at.unwrap_or_else(Instant::now)
 }
 
-/// Runs the loop until `stop`, and returns once the pass in flight has ended,
-/// or [`STOP_GRACE`] after the request with the pass dropped and its helper
-/// killed.
-pub async fn run(pool: SqlitePool, server: Arc<ServerInfo>, mut stop: Stop) {
+/// Runs the loop until `stop`, and returns once the pass or recovery in flight
+/// has ended, or [`STOP_GRACE`] after the request with it dropped and its helper
+/// killed. The requests still waiting are dropped unanswered.
+pub async fn run(
+    pool: SqlitePool,
+    server: Arc<ServerInfo>,
+    mut stop: Stop,
+    mut requests: mpsc::Receiver<Request>,
+) {
     let mut context = Context::new(Launcher::default(), stop.clone());
-    let mut idle = stop.clone();
-    let passes = async move {
-        let mut ticks = tokio::time::interval(TICK);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                biased;
-                _ = stopped(&mut idle) => return,
-                _ = ticks.tick() => {}
-            }
-            context.tick(&pool, &server).await;
-        }
-    };
+    let passes = async move { context.serve(&pool, &server, &mut requests).await };
     let grace = async {
         let at = stopped(&mut stop).await;
         tokio::time::sleep_until(at + STOP_GRACE).await;
@@ -369,8 +416,10 @@ pub async fn run(pool: SqlitePool, server: Arc<ServerInfo>, mut stop: Stop) {
 mod tests {
     use std::path::{Path, PathBuf};
 
+    use axum::body::to_bytes;
+    use axum::response::IntoResponse;
     use chocofactory_core::plans::{
-        CreatePlan, ReplacePending, ReportBlocked, ReportDone, StepSpec,
+        CreatePlan, PlanAck, ReplacePending, ReportBlocked, ReportDone, StepSpec,
     };
     use serde_json::json;
 
@@ -379,7 +428,7 @@ mod tests {
 
     use crate::db::connect;
     use crate::db::plans::tests::stored;
-    use crate::db::plans::{ControlAssignment, LaunchOutcome};
+    use crate::db::plans::{ControlAssignment, LaunchOutcome, Recovery};
     use crate::plans::config::SelectedRole;
     use crate::plans::launcher::tests::Fixture;
     use crate::test_support::{LOAD_ALLOWANCE, LogBuf, write_executable};
@@ -630,6 +679,35 @@ roles:
             self.scan_at(self.context.presence_due, rows).await;
         }
 
+        /// Asks the running loop to recover `step`, as the API does.
+        async fn ask(
+            &mut self,
+            recovery: Recovery,
+            plan: &str,
+            step: &str,
+        ) -> Result<PlanAck, ApiError> {
+            let (recoveries, mut requests) = recover::channel(self.context.stop.clone());
+            let asked = recoveries.submit(recovery, plan.into(), step.into());
+            tokio::select! {
+                () = self.context.serve(&self.pool, &self.server, &mut requests) => {
+                    panic!("the loop ended")
+                }
+                answer = asked => answer,
+            }
+        }
+
+        /// A new plan whose planner was launched and is now blocked.
+        async fn lost_planner(&mut self) -> String {
+            let project = self.project("demo").await;
+            let plan = self.plan(&project).await;
+            self.open(&plan, PLANNER_ID).await;
+            self.sql(&format!(
+                "UPDATE plan_steps SET state = 'blocked' WHERE plan_id = '{plan}'"
+            ))
+            .await;
+            plan
+        }
+
         /// The session and the program's arguments of each `hc run`, in order.
         fn runs(&self) -> Vec<(String, Vec<String>)> {
             let calls = self.fixture.calls();
@@ -707,6 +785,163 @@ roles:
         let lines = text.lines();
         let failed = lines.filter(|line| line.contains("plan attention command"));
         failed.map(String::from).collect()
+    }
+
+    /// The HTTP status and error of a refused recovery.
+    async fn refusal(answer: Result<PlanAck, ApiError>) -> (u16, String) {
+        let response = answer.expect_err("recovered").into_response();
+        let status = response.status().as_u16();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (status, body["error"].as_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn recovery_opens_nothing_unless_the_agent_is_shown_absent() {
+        let mut world = World::new().await;
+        let project = world.project("demo").await;
+        let plan = world.plan(&project).await;
+        world.workers(&plan, &[("w1", &[], None)]).await;
+        world.open(&plan, PLANNER_ID).await;
+        world.open(&plan, "w1").await;
+        world
+            .sql("UPDATE plan_steps SET state = 'blocked' WHERE id = 'w1'")
+            .await;
+        world.tick().await;
+        let session = world.column(&plan, "w1", "session_id").await.unwrap();
+
+        let tab = |front: &[&str]| {
+            json!({ "state": "live", "status": null, "labels": { "choco.session": session },
+                "foreground": { "argv": front } })
+            .to_string()
+        };
+        // What `hc get` says next, one reading to a call. Where the first is
+        // not the last, the saved address would read as gone.
+        let gone = ("3", String::new());
+        let agent = vec![("0", tab(&["claude"])), gone.clone()];
+        let shell = vec![("0", tab(&["/bin/zsh", "-l"])), gone.clone()];
+        let unlabelled = vec![("0", json!({ "state": "live" }).to_string())];
+        let one = r#"{"terminals":[{"address":"tab-labelled"}]}"#;
+        let two = r#"{"terminals":[{"address":"tab-first"},{"address":"tab-second"}]}"#;
+        let none = r#"{"terminals":[]}"#;
+        let running = "the agent is running in tab-labelled";
+        let only_shell = "the tab is open but the agent is not running; close the tab, then reopen";
+        let several = format!(
+            "could not tell whether the agent is running: more than one tab is labelled \
+             choco.session={session}: tab-first, tab-second"
+        );
+        let unknown = "could not tell whether the agent is running: hc get did not report this \
+                       session's label";
+        for (recovery, listed, readings, error) in [
+            (Recovery::Retry, one, &agent, running),
+            (Recovery::Reopen, one, &shell, only_shell),
+            (Recovery::Retry, one, &shell, only_shell),
+            (Recovery::Retry, two, &vec![gone.clone()], &several),
+            (Recovery::Retry, none, &unlabelled, unknown),
+        ] {
+            world.fixture.answer("hc.ls", "0", listed);
+            let asked = std::fs::read_to_string(world.fixture.dir.join("hc.get.n"));
+            let asked: usize = asked.map_or(0, |count| count.trim().parse().unwrap());
+            for (nth, (code, reply)) in (asked + 1..).zip(readings) {
+                world.fixture.answer(&format!("hc.get.{nth}"), code, reply);
+            }
+            let before = stored(&world.pool, &plan).await;
+            let answer = world.ask(recovery, &plan, "w1").await;
+            assert!(answer.is_err(), "{recovery:?} went on despite: {error}");
+            assert_eq!(refusal(answer).await, (409, error.to_string()));
+            assert_eq!(stored(&world.pool, &plan).await, before, "{error}");
+            assert_eq!(world.runs(), [], "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_waits_for_earlier_launches_to_be_settled() {
+        let mut world = World::new().await;
+        let plan = world.lost_planner().await;
+        world.fixture.answer("hc.get", "3", "");
+        // A launch that was left `starting` and that can't be looked for.
+        let project = world.project("other").await;
+        let unreadable = world.plan(&project).await;
+        world.claim(&unreadable, PLANNER_ID).await;
+        world
+            .sql(&format!(
+                "UPDATE plan_steps SET cli = NULL WHERE plan_id = '{unreadable}'"
+            ))
+            .await;
+
+        let before = stored(&world.pool, &plan).await;
+        let answer = world.ask(Recovery::Retry, &plan, PLANNER_ID).await;
+        let error = "the daemon is still settling earlier launches; try again";
+        assert_eq!(refusal(answer).await, (409, error.to_string()));
+        assert_eq!(stored(&world.pool, &plan).await, before);
+        assert_eq!(world.runs(), []);
+    }
+
+    #[tokio::test]
+    async fn recoveries_run_one_at_a_time() {
+        let mut world = World::new().await;
+        let plan = world.lost_planner().await;
+        world.fixture.answer("hc.get", "3", "");
+        world.tick().await;
+        let hold = world.fixture.dir.join("hc.run.hold");
+        std::fs::write(&hold, "").unwrap();
+
+        let (recoveries, mut requests) = recover::channel(world.context.stop.clone());
+        let ask = || recoveries.submit(Recovery::Retry, plan.clone(), PLANNER_ID.into());
+        let held = async {
+            // The first open is held, and the second request is still waiting.
+            let queue = &recoveries.requests;
+            until(|| {
+                calls_of(&world.fixture, &["hc", "run"]).len() == 1
+                    && queue.max_capacity() - queue.capacity() == 1
+            })
+            .await;
+            let state: String = sqlx::query_scalar("SELECT state FROM plan_steps")
+                .fetch_one(&world.pool)
+                .await
+                .unwrap();
+            assert_eq!(state, "starting");
+            // The first one's `ls`, `get` and `run`, and nothing of the second's.
+            assert_eq!(world.fixture.calls().len(), 3);
+            std::fs::remove_file(&hold).unwrap();
+        };
+        let (first, second) = tokio::select! {
+            () = world.context.serve(&world.pool, &world.server, &mut requests) => {
+                panic!("the loop ended")
+            }
+            (first, second, ()) = async { tokio::join!(ask(), ask(), held) } => (first, second),
+        };
+        assert_eq!(first.unwrap().terminal.as_deref(), Some("t49"));
+        let error = "the step is not blocked".to_string();
+        assert_eq!(refusal(second).await, (409, error));
+        assert_eq!(world.fixture.calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn recovery_goes_on_when_nobody_waits_for_it() {
+        let mut world = World::new().await;
+        let plan = world.lost_planner().await;
+        world.fixture.answer("hc.get", "3", "");
+        world.tick().await;
+
+        let (recoveries, mut requests) = recover::channel(world.context.stop.clone());
+        // Sent, and then given up on, as by a client that goes away.
+        let ask = recoveries.submit(Recovery::Retry, plan.clone(), FOLLOWER_ID.into());
+        assert!(tokio::time::timeout(Duration::ZERO, ask).await.is_err());
+        assert_eq!(recoveries.requests.capacity() + 1, requests.max_capacity());
+        // Answered once the one before it has been carried out.
+        let after = recoveries.submit(Recovery::Retry, "no-such-plan".into(), PLANNER_ID.into());
+        let after = tokio::select! {
+            () = world.context.serve(&world.pool, &world.server, &mut requests) => {
+                panic!("the loop ended")
+            }
+            answer = after => answer,
+        };
+        assert_eq!(refusal(after).await, (404, "no such plan".to_string()));
+        assert_eq!(world.state(&plan, PLANNER_ID).await, "running");
+        let terminal = world.column(&plan, PLANNER_ID, "terminal").await;
+        assert_eq!(terminal.as_deref(), Some("t49"));
+        assert_eq!(world.runs().len(), 1);
     }
 
     #[tokio::test]
