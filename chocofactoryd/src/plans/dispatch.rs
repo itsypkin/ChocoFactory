@@ -319,7 +319,7 @@ impl Context {
                 self.faults.succeeded(operation, plan, step);
             }
             let prompt = prompt::compose(&claim, config.role_names(), server);
-            if let Err(error) = launch(pool, &self.launcher, claim, Some(&prompt)).await {
+            if let Err(error) = launch(pool, &self.launcher, claim, prompt.as_str()).await {
                 self.faults.failed(RECORD, plan, step, error);
             }
             // A control's first successful open is what the workers wait for.

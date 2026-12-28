@@ -32,12 +32,13 @@ const INTERRUPTED: &str = "the launch was interrupted before its result was reco
 /// Dropping this may leave a tab. A drop before the outcome's commit is sent
 /// records nothing; a commit already sent may still land. [`reconcile`] settles
 /// only a row that is still `starting`.
-pub async fn launch(
+pub async fn launch<'a>(
     pool: &SqlitePool,
     launcher: &Launcher,
     claim: Claim<'_>,
-    prompt: Option<&str>,
+    prompt: impl Into<Option<&'a str>>,
 ) -> Result<(LaunchOutcome, bool), StoreError> {
+    let prompt = prompt.into();
     let plan = claim.detail();
     let session = claim.session();
     let mut argv = claim.role().argv.to_vec();
@@ -371,9 +372,7 @@ mod tests {
         for claim in won {
             claimed.push((claim.session().to_string(), claim.detail().clone()));
             let launcher = &rig.fixture.launcher;
-            launch(&rig.pool, launcher, claim, Some(prompt))
-                .await
-                .unwrap();
+            launch(&rig.pool, launcher, claim, prompt).await.unwrap();
         }
         let log = rig.fixture.log("hc");
         let runs = log.iter().filter(|arg| *arg == "--bg").count();
@@ -505,9 +504,7 @@ mod tests {
         rig.reply("hc.ls", "0", json!({ "terminals": [] }));
         let claim = rig.claim(FOLLOWER_ID).await.unwrap();
         let launcher = &rig.fixture.launcher;
-        launch(&rig.pool, launcher, claim, Some("Follow"))
-            .await
-            .unwrap();
+        launch(&rig.pool, launcher, claim, "Follow").await.unwrap();
 
         let row = rig.row(FOLLOWER_ID).await;
         assert_eq!(
@@ -679,9 +676,7 @@ mod tests {
         let claim = rig.claim("a").await.unwrap();
         let session = claim.session().to_string();
         rig.show_tab("a", "t77", &["/Users/me/.bun/bin/omp"]).await;
-        launch(&rig.pool, launcher, claim, Some("Work"))
-            .await
-            .unwrap();
+        launch(&rig.pool, launcher, claim, "Work").await.unwrap();
         running_at(&rig.row("a").await, "t77");
         let log = rig.fixture.log("hc");
         assert_eq!(log[0], "run");
@@ -735,9 +730,7 @@ mod tests {
             };
             let from = rig.fixture.log("hc").len();
             let launcher = &rig.fixture.launcher;
-            launch(&rig.pool, launcher, claim, Some("Work"))
-                .await
-                .unwrap();
+            launch(&rig.pool, launcher, claim, "Work").await.unwrap();
 
             let row = rig.row(step).await;
             assert_eq!(
@@ -791,9 +784,7 @@ mod tests {
         let claim = rig.claim("b").await.unwrap();
         plans::cancel(&rig.pool, &rig.plan).await.unwrap();
         rig.reply("hc.run", "0", json!({ "address": "t49", "state": "live" }));
-        launch(&rig.pool, launcher, claim, Some("Work"))
-            .await
-            .unwrap();
+        launch(&rig.pool, launcher, claim, "Work").await.unwrap();
         let row = rig.row("b").await;
         assert_eq!(
             (&row["state"], &row["terminal"]),

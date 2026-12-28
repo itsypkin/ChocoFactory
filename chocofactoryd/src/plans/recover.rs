@@ -121,7 +121,7 @@ pub(crate) async fn recover(
             let session = Uuid::new_v4().to_string();
             let claim = plans::recovery_claim(pool, plan_id, &step, session, role, stop).await?;
             let prompt = prompt::compose(&claim, config.role_names(), server);
-            let opened = launch(pool, launcher, claim, Some(&prompt)).await?;
+            let opened = launch(pool, launcher, claim, prompt.as_str()).await?;
             (PlanAction::Retried, opened)
         }
     };
