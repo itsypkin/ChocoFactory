@@ -544,6 +544,8 @@ A plan is an ordered list of steps, each done by an agent in its own terminal
 tab. The daemon opens the tabs on its own schedule. A project's plan roles live
 in `.chocofactory/plans/config.yaml`, under the project's repo directory.
 
+A first plan, step by step, with roles to copy: [plans.md](plans.md).
+
 ```
 choco plan start --project P --space S --title T --prompt TEXT [--ticket LINK] [--role R] [--cli C]
 choco plan list --project P
@@ -578,8 +580,9 @@ follower, `@follower` is the planner.
   launch command saved when that agent was started, so a later change to the
   role's command or prompt does not reach it. The step has to be `running` or
   `blocked`. It needs a saved conversation, so for a first launch that never
-  succeeded use `retry`. The agent is given no prompt: tell it to continue. Work
-  done after `/clear` or a fresh-session handoff is not in that conversation.
+  succeeded use `retry`. The agent is given no prompt: tell it to continue. If
+  `/clear` or a handoff was used in it, check which task the agent has before it
+  continues.
 - `retry` starts a **fresh agent** for a `blocked` step, with a new session. It
   uses the step's saved role and CLI, and reads that role's command and prompts
   again.

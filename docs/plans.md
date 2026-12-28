@@ -1,0 +1,90 @@
+# Plans
+
+A plan is a list of steps. Choco opens an agent for each step, in its own terminal tab, once the steps it needs are done. You talk the work through with a planner agent, and it submits the list.
+
+## You need
+
+- herdr-app, with `hc` and `herdr-app` on the daemon's `PATH`.
+- Claude Code. The example's researcher runs on omp; without omp, set its `cli:` to `claude`.
+- For the example's driver, the [`run-choco-task` skill](../README.md#using-choco-from-claude-code) in your project.
+
+## A first plan
+
+1. In your project's root, copy the example roles. It copies nothing if you already have a `.chocofactory/plans/`.
+
+   ```bash
+   ver=$(choco --version | awk '{print $2}')
+   d=$(mktemp -d) &&
+     git -c advice.detachedHead=false clone -q --depth 1 --branch "v$ver" https://github.com/itsypkin/ChocoFactory.git "$d" &&
+     mkdir -p .chocofactory && [ ! -e .chocofactory/plans ] &&
+     cp -R "$d/workflows/experimental/plans" .chocofactory/plans &&
+     rm -rf "$d"
+   ```
+
+2. Start the daemon from an ordinary terminal where `HC_SESSION`, `HC_SOCKET` and `XDG_STATE_HOME` are not set. With one of them set it can ask another terminal server and take open tabs for closed ones.
+
+   ```bash
+   choco server restart                       # starts it, too, if it isn't running
+   choco project create my-project --repo .   # if this folder is already in "choco project list", skip this and use that name below
+   ```
+
+   Every agent of a plan starts in the project's registered folder.
+
+3. Start a plan. `herdr-app ls` lists your spaces; put the name or id of one on this computer in place of `misc`.
+
+   ```bash
+   choco plan start --project my-project --space "misc" --title "Rate limiting" \
+     --prompt "Add rate limiting to our API."
+   ```
+
+   The daemon then opens a planner tab. Claude Code may first ask there whether you trust the folder. Agents ask for permissions in their tabs as usual, so a step you aren't watching can wait for you; you can add your CLI's own flag to a role's command.
+
+4. Agree the steps with the planner before it applies them: after that, ready steps open without asking again. Read the steps `apply` prints back.
+
+## Steps
+
+```yaml
+- id: research
+  role: researcher
+  brief: |
+    How should we add rate limiting? Write docs/rate-limiting.md.
+- id: build
+  role: driver
+  needs: [research]
+  brief: |
+    Add rate limiting as the research says, and open a pull request.
+- id: check
+  role: researcher
+  needs: [build]
+  delay: 24h
+  brief: |
+    Is the change merged and working? Write what you find.
+```
+
+`needs` names the steps a step waits for; leave it out if it waits for nothing (left blank means that too). `delay` counts from when the needed steps finish.
+
+## While it runs
+
+```bash
+choco plan list --project my-project
+plan=paste-the-plan-id        # `choco plan start` printed it
+choco plan status $plan
+choco plan pause $plan        # no more steps start by themselves
+choco plan resume $plan
+choco plan cancel $plan       # ends the whole plan
+```
+
+A plan with more than one step also gets a follower: ask it about the plan, or have it change the steps that haven't started. A started step can't be dropped. `cancel` leaves tabs and tasks as they are; clean them up yourself.
+
+## A lost agent
+
+Close its old tab first. Then, with the step ID, `@planner` or `@follower` as the target:
+
+- `choco plan reopen $plan build`: the saved conversation. Then tell the agent to continue; if `/clear` or a handoff was used in it, check first which task it has.
+- `choco plan retry $plan build`: a fresh agent, also for a first start that failed. It needs `status` to show the agent blocked, which a closed tab does once the daemon has checked it, usually within a minute or two (not the planner once there is a follower; `reopen` that one). It gets the work at once, so first check what the earlier one already changed.
+
+After a reboot, start the daemon again the same way, on the same port. A restored shell is not an agent, and an agent herdr-app brought back without its command's flags or tools is not the one you configured: close that tab and `reopen`.
+
+## Your own roles
+
+`.chocofactory/plans/config.yaml` names your roles. Each has a prompt file, which must be in that folder, a default `cli`, and a command for `claude`, `omp` or both. Choco already tells each agent its plan, its step and how to report, so a role's prompt only needs what is special about it. `on_attention`, if set, runs when an agent gets blocked, with the plan ID, step ID and reason added.

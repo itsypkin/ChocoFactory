@@ -283,8 +283,9 @@ pub fn plan_ack(ack: &PlanAck) -> String {
         PlanAction::Resumed => "resumed".into(),
         PlanAction::Cancelled => "cancelled".into(),
         PlanAction::Reopened => format!(
-            "conversation reopened in {}; tell it to continue\nThis is the original saved \
-             conversation; work after /clear or a fresh-session handoff is not in it.",
+            "conversation reopened in {}; tell it to continue\nThis is the saved session. If \
+             /clear or a handoff was used in it, check which task the agent has before it \
+             continues.",
             tab()
         )
         .into(),
@@ -2119,6 +2120,22 @@ mod tests {
         }
         let warning = "A saved tab address does not show that an agent is running there.";
         assert_eq!(shown.matches(warning).count(), 1, "{shown}");
+    }
+
+    #[test]
+    fn reopened_plan_ack_warns_to_check_the_saved_session() {
+        let ack = PlanAck {
+            plan_id: "3f0c9a52-7d1e-4a8b-9c64-2b5e1f8d0a37".to_string(),
+            step_id: Some("build".to_string()),
+            recorded: PlanAction::Reopened,
+            terminal: Some("t5".to_string()),
+        };
+        assert_eq!(
+            plan_ack(&ack),
+            "plan 3f0c9a52-7d1e-4a8b-9c64-2b5e1f8d0a37, step build: conversation reopened in t5; \
+             tell it to continue\nThis is the saved session. If /clear or a handoff was used in \
+             it, check which task the agent has before it continues."
+        );
     }
 
     pub(super) fn sample_status_pub() -> chocofactory_core::models::ServerStatus {

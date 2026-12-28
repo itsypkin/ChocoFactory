@@ -236,6 +236,7 @@ d=$(mktemp -d) &&
 ## Documentation
 
 - [docs/cli.md](docs/cli.md): the `choco` CLI: flags, the daemon, updating, a full walkthrough, stuck tasks, scripting, watching tasks, the dashboard.
+- [docs/plans.md](docs/plans.md): run a first plan.
 - [docs/coding-task.md](docs/coding-task.md): the built-in coding workflows, PR review rules, escalation limits, CI polling and the PR body.
 - [docs/workflows.md](docs/workflows.md): writing and customising workflows: where they come from, routing on a verdict, isolation, read-only roles, human gates.
 - [docs/models.md](docs/models.md): roles, CLIs and models, including running a role on omp.

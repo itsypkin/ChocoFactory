@@ -1,0 +1,35 @@
+# Roles for `choco plan`. These four are examples: change them to fit your project.
+planner_role: planner
+follower_role: follower
+# Run when an agent gets blocked, with the plan id, step id and reason added.
+# This one shows a macOS notification. Delete it to turn that off.
+on_attention:
+  - osascript
+  - -e
+  - on run argv
+  - -e
+  - 'display notification (item 3 of argv) with title "choco: " & (item 2 of argv) & " is blocked"'
+  - -e
+  - end run
+roles:
+  planner:
+    prompt_file: planner.md
+    cli: claude
+    commands:
+      claude: [claude, --model, claude-opus-5-6]
+  follower:
+    prompt_file: follower.md
+    cli: claude
+    commands:
+      claude: [claude, --model, claude-sonnet-5-6]
+  researcher:
+    prompt_file: researcher.md
+    cli: omp # No omp? Change this to claude.
+    commands:
+      claude: [claude, --model, claude-sonnet-5-6]
+      omp: [omp, --model, openai-codex/gpt-6.2-sol] # any model your omp is signed in to
+  driver:
+    prompt_file: driver.md
+    cli: claude
+    commands:
+      claude: [claude, --model, claude-sonnet-5-6]
