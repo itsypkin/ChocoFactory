@@ -17,9 +17,12 @@ use crate::plans::notify_attention;
 /// The `launch_error` of a start that [`reconcile`] settles as blocked.
 const INTERRUPTED: &str = "the launch was interrupted before its result was recorded";
 
-/// Opens a tab for `claim` with `prompt` and records the outcome, which it
-/// returns as [`open_and_record`] does. A step that ends up blocked is
-/// recorded, not an error.
+/// Opens a tab for `claim` and records the outcome. A step that ends up blocked
+/// is recorded, not an error. Returns the outcome, and whether it is what
+/// blocked the step: a blocked outcome that didn't was beaten by a report.
+///
+/// With a `prompt` the agent starts the claimed session and is told it; with
+/// none it resumes that session.
 ///
 /// `prompt` is passed as it is, as the last argument, and the agent's own
 /// command line reads it: a leading `-` can be taken for an option, a leading
@@ -33,42 +36,28 @@ pub async fn launch(
     pool: &SqlitePool,
     launcher: &Launcher,
     claim: Claim<'_>,
-    prompt: &str,
+    prompt: Option<&str>,
 ) -> Result<(LaunchOutcome, bool), StoreError> {
     let plan = claim.detail();
     let session = claim.session();
     let mut argv = claim.role().argv.to_vec();
-    argv.extend(["--session-id", session].map(String::from));
-    argv.push(prompt.to_string());
+    let flag = prompt.map_or("--resume", |_| "--session-id");
+    argv.extend([flag, session].map(String::from));
+    argv.extend(prompt.map(String::from));
     let request = OpenRequest {
         space_id: &plan.space_id,
         cwd: Path::new(&plan.cwd),
         session,
         argv: &argv,
     };
-    let (plan, step, cli) = (&plan.summary.id, claim.step_id(), claim.role().cli);
-    open_and_record(pool, launcher, plan, step, cli, &request).await
-}
-
-/// Makes the one open attempt for a claimed step, whose harness is `cli`, and
-/// records what came of it. Returns that, and whether it is what blocked the
-/// step: a blocked outcome that didn't was beaten by a report.
-pub(crate) async fn open_and_record(
-    pool: &SqlitePool,
-    launcher: &Launcher,
-    plan_id: &str,
-    step_id: &str,
-    cli: &str,
-    request: &OpenRequest<'_>,
-) -> Result<(LaunchOutcome, bool), StoreError> {
-    let outcome = match launcher.open(request).await {
+    let outcome = match launcher.open(&request).await {
         Ok(address) => LaunchOutcome::Running { address },
         Err(error) => {
-            let lookup = launcher.find(request.session, cli).await;
+            let lookup = launcher.find(session, claim.role().cli).await;
             interpret(lookup, error.address.clone(), error.to_string())
         }
     };
-    let blocked = record(pool, plan_id, step_id, request.session, &outcome).await?;
+    let blocked = record(pool, &plan.summary.id, claim.step_id(), session, &outcome).await?;
     Ok((outcome, blocked))
 }
 
@@ -382,7 +371,9 @@ mod tests {
         for claim in won {
             claimed.push((claim.session().to_string(), claim.detail().clone()));
             let launcher = &rig.fixture.launcher;
-            launch(&rig.pool, launcher, claim, prompt).await.unwrap();
+            launch(&rig.pool, launcher, claim, Some(prompt))
+                .await
+                .unwrap();
         }
         let log = rig.fixture.log("hc");
         let runs = log.iter().filter(|arg| *arg == "--bg").count();
@@ -514,7 +505,9 @@ mod tests {
         rig.reply("hc.ls", "0", json!({ "terminals": [] }));
         let claim = rig.claim(FOLLOWER_ID).await.unwrap();
         let launcher = &rig.fixture.launcher;
-        launch(&rig.pool, launcher, claim, "Follow").await.unwrap();
+        launch(&rig.pool, launcher, claim, Some("Follow"))
+            .await
+            .unwrap();
 
         let row = rig.row(FOLLOWER_ID).await;
         assert_eq!(
@@ -686,7 +679,9 @@ mod tests {
         let claim = rig.claim("a").await.unwrap();
         let session = claim.session().to_string();
         rig.show_tab("a", "t77", &["/Users/me/.bun/bin/omp"]).await;
-        launch(&rig.pool, launcher, claim, "Work").await.unwrap();
+        launch(&rig.pool, launcher, claim, Some("Work"))
+            .await
+            .unwrap();
         running_at(&rig.row("a").await, "t77");
         let log = rig.fixture.log("hc");
         assert_eq!(log[0], "run");
@@ -740,7 +735,9 @@ mod tests {
             };
             let from = rig.fixture.log("hc").len();
             let launcher = &rig.fixture.launcher;
-            launch(&rig.pool, launcher, claim, "Work").await.unwrap();
+            launch(&rig.pool, launcher, claim, Some("Work"))
+                .await
+                .unwrap();
 
             let row = rig.row(step).await;
             assert_eq!(
@@ -794,7 +791,9 @@ mod tests {
         let claim = rig.claim("b").await.unwrap();
         plans::cancel(&rig.pool, &rig.plan).await.unwrap();
         rig.reply("hc.run", "0", json!({ "address": "t49", "state": "live" }));
-        launch(&rig.pool, launcher, claim, "Work").await.unwrap();
+        launch(&rig.pool, launcher, claim, Some("Work"))
+            .await
+            .unwrap();
         let row = rig.row("b").await;
         assert_eq!(
             (&row["state"], &row["terminal"]),

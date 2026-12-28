@@ -6,9 +6,9 @@
 //! holds SQLite's writer lock before it reads anything it decides on.
 //!
 //! A step is claimed for a launch before anything is asked of the terminal:
-//! [`claim`] takes a pending step, and [`reopen_claim`] and [`retry_claim`]
-//! take a lost agent's step, as [`recoverable`] saw it. Each commits the row as
-//! `starting`, and [`record_launch`] records what was learnt of that launch.
+//! [`claim`] takes a pending step, and [`recovery_claim`] a lost agent's step,
+//! as [`recoverable`] saw it. Each commits the row as `starting`, and
+//! [`record_launch`] records what was learnt of that launch.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -210,6 +210,8 @@ pub struct StepRow {
     launch_error: Option<String>,
     /// When a launch of this row first succeeded.
     first_opened_at: Option<DateTime<Utc>>,
+    /// The stored base command, as its JSON text.
+    pub(crate) argv: Option<String>,
 }
 
 impl StepRow {
@@ -400,7 +402,7 @@ async fn load(conn: &mut SqliteConnection, plan_id: &str) -> Result<Option<Plan>
     };
     let steps = sqlx::query_as::<_, StepRow>(
         "SELECT id, position, role, cli, brief, needs, delay, json_quote(state) AS state, \
-         result, reason, finished_at, session_id, terminal, launch_error, first_opened_at \
+         result, reason, finished_at, session_id, terminal, launch_error, first_opened_at, argv \
          FROM plan_steps WHERE plan_id = ? ORDER BY position, id",
     )
     .bind(plan_id)
@@ -716,9 +718,8 @@ async fn bump_revision(conn: &mut SqliteConnection, plan_id: &str) -> Result<(),
     Ok(())
 }
 
-/// A committed claim of one step for a new agent: the authority to open one tab
-/// for it. Only [`claim`] and [`retry_claim`] make one, and a launch uses it
-/// up.
+/// A committed claim of one step: the authority to open one tab for it. Only
+/// [`claim`] and [`recovery_claim`] make one, and a launch uses it up.
 pub struct Claim<'a> {
     detail: PlanDetail,
     step_id: String,
@@ -971,34 +972,21 @@ pub enum Recovery {
     Retry,
 }
 
-/// A step that may be recovered, as one moment saw it and its plan.
-#[derive(Debug)]
-pub struct Recoverable {
-    plan_id: String,
-    /// Its `id` is the row's own: `@follower` is resolved.
-    pub step: StepRow,
-    /// The stored base command, as its JSON text.
-    pub argv: Option<String>,
-    pub space_id: String,
-    pub cwd: String,
-}
-
-/// The step `target` names, if the plan and the step allow `recovery`. It
-/// writes nothing: the claim decides again under the writer.
+/// The step `target` names, its `id` the row's own, if the plan and the step
+/// allow `recovery`. It writes nothing: the claim decides again under the writer.
 pub async fn recoverable(
     pool: &SqlitePool,
     plan_id: &str,
     target: &str,
     recovery: Recovery,
-) -> Result<Recoverable, StoreError> {
+) -> Result<StepRow, StoreError> {
     let mut tx = pool.begin().await?;
     let plan = load(&mut tx, plan_id).await?;
+    tx.commit().await?;
     let mut plan = plan.ok_or(StoreError::MissingPlan)?;
     let row = |id: &str| plan.steps.iter().position(|step| step.id == id);
-    let found = match row(target) {
-        None if target == FOLLOWER_ID => row(PLANNER_ID),
-        found => found,
-    };
+    let planner = || row(PLANNER_ID).filter(|_| target == FOLLOWER_ID);
+    let found = row(target).or_else(planner);
     let found = found.ok_or(StoreError::MissingStep)?;
     match plan.summary().state {
         PlanState::Cancelled => return Err(StoreError::CancelledPlan),
@@ -1008,48 +996,39 @@ pub async fn recoverable(
     let step = plan.steps.swap_remove(found);
     match (recovery, step.state.0) {
         (Recovery::Reopen, StepState::Running | StepState::Blocked)
-        | (Recovery::Retry, StepState::Blocked) => {}
-        (Recovery::Reopen, _) => return Err(StoreError::NotReopenable),
-        (Recovery::Retry, _) => return Err(StoreError::NotBlocked),
+        | (Recovery::Retry, StepState::Blocked) => Ok(step),
+        (Recovery::Reopen, _) => Err(StoreError::NotReopenable),
+        (Recovery::Retry, _) => Err(StoreError::NotBlocked),
     }
-    let argv = sqlx::query_scalar("SELECT argv FROM plan_steps WHERE plan_id = ? AND id = ?")
-        .bind(plan_id)
-        .bind(&step.id)
-        .fetch_one(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(Recoverable {
-        plan_id: plan_id.to_string(),
-        step,
-        argv,
-        space_id: plan.row.space_id,
-        cwd: plan.row.cwd,
-    })
 }
 
-/// The one write of a recovery: the step becomes `starting`, with what `fresh`
-/// gives of a new session, CLI and command, only if its state, session and
-/// saved address are still those `seen`, and its plan is neither cancelled nor
-/// finished. Otherwise, or once `stop` is asked for, nothing is written.
-/// Another step's change doesn't count.
-async fn take_over(
-    conn: &mut SqliteConnection,
-    seen: &Recoverable,
-    fresh: Option<(&str, &SelectedRole<'_>)>,
+/// The one write of a recovery: claims the step `seen` for one launch of
+/// `session` with `role`'s CLI and command. It becomes `starting` if its state,
+/// session and saved address are still those seen and its plan is neither
+/// cancelled nor finished. Another step's change doesn't count.
+///
+/// The look at `stop`, with the writer held, is where a recovery is admitted: a
+/// stop asked for by then refuses it, and one asked for later lets it go on for
+/// the shutdown grace.
+pub async fn recovery_claim<'a>(
+    pool: &SqlitePool,
+    plan_id: &str,
+    seen: &StepRow,
+    session: String,
+    role: SelectedRole<'a>,
     stop: &Stop,
-) -> Result<(), StoreError> {
+) -> Result<Claim<'a>, StoreError> {
+    let mut tx = pool.begin().await?;
     // The writer lock first, so that no wait for it follows the look at `stop`.
     sqlx::query("UPDATE plans SET revision = revision WHERE 0")
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
     if stop.borrow().is_some() {
         return Err(StoreError::Stopping);
     }
-    let (session, role) = fresh.unzip();
     let matched = sqlx::query(concat!(
-        "UPDATE plan_steps SET state = 'starting', terminal = NULL, reason = NULL, \
-         launch_error = NULL, session_id = COALESCE(?8, session_id), \
-         cli = COALESCE(?9, cli), argv = COALESCE(?10, argv) \
+        "UPDATE plan_steps SET state = 'starting', session_id = ?8, cli = ?9, argv = ?10, \
+         terminal = NULL, reason = NULL, launch_error = NULL \
          WHERE plan_id = ?3 AND id = ?4 AND json_quote(state) = ?5 \
          AND session_id IS ?6 AND terminal IS ?7 \
          AND EXISTS (SELECT 1 FROM plans p WHERE p.id = ?3 AND NOT p.cancelled AND ",
@@ -1058,53 +1037,26 @@ async fn take_over(
     ))
     .bind(PLANNER_ID)
     .bind(FOLLOWER_ID)
-    .bind(&seen.plan_id)
-    .bind(&seen.step.id)
-    .bind(Json(seen.step.state.0))
-    .bind(&seen.step.session_id)
-    .bind(&seen.step.terminal)
-    .bind(session)
-    .bind(role.map(|role| role.cli))
-    .bind(role.map(|role| Json(role.argv)))
-    .execute(&mut *conn)
+    .bind(plan_id)
+    .bind(&seen.id)
+    .bind(Json(seen.state.0))
+    .bind(&seen.session_id)
+    .bind(&seen.terminal)
+    .bind(&session)
+    .bind(role.cli)
+    .bind(Json(role.argv))
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     if matched == 0 {
         return Err(StoreError::StepChanged);
     }
-    bump_revision(conn, &seen.plan_id).await?;
-    Ok(())
-}
-
-/// Claims the step `seen` to reopen its conversation: its session, CLI and
-/// command stay.
-pub async fn reopen_claim(
-    pool: &SqlitePool,
-    seen: &Recoverable,
-    stop: &Stop,
-) -> Result<(), StoreError> {
-    let mut tx = pool.begin().await?;
-    take_over(&mut tx, seen, None, stop).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-/// Claims the step `seen` for a new agent: a new session, with `role`'s CLI and
-/// command.
-pub async fn retry_claim<'a>(
-    pool: &SqlitePool,
-    seen: &Recoverable,
-    role: SelectedRole<'a>,
-    stop: &Stop,
-) -> Result<Claim<'a>, StoreError> {
-    let session = Uuid::new_v4().to_string();
-    let mut tx = pool.begin().await?;
-    take_over(&mut tx, seen, Some((&session, &role)), stop).await?;
-    let detail = written(&mut tx, &seen.plan_id, Utc::now()).await?;
+    bump_revision(&mut tx, plan_id).await?;
+    let detail = written(&mut tx, plan_id, Utc::now()).await?;
     tx.commit().await?;
     Ok(Claim {
         detail,
-        step_id: seen.step.id.clone(),
+        step_id: seen.id.clone(),
         session,
         role,
     })
@@ -2218,6 +2170,20 @@ pub(crate) mod tests {
         tokio::sync::watch::channel(None).1
     }
 
+    /// How the claim of a reopen that goes by `seen` is refused.
+    async fn refused_claim(pool: &SqlitePool, plan_id: &str, seen: &StepRow) -> Option<StoreError> {
+        let argv = ["claude".to_string()];
+        let role = SelectedRole {
+            cli: "claude",
+            argv: &argv,
+            role_prompt: String::new(),
+            project_prompt: None,
+        };
+        let stop = running();
+        let claim = recovery_claim(pool, plan_id, seen, MINE.into(), role, &stop);
+        claim.await.err()
+    }
+
     #[tokio::test]
     async fn recovery_claim_keeps_a_report_made_after_the_inspection() {
         let pool = connect_in_memory().await.unwrap();
@@ -2232,8 +2198,7 @@ pub(crate) mod tests {
         };
         report_blocked(&pool, &id, "a", &report).await.unwrap();
         let before = stored(&pool, &id).await;
-        let err = reopen_claim(&pool, &seen, &running()).await;
-        let err = err.expect_err("claimed");
+        let err = refused_claim(&pool, &id, &seen).await.expect("claimed");
         assert_eq!(
             said(err),
             "StepChanged: the step changed; read status and try again"
@@ -2264,8 +2229,7 @@ pub(crate) mod tests {
             let before = stored(&pool, &id).await;
             let err = recoverable(&pool, &id, PLANNER_ID, Recovery::Retry).await;
             assert_eq!(said(err.expect_err("eligible")), refused);
-            let err = reopen_claim(&pool, &seen, &running()).await;
-            let err = err.expect_err(refused);
+            let err = refused_claim(&pool, &id, &seen).await.expect(refused);
             assert!(matches!(err, StoreError::StepChanged), "{err:?}");
             assert_eq!(stored(&pool, &id).await, before, "{refused}");
         }

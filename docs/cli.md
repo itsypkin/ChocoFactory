@@ -589,7 +589,9 @@ work at once, so check what the earlier one already changed **before** you run
 it. After `reopen`, check before you tell the agent to continue. Both work on a
 paused plan, and are refused for a cancelled or finished one. Close the old tab
 first: both open nothing while the daemon sees a live tab for the agent, even
-one showing only a shell, or can't tell whether there is one.
+one showing only a shell, or can't tell whether there is one. Each attempt looks
+again and goes by what the terminal tools report: a tab they don't list, whose
+address was never saved, is not seen.
 
 The command waits for its turn in the daemon and for the launch to be recorded.
 Success says a tab was opened, not that the agent goes on running in it. The
@@ -597,8 +599,11 @@ daemon's check of running workers and of the plan's contact, about once a
 minute, blocks a step only once it has confirmed the loss: its tab is finished
 or removed, or showed only a shell on two checks. A tab it can't read is left
 running, and a planner is not checked once there is a follower. A failed launch
-leaves the step `blocked` with the reason, unless the agent had already reported
-on it: then the report stands, and the command says that the step changed.
+that is recorded as a block leaves the step `blocked` with the reason. If the
+agent had already reported on the step, the report stands, and the command says
+that the step changed. If the daemon can't record what came of a launch, the
+command fails with that error and the step may stay `starting`, which refuses
+both commands until a restarted daemon settles it.
 
 ## Stuck tasks
 

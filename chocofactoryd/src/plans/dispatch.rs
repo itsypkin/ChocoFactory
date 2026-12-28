@@ -6,7 +6,7 @@
 //!
 //! It also carries out the requests to recover a lost agent ([`recover`]), one
 //! at a time, between passes. A request waits behind the pass or recovery in
-//! flight. None is carried out until the `starting` rows are settled.
+//! flight. One taken before the `starting` rows are settled is refused.
 //!
 //! When shutdown is asked for it admits nothing more. A launch already
 //! admitted has [`STOP_GRACE`] to record its outcome. Then the pass is dropped,
@@ -194,30 +194,17 @@ impl Context {
     /// Carries out one request and answers it, whether or not anyone still
     /// waits for the answer.
     async fn recover(&mut self, pool: &SqlitePool, server: &ServerInfo, request: Request) {
-        let Request {
-            recovery,
-            plan_id,
-            target,
-            reply,
-        } = request;
         let outcome = if self.recovered {
             let (launcher, stop) = (&self.launcher, &self.stop);
-            recover::recover(pool, server, launcher, stop, recovery, &plan_id, &target).await
+            recover::recover(pool, server, launcher, stop, &request).await
         } else {
             let why = "the daemon is still settling earlier launches; try again";
             Err(ApiError::Conflict(why.to_string()))
         };
-        if let Err(error) = &outcome {
-            tracing::warn!(
-                plan_id,
-                target,
-                ?recovery,
-                ?error,
-                "a plan step was not recovered"
-            );
-        }
-        if reply.send(outcome).is_err() {
-            tracing::info!(plan_id, target, ?recovery, "nobody waited for the recovery");
+        // Its client is gone, so the log alone says what became of it.
+        if let Err(outcome) = request.reply.send(outcome) {
+            let (plan_id, target) = (request.plan_id, request.target);
+            tracing::warn!(plan_id, target, ?outcome, "nobody waited for a recovery");
         }
     }
 
@@ -332,7 +319,7 @@ impl Context {
                 self.faults.succeeded(operation, plan, step);
             }
             let prompt = prompt::compose(&claim, config.role_names(), server);
-            if let Err(error) = launch(pool, &self.launcher, claim, &prompt).await {
+            if let Err(error) = launch(pool, &self.launcher, claim, Some(&prompt)).await {
                 self.faults.failed(RECORD, plan, step, error);
             }
             // A control's first successful open is what the workers wait for.
