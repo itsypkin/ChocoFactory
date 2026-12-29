@@ -5539,8 +5539,11 @@ async fn plan_launchers_are_set_in_the_daemons_config_folder() {
         stored(),
         serde_json::json!({"claude": "'/a b/cc' --x", "omp": ""})
     );
-    let human = run(set(&["--omp", "aig\nomp"]).split_off(1)).await;
-    said(&human, "claude: '/a b/cc' --x\nomp: aig\\nomp");
+    let human = run(set(&["--omp", "aig\nomp\u{2028}\u{2029}"]).split_off(1)).await;
+    said(
+        &human,
+        "claude: '/a b/cc' --x\nomp: aig\\nomp\\u{2028}\\u{2029}",
+    );
 
     let none = run(set(&[])).await;
     assert_eq!(none.code, Some(2), "{}", none.stderr);
