@@ -208,11 +208,11 @@ Two skills are available:
   rules for editing safely.
 
 Copy the whole skill folders, including `scripts/` and `reference/`, into
-your repo's `.claude/skills/` (or `~/.claude/skills/` for every repo). From
-the repo's root:
+your repo's `.claude/skills/`. `~/.claude/skills` works for every repo: to use
+it, set `dest` to that. From the repo's root:
 
 ```bash
-dest=.claude/skills    # or ~/.claude/skills for every repo
+dest=.claude/skills
 ver=$(choco --version | awk '{print $2}')
 d=$(mktemp -d) &&
   git -c advice.detachedHead=false clone --depth 1 --filter=blob:none --sparse --branch "v$ver" https://github.com/itsypkin/ChocoFactory.git "$d" &&

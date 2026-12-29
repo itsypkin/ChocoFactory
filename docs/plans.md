@@ -23,9 +23,11 @@ A plan is a list of steps. Choco opens an agent for each step, in its own termin
 
 2. Start the daemon from an ordinary terminal where `HC_SESSION`, `HC_SOCKET` and `XDG_STATE_HOME` are not set. With one of them set it can ask another terminal server and take open tabs for closed ones.
 
+   `choco server restart` starts the daemon, too, if it isn't running. If this folder is already in `choco project list`, skip the second command and use that name below.
+
    ```bash
-   choco server restart                       # starts it, too, if it isn't running
-   choco project create my-project --repo .   # if this folder is already in "choco project list", skip this and use that name below
+   choco server restart
+   choco project create my-project --repo .
    ```
 
    Every agent of a plan starts in the project's registered folder.
@@ -65,14 +67,15 @@ A plan is a list of steps. Choco opens an agent for each step, in its own termin
 
 ## While it runs
 
+`choco plan start` printed the plan ID; put it in place of `paste-the-plan-id`.
+
 ```bash
 choco plan list --project my-project
-plan=paste-the-plan-id        # `choco plan start` printed it
+plan=paste-the-plan-id
 choco plan status $plan
-choco plan pause $plan        # no more steps start by themselves
-choco plan resume $plan
-choco plan cancel $plan       # ends the whole plan
 ```
+
+With `choco plan pause $plan`, no more steps start by themselves; `choco plan resume $plan` ends the pause. `choco plan cancel $plan` ends the whole plan for good.
 
 A plan with more than one step also gets a follower: ask it about the plan, or have it change the steps that haven't started. A started step can't be dropped. `cancel` leaves tabs and tasks as they are; clean them up yourself.
 
