@@ -52,7 +52,7 @@ choco plan launchers set --omp "aig omp"
 choco plan launchers get
 ```
 
-Claude Code is set the same way with `--claude`. Each new agent, and each `retry`, then starts with that command and the role's own arguments. See [the CLI reference](cli.md#plan-roles-and-start-commands).
+Claude Code is set the same way with `--claude`. Where a role command's program is exactly `claude` or `omp`, each new agent, and each `retry`, then starts with the command set for it, followed by the role's own arguments. A path or another program runs as written. See [the CLI reference](cli.md#plan-roles-and-start-commands).
 
 ## Steps
 

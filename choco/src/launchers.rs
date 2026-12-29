@@ -74,6 +74,15 @@ fn matching_root(local: Option<PathBuf>, daemon: &str) -> Result<PathBuf, Client
             "{spelled:?} is not an absolute path (check HOME)"
         )));
     }
+    // The daemon's report is lossy for a folder that is not valid UTF-8, and
+    // what is left can be the spelling of another folder.
+    if daemon.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(ClientError::Launchers(format!(
+            "the daemon reports its config folder as {daemon}, which may not be its real \
+             spelling (U+FFFD stands for bytes that are not valid UTF-8); nothing was read or \
+             written"
+        )));
+    }
     if spelled != daemon {
         return Err(ClientError::Launchers(format!(
             "the daemon's config folder is {daemon}, but this user's is {spelled}; nothing was \

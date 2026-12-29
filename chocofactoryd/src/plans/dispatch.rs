@@ -21,10 +21,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chocofactory_core::plan_launchers::StartCommands;
+use chocofactory_core::plan_launchers::{LaunchersError, StartCommands};
 use chocofactory_core::plans::{FOLLOWER_ID, PLANNER_ID, PlanDetail, StepReadiness};
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
@@ -79,7 +80,7 @@ type FaultKey = (&'static str, Option<String>, Option<String>);
 /// The errors that are still outstanding, so that each is logged once and
 /// again only when it changes.
 #[derive(Default)]
-struct Faults(HashMap<FaultKey, String>);
+pub(crate) struct Faults(HashMap<FaultKey, String>);
 
 impl Faults {
     fn key(operation: &'static str, plan: Option<&str>, step: Option<&str>) -> FaultKey {
@@ -109,6 +110,18 @@ impl Faults {
 
     fn succeeded(&mut self, operation: &'static str, plan: Option<&str>, step: Option<&str>) {
         self.0.remove(&Faults::key(operation, plan, step));
+    }
+
+    /// Reads this computer's start commands. They are one file for every
+    /// plan, so a read that succeeds retires what was said of it for any.
+    pub(crate) fn start_commands(
+        &mut self,
+        config_root: &Path,
+    ) -> Result<StartCommands, LaunchersError> {
+        let commands = StartCommands::load(config_root)?;
+        self.0
+            .retain(|(operation, ..), _| *operation != LOAD_START_COMMANDS);
+        Ok(commands)
     }
 }
 
@@ -197,8 +210,8 @@ impl Context {
     /// waits for the answer.
     async fn recover(&mut self, pool: &SqlitePool, server: &ServerInfo, request: Request) {
         let outcome = if self.recovered {
-            let (launcher, stop) = (&self.launcher, &self.stop);
-            recover::recover(pool, server, launcher, stop, &request).await
+            let (launcher, stop, faults) = (&self.launcher, &self.stop, &mut self.faults);
+            recover::recover(pool, server, launcher, stop, faults, &request).await
         } else {
             let why = "the daemon is still settling earlier launches; try again";
             Err(ApiError::Conflict(why.to_string()))
@@ -298,14 +311,13 @@ impl Context {
             }
             // Read for every claim, so that an edit needs no restart. A file
             // that can't be read leaves the step pending.
-            let commands = match StartCommands::load(&server.config_root) {
+            let commands = match self.faults.start_commands(&server.config_root) {
                 Ok(commands) => commands,
                 Err(error) => {
                     self.faults.failed(LOAD_START_COMMANDS, plan, None, error);
                     continue;
                 }
             };
-            self.faults.succeeded(LOAD_START_COMMANDS, plan, None);
             // Here, after everything that was awaited to prepare the claim.
             if self.stop.borrow().is_some() {
                 return;
@@ -1890,13 +1902,15 @@ roles:
         assert_eq!(world.runs(), [], "nothing opened");
 
         let before = stored(&world.pool, &plan).await;
+        let calls = world.fixture.calls();
         let answer = world.ask(Recovery::Retry, &plan, "lost").await;
         let (status, error) = refusal(answer).await;
         assert_eq!(status, 400, "{error}");
         assert!(error.starts_with(&format!("{file}: ")), "{error}");
         assert!(error.contains(reason), "{error}");
         assert_eq!(stored(&world.pool, &plan).await, before);
-        assert_eq!(world.runs(), []);
+        // Refused before the old tab was looked for, and nothing opened.
+        assert_eq!(world.fixture.calls(), calls);
 
         // A running step is inspected as usual.
         let rows = [(&*plan, FOLLOWER_ID, "agent"), (&*plan, "healthy", "agent")];
@@ -1941,5 +1955,47 @@ roles:
         world.tick().await;
         assert_eq!(world.state(&plan, "next").await, "pending");
         assert_eq!(failures(&log).len(), 2, "{:?}", failures(&log));
+    }
+
+    #[tokio::test]
+    async fn a_retry_that_reads_the_start_commands_retires_every_plans_fault() {
+        let log = LogBuf::default();
+        let _capture = log.capture();
+        let mut world = World::new().await;
+        let project = world.project("demo").await;
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let plan = world.plan(&project).await;
+            let steps: [(&str, &[&str], Option<&str>); 2] =
+                [("lost", &[], None), ("waiting", &[], None)];
+            world.workers(&plan, &steps).await;
+            for step in [PLANNER_ID, FOLLOWER_ID, "lost"] {
+                world.open(&plan, step).await;
+            }
+            held.push(plan);
+        }
+        let retried = held[0].clone();
+        world
+            .sql("UPDATE plan_steps SET state = 'blocked' WHERE id = 'lost'")
+            .await;
+        world.fixture.answer("hc.get", "3", "");
+        let bad = "not JSON";
+        set_start_commands(&world, bad);
+        world.tick().await;
+        assert_eq!(failures(&log).len(), 2, "{:?}", failures(&log));
+
+        // Paused, the plan loop reads nothing: only the retry sees the repair.
+        world.sql("UPDATE plans SET paused = 1").await;
+        set_start_commands(&world, "{}");
+        world.ask(Recovery::Retry, &retried, "lost").await.unwrap();
+        set_start_commands(&world, bad);
+        world.sql("UPDATE plans SET paused = 0").await;
+        world.tick().await;
+        let found = failures(&log);
+        for plan in &held {
+            let named = format!("plan_id=\"{plan}\"");
+            let said = found.iter().filter(|line| line.contains(&named)).count();
+            assert_eq!(said, 2, "{plan}: {found:?}");
+        }
     }
 }

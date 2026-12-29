@@ -493,22 +493,27 @@ the list before sending again.
 A ready planner report, or an earlier message of yours, is never edited. Add a
 correction instead of cancelling the task:
 
-Put the task's ID in place of `paste-the-task-id`:
+Put the task's ID in place of `paste-the-task-id`, pause the task and wait for
+the pause:
 
 ```bash
 id=paste-the-task-id
 choco task pause "$id" --now
 choco task status "$id" --until paused --timeout 5m
-choco task send "$id" --text "the correction"
-choco task resume "$id"
 ```
 
 `pause --now` stops a turn that is working from the wrong instruction. `status`
-exits 0 once the task is paused, and 3, 4 or 6 if it is stuck, cancelled or
-closed. Without `--now` the running turn finishes without the correction, and only
-later turns get it. Before sending, check the stage in
-`choco task status <id>`: at a human gate the message is the gate's answer. A
+exits 0 once the task is paused, 3, 4 or 6 if it is stuck, cancelled or closed,
+and 5 if the five minutes pass first. Go on only after a 0. Without `--now` the
+running turn finishes without the correction, and only later turns get it. A
 `stuck` task needs no pause: send, then `choco task retry <id>`.
+
+Before sending, check the stage in `choco task status <id>`: at a human gate the
+message is the gate's answer. Then send, and resume only if that worked:
+
+```bash
+choco task send "$id" --text "the correction" && choco task resume "$id"
+```
 
 Stop a task that has gone wrong. This kills its agent process — and
 anything that process started, like a test run or a dev server — marks the
@@ -623,13 +628,17 @@ A long flag of these is refused with a value attached too, as in `--mode=rpc`.
 Both strings are saved as typed in `~/.config/chocofactory/plan-launchers.json`.
 `choco` reads and writes that file itself. It first asks the daemon, which has to
 be running, for its config folder, and does nothing if that is not this same
-folder.
+folder, or if the daemon can't name its folder exactly (a path that is not valid
+UTF-8). `set` writes a new file that only you can read, in place of the old one
+or of a link there.
 
-The file is invalid if it can't be read, is not a JSON object, has a key other
-than `claude` and `omp`, or a value that is not a string or not a valid command.
-Then `get` and a `set` of one command fail with the reason, and a `set` of both
-replaces the file. `plan start` and `retry` are refused with the file and the
-reason. The daemon opens no new agent: pending steps wait, the reason is in the
+The file is invalid if it can't be read as a regular file (a link to one is
+fine, a link with no target is not), is not a JSON object, has a key other than
+`claude` and `omp` or has one twice, or has a value that is not a string or not a
+valid command. Then `get` and a `set` of one command fail with the reason. A
+`set` of both doesn't read the old file and writes over it. It can't write over a
+directory at that path: remove that yourself first. `plan start` and `retry` are
+refused with the file and the reason. The daemon opens no new agent: pending steps wait, the reason is in the
 daemon's log, and they start once the file is fixed. Running agents, `reopen`,
 the daemon's checks of tabs and `on_attention` are not affected.
 
