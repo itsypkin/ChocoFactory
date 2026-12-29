@@ -5591,6 +5591,15 @@ async fn plan_launchers_are_set_in_the_daemons_config_folder() {
         stored(),
         serde_json::json!({"claude": "cc", "omp": "aig omp"})
     );
+
+    // A save that fails prints no commands.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let failed = run(set(&["--claude", "cc", "--omp", "aig omp"])).await;
+    assert_eq!(failed.code, Some(1), "{}", failed.stdout);
+    assert_eq!(failed.stdout, "");
+    let said = format!("error: {}: cannot write the file: ", file.display());
+    assert!(failed.stderr.starts_with(&said), "{}", failed.stderr);
 }
 
 #[tokio::test]
