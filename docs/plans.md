@@ -5,7 +5,7 @@ A plan is a list of steps. Choco opens an agent for each step, in its own termin
 ## You need
 
 - herdr-app, with `hc` and `herdr-app` on the daemon's `PATH`.
-- Claude Code and omp. In the example roles, `planner`, `follower` and `driver` run on Claude Code by default and `researcher` on omp. All four also have a command for the other CLI: pick it with `--cli` at `plan start` for the planner, or a step's `cli:`, or change a role's `cli:`. Without omp, set the researcher's `cli:` to `claude`.
+- Claude Code, and omp for the example's `researcher`; without omp, set its `cli:` to `claude`. By default `planner`, `follower` and `driver` run on Claude Code and `researcher` on omp. All four also have a command for the other CLI: pick it with `--cli` at `plan start` for the planner or with a step's `cli:`, or change the role's default `cli:`.
 - For the example's driver, the [`run-choco-task` skill](../README.md#using-choco-from-claude-code) in your project.
 
 ## A first plan

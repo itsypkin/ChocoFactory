@@ -607,11 +607,11 @@ path included, runs as written. `CHOCOFACTORY_CLAUDE_BINARY` and
 command is read at each first start and each `retry`; `reopen` runs the command
 saved when the agent was started.
 
-The command is split into words at spaces, with quotes and backslashes as in a
-shell, and a `#` that starts a word begins a comment. No shell runs it, so
+The command is split into words at whitespace, with quotes and backslashes as in
+a shell, and a `#` that starts a word begins a comment. No shell runs it, so
 variables, `~`, patterns and aliases are not expanded: for an alias, type what it
-expands to. The program must not be blank, and the arguments must not include one
-that a role command refuses either:
+expands to. The program must not be blank and, as in a role command, the
+arguments must not include:
 
 - Claude Code: `--session-id`, `-r`, `--resume`, `-c`, `--continue`, `-p`,
   `--print`, `--`.
