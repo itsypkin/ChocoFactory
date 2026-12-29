@@ -271,7 +271,8 @@ pub enum PlanCmd {
         /// A step ID, `@planner` or `@follower`.
         target: String,
     },
-    /// Start a fresh agent for a blocked step
+    /// Start a fresh agent for a blocked step. Before you run it, check what the earlier agent already changed.
+    #[command(verbatim_doc_comment)]
     Retry {
         id: String,
         /// A step ID, `@planner` or `@follower`.

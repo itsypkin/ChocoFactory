@@ -208,11 +208,11 @@ Two skills are available:
   rules for editing safely.
 
 Copy the whole skill folders, including `scripts/` and `reference/`, into
-your repo's `.claude/skills/` (or `~/.claude/skills/` for every repo). From
-the repo's root:
+your repo's `.claude/skills/`. `~/.claude/skills` works for every repo: to use
+it, set `dest` to that. From the repo's root:
 
 ```bash
-dest=.claude/skills    # or ~/.claude/skills for every repo
+dest=.claude/skills
 ver=$(choco --version | awk '{print $2}')
 d=$(mktemp -d) &&
   git -c advice.detachedHead=false clone --depth 1 --filter=blob:none --sparse --branch "v$ver" https://github.com/itsypkin/ChocoFactory.git "$d" &&
@@ -236,6 +236,7 @@ d=$(mktemp -d) &&
 ## Documentation
 
 - [docs/cli.md](docs/cli.md): the `choco` CLI: flags, the daemon, updating, a full walkthrough, stuck tasks, scripting, watching tasks, the dashboard.
+- [docs/plans.md](docs/plans.md): run a first plan.
 - [docs/coding-task.md](docs/coding-task.md): the built-in coding workflows, PR review rules, escalation limits, CI polling and the PR body.
 - [docs/workflows.md](docs/workflows.md): writing and customising workflows: where they come from, routing on a verdict, isolation, read-only roles, human gates.
 - [docs/models.md](docs/models.md): roles, CLIs and models, including running a role on omp.
