@@ -1849,8 +1849,8 @@ roles:
         let (fresh, run) = &runs[3];
         assert_ne!(*fresh, session);
         let new = argv(&["wrap2", "run", "omp", "--model", "writer-omp"]);
-        assert_eq!(run.len(), 8, "{run:?}");
         assert_eq!(run[..5], new[..], "the current command");
+        assert_eq!(run.len(), 8, "{run:?}");
         assert_eq!(run[5..7], argv(&["--session-id", fresh])[..]);
         assert!(run[7].starts_with(&format!("Choco plan {plan}, step w1\n")));
         assert_eq!(saved(&world, &plan, "w1").await, new);
