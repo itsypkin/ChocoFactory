@@ -460,18 +460,31 @@ mod tests {
 
     #[test]
     fn refused_arguments_are_named_with_their_flag() {
-        for (harness, typed, named) in [
-            (Harness::Claude, "claude --print", "\"--print\""),
-            (Harness::Omp, "aig omp --mode=rpc", "\"--mode=rpc\""),
-        ] {
-            let Err(error) = StartCommand::from_flag(harness, typed.into()) else {
-                panic!("{typed} was not refused");
-            };
-            let flag = format!("--{}: ", harness.name());
-            let error = error.to_string();
-            assert!(error.starts_with(&flag), "{error}");
-            assert!(error.contains(named), "{error}");
-        }
+        // Every row that was not refused as it should be, so that one failure
+        // names them all.
+        let missed: Vec<&str> = [
+            (
+                Harness::Claude,
+                "claude --print",
+                "--claude: ",
+                "\"--print\"",
+            ),
+            (
+                Harness::Omp,
+                "aig omp --mode=rpc",
+                "--omp: ",
+                "\"--mode=rpc\"",
+            ),
+        ]
+        .into_iter()
+        .filter(|&(harness, typed, flag, named)| {
+            let error = StartCommand::from_flag(harness, typed.into()).err();
+            let error = error.map(|error| error.to_string()).unwrap_or_default();
+            !(error.starts_with(flag) && error.contains(named))
+        })
+        .map(|(_, typed, ..)| typed)
+        .collect();
+        assert_eq!(missed, [""; 0], "not refused");
         let typed = "aig omp --model X".to_string();
         let allowed = StartCommand::from_flag(Harness::Omp, typed).unwrap();
         assert_eq!(allowed.words(), ["aig", "omp", "--model", "X"]);
