@@ -808,7 +808,7 @@ pub async fn claim<'a>(
     let role = resolve(&step.role, step.cli.as_deref()).map_err(StoreError::Config)?;
     sqlx::query("UPDATE plan_steps SET cli = ?, argv = ? WHERE plan_id = ? AND id = ?")
         .bind(role.cli)
-        .bind(Json(role.argv))
+        .bind(Json(&role.argv[..]))
         .bind(plan_id)
         .bind(step_id)
         .execute(&mut *tx)
@@ -1044,7 +1044,7 @@ pub async fn recovery_claim<'a>(
     .bind(&seen.terminal)
     .bind(&session)
     .bind(role.cli)
-    .bind(Json(role.argv))
+    .bind(Json(&role.argv[..]))
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -2175,7 +2175,7 @@ pub(crate) mod tests {
         let argv = ["claude".to_string()];
         let role = SelectedRole {
             cli: "claude",
-            argv: &argv,
+            argv: argv[..].into(),
             role_prompt: String::new(),
             project_prompt: None,
         };

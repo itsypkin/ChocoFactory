@@ -9,6 +9,7 @@
 //! again and goes by what the terminal tools report then: a tab they don't list,
 //! whose address was never saved, is not seen.
 
+use chocofactory_core::plan_launchers::StartCommands;
 use chocofactory_core::plans::{PlanAck, PlanAction};
 use sqlx::SqlitePool;
 use tokio::sync::{mpsc, oneshot};
@@ -85,14 +86,19 @@ pub(crate) async fn recover(
 ) -> Answer {
     let (recovery, plan_id) = (request.recovery, request.plan_id.as_str());
     let step = plans::recoverable(pool, plan_id, &request.target, recovery).await?;
+    // Only a fresh agent starts from this computer's commands, which are read
+    // before anything is looked for or written. A reopen runs the saved one.
+    let commands = (recovery == Recovery::Retry)
+        .then(|| StartCommands::load(&server.config_root))
+        .transpose()?;
     // Without these there is nothing to look for, which is not an absence.
     let (Some(session), Some(cli)) = (step.session_id.as_deref(), step.cli.as_deref()) else {
         return Err(unsure("the step has no saved session or CLI"));
     };
     absent(launcher, step.terminal.as_deref(), session, cli).await?;
 
-    let (recorded, (outcome, blocked)) = match recovery {
-        Recovery::Reopen => {
+    let (recorded, (outcome, blocked)) = match commands {
+        None => {
             let saved = step.argv.as_deref();
             let saved = saved.and_then(|argv| serde_json::from_str::<Vec<String>>(argv).ok());
             let Some(argv) = saved.filter(|argv| !argv.is_empty()) else {
@@ -102,7 +108,7 @@ pub(crate) async fn recover(
             // The saved conversation has its prompts already.
             let role = SelectedRole {
                 cli,
-                argv: &argv,
+                argv: argv.into(),
                 role_prompt: String::new(),
                 project_prompt: None,
             };
@@ -111,13 +117,13 @@ pub(crate) async fn recover(
             let opened = launch(pool, launcher, claim, None).await?;
             (PlanAction::Reopened, opened)
         }
-        Recovery::Retry => {
+        Some(commands) => {
             let registration = plans::registration(pool, plan_id).await;
             let (cwd, repo_path) = registration.map_err(StoreError::Database)?;
             let config = config::load(repo_path.as_deref(), Some(&cwd));
             let config = config.map_err(StoreError::Config)?;
             let role = config.select(&step.role, Some(cli));
-            let role = role.map_err(StoreError::Config)?;
+            let role = role.map_err(StoreError::Config)?.started_with(&commands);
             let session = Uuid::new_v4().to_string();
             let claim = plans::recovery_claim(pool, plan_id, &step, session, role, stop).await?;
             let prompt = prompt::compose(&claim, config.role_names(), server);

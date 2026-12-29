@@ -3127,11 +3127,11 @@ impl PlanHome {
     async fn claim(&self, plan: &str, step: &str) -> String {
         use chocofactoryd::db::plans;
         use chocofactoryd::plans::config::SelectedRole;
-        let argv = vec!["claude".to_string()];
+        let argv = ["claude".to_string()];
         let resolve = |_: &str, _: Option<&str>| {
             Ok(SelectedRole {
                 cli: "claude",
-                argv: &argv,
+                argv: argv[..].into(),
                 role_prompt: String::new(),
                 project_prompt: None,
             })

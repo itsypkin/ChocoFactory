@@ -493,14 +493,19 @@ the list before sending again.
 A ready planner report, or an earlier message of yours, is never edited. Add a
 correction instead of cancelling the task:
 
+Put the task's ID in place of `paste-the-task-id`:
+
 ```bash
-choco task pause <id> --now                         # stops a turn working from the wrong instruction
-choco task status <id> --until paused --timeout 5m  # exit 0: paused. 3, 4 or 6: stuck, cancelled or closed
-choco task send <id> --text "…"
-choco task resume <id>
+id=paste-the-task-id
+choco task pause "$id" --now
+choco task status "$id" --until paused --timeout 5m
+choco task send "$id" --text "the correction"
+choco task resume "$id"
 ```
 
-Without `--now` the running turn finishes without the correction, and only
+`pause --now` stops a turn that is working from the wrong instruction. `status`
+exits 0 once the task is paused, and 3, 4 or 6 if it is stuck, cancelled or
+closed. Without `--now` the running turn finishes without the correction, and only
 later turns get it. Before sending, check the stage in
 `choco task status <id>`: at a human gate the message is the gate's answer. A
 `stuck` task needs no pause: send, then `choco task retry <id>`.
@@ -570,6 +575,64 @@ attempt that fails or is cut short is not repeated. `pause` stops further
 automatic launches (`reopen` and `retry` still work), and `cancel` leaves
 terminal tabs and tasks as they are.
 
+### Plan roles and start commands
+
+`plan roles` lists a project's plan roles, one line each, with the role's default
+CLI and every CLI it has a command for. It shows no command and no prompt. With
+`--json` it prints
+`{"planner_role":"planner","roles":[{"name":"driver","cli":"claude","clis":["claude","omp"]}]}`.
+`--project` takes a name or an ID.
+
+`plan launchers` holds how Claude Code and omp are started **on this computer**,
+for a computer where plain `claude` or `omp` won't do. These lines list the
+roles, show both start commands, set omp's, and put it back:
+
+```bash
+choco plan roles --project my-project
+choco plan launchers get
+choco plan launchers set --omp "aig omp"
+choco plan launchers set --omp ""
+```
+
+`set` takes `--claude`, `--omp` or both, and the one you leave out is kept. `""`
+goes back to the bare name, `claude` or `omp`, which is also what `get` shows
+where nothing was set. With `--json`, `get` prints
+`{"claude":"claude","omp":"aig omp"}`, and so does `set` after saving.
+
+When a role command's program is exactly `claude` or `omp`, a new agent gets
+the start command in its place, followed by the role's own arguments:
+`omp --model X` with `aig omp` runs `aig omp --model X`. Any other program, a
+path included, runs as written. `CHOCOFACTORY_CLAUDE_BINARY` and
+`CHOCOFACTORY_OMP_BINARY` are for workflow tasks and don't apply to plans. The
+command is read at each first start and each `retry`; `reopen` runs the command
+saved when the agent was started.
+
+The command is split into words at spaces, with quotes and backslashes as in a
+shell, and a `#` that starts a word begins a comment. No shell runs it, so
+variables, `~`, patterns and aliases are not expanded: for an alias, type what it
+expands to. The program must not be blank, and the arguments must not include one
+that a role command refuses either:
+
+- Claude Code: `--session-id`, `-r`, `--resume`, `-c`, `--continue`, `-p`,
+  `--print`, `--`.
+- omp: `--session-id`, `-r`, `--resume`, `--session`, `--restore`, `--fork`,
+  `-c`, `--continue`, `--no-session`, `-p`, `--print`, `--mode`, `--`.
+
+A long flag of these is refused with a value attached too, as in `--mode=rpc`.
+
+Both strings are saved as typed in `~/.config/chocofactory/plan-launchers.json`.
+`choco` reads and writes that file itself. It first asks the daemon, which has to
+be running, for its config folder, and does nothing if that is not this same
+folder.
+
+The file is invalid if it can't be read, is not a JSON object, has a key other
+than `claude` and `omp`, or a value that is not a string or not a valid command.
+Then `get` and a `set` of one command fail with the reason, and a `set` of both
+replaces the file. `plan start` and `retry` are refused with the file and the
+reason. The daemon opens no new agent: pending steps wait, the reason is in the
+daemon's log, and they start once the file is fixed. Running agents, `reopen`,
+the daemon's checks of tabs and `on_attention` are not affected.
+
 ### Recovering a lost agent
 
 An agent is lost when its tab is closed, its program exits, or it never
@@ -578,14 +641,15 @@ follower, `@follower` is the planner.
 
 - `reopen` opens a new tab on the **same saved conversation**, reusing the
   launch command saved when that agent was started, so a later change to the
-  role's command or prompt does not reach it. The step has to be `running` or
+  role's command or prompt, or to this computer's start commands, does not reach
+  it. The step has to be `running` or
   `blocked`. It needs a saved conversation, so for a first launch that never
   succeeded use `retry`. The agent is given no prompt: tell it to continue. If
   `/clear` or a handoff was used in it, check which task the agent has before it
   continues.
 - `retry` starts a **fresh agent** for a `blocked` step, with a new session. It
-  uses the step's saved role and CLI, and reads that role's command and prompts
-  again.
+  uses the step's saved role and CLI, and reads that role's command and prompts,
+  and this computer's start command, again.
 
 Neither undoes anything the earlier agent did. `retry` sends the new agent its
 work at once, so check what the earlier one already changed **before** you run

@@ -14,8 +14,8 @@ use chocofactory_core::models::{
     Task,
 };
 use chocofactory_core::plans::{
-    CreatePlan, PlanAck, PlanDetail, PlanSummary, RecoverStep, ReplacePending, ReportBlocked,
-    ReportDone,
+    CreatePlan, PlanAck, PlanDetail, PlanRoles, PlanSummary, RecoverStep, ReplacePending,
+    ReportBlocked, ReportDone,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -113,6 +113,10 @@ pub enum ClientError {
     /// `task status --live/--until` lost the daemon mid-watch and gave up
     /// after repeated connection failures. Holds the full message.
     LostContact(String),
+    /// `plan launchers` read or wrote nothing it shouldn't: the config folder
+    /// could not be matched with the daemon's, or the file or a value was
+    /// refused. Holds the full message.
+    Launchers(String),
 }
 
 impl fmt::Display for ClientError {
@@ -167,6 +171,7 @@ impl fmt::Display for ClientError {
             ClientError::InvalidRepoPath(msg) => write!(f, "{msg}"),
             ClientError::InvalidWorkflowPath(msg) => write!(f, "{msg}"),
             ClientError::StepList(msg) => write!(f, "{msg}"),
+            ClientError::Launchers(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -519,6 +524,16 @@ impl Client {
     pub async fn start_plan(&self, input: &CreatePlan) -> Result<PlanDetail, ClientError> {
         let url = format!("{}/plans", self.base_url);
         self.answer(self.http.post(url).json(input)).await
+    }
+
+    /// `GET /projects/{id}/plan-roles`.
+    pub async fn plan_roles(&self, project_id: &str) -> Result<PlanRoles, ClientError> {
+        let url = format!(
+            "{}/projects/{}/plan-roles",
+            self.base_url,
+            segment(project_id)
+        );
+        self.answer(self.http.get(url)).await
     }
 
     pub async fn list_plans(&self, project_id: &str) -> Result<Vec<PlanSummary>, ClientError> {

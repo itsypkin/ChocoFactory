@@ -24,6 +24,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chocofactory_core::plan_launchers::StartCommands;
 use chocofactory_core::plans::{FOLLOWER_ID, PLANNER_ID, PlanDetail, StepReadiness};
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
@@ -54,6 +55,7 @@ const SCAN: &str = "candidate scan";
 const READ_PLAN: &str = "read plan";
 const READ_PROJECT: &str = "read project";
 const LOAD_CONFIG: &str = "load config";
+const LOAD_START_COMMANDS: &str = "load start commands";
 const CLAIM: &str = "claim";
 const RECORD: &str = "record launch";
 const PRESENCE_SCAN: &str = "presence scan";
@@ -294,11 +296,24 @@ impl Context {
             if !control && !ready(&detail, step_id) {
                 continue;
             }
+            // Read for every claim, so that an edit needs no restart. A file
+            // that can't be read leaves the step pending.
+            let commands = match StartCommands::load(&server.config_root) {
+                Ok(commands) => commands,
+                Err(error) => {
+                    self.faults.failed(LOAD_START_COMMANDS, plan, None, error);
+                    continue;
+                }
+            };
+            self.faults.succeeded(LOAD_START_COMMANDS, plan, None);
             // Here, after everything that was awaited to prepare the claim.
             if self.stop.borrow().is_some() {
                 return;
             }
-            let resolve = |role: &str, cli: Option<&str>| config.select(role, cli);
+            let resolve = |role: &str, cli: Option<&str>| {
+                let selected = config.select(role, cli)?;
+                Ok(selected.started_with(&commands))
+            };
             let claim = match plans::claim(pool, plan_id, step_id, now, resolve).await {
                 Ok(claim) => claim,
                 // Something else was decided since the scan.
@@ -606,7 +621,7 @@ roles:
             let resolve = |_: &str, cli: Option<&str>| {
                 Ok(SelectedRole {
                     cli: if cli == Some("omp") { "omp" } else { "claude" },
-                    argv: &argv,
+                    argv: argv[..].into(),
                     role_prompt: String::new(),
                     project_prompt: None,
                 })
@@ -650,6 +665,11 @@ roles:
                 let front = match shown {
                     "agent" => vec![self.column(plan, step, "cli").await.unwrap()],
                     "shell" => vec!["/bin/zsh".into(), "-l".into()],
+                    "wrapper" => ["/x/aig", "omp", "--session-id"]
+                        .map(String::from)
+                        .into_iter()
+                        .chain(session.clone())
+                        .collect(),
                     _ => vec!["vim".into()],
                 };
                 let state = if shown == "finished" { shown } else { "live" };
@@ -1500,13 +1520,15 @@ roles:
                 ),
                 ("live", "the tab's `state` is `live`"),
                 (
-                    "harness",
-                    "the file name of `foreground.argv[0]` is the contact's CLI, `claude` or `omp`",
+                    "agent in front",
+                    "the file name of `foreground.argv[0]` is the contact's CLI, `claude` or \
+                     `omp`, or one of the other `foreground.argv` entries is exactly the \
+                     contact's session ID. Do not judge",
                 ),
                 ("all three", "Send only if all three of these are true"),
                 (
                     "uncertain",
-                    "uncertain, or only a shell is in front, send nothing",
+                    "uncertain, or only a bare shell is in front, send nothing",
                 ),
                 (
                     "plain send",
@@ -1743,5 +1765,181 @@ roles:
         for plan in [&bad, &refused] {
             assert_eq!(world.state(plan, "w1").await, "running", "{plan}");
         }
+    }
+
+    /// Writes this computer's start commands where the daemon reads them.
+    fn set_start_commands(world: &World, json: &str) {
+        let file = world.server.config_root.join("plan-launchers.json");
+        std::fs::write(file, json).unwrap();
+    }
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| word.to_string()).collect()
+    }
+
+    /// The command saved for `step`.
+    async fn saved(world: &World, plan: &str, step: &str) -> Vec<String> {
+        let saved = world.column(plan, step, "argv").await.unwrap();
+        serde_json::from_str(&saved).unwrap()
+    }
+
+    #[tokio::test]
+    async fn agents_start_from_this_computers_command_and_reopen_runs_the_saved_one() {
+        let mut world = World::new().await;
+        let project = world.project("demo").await;
+        let config = project.1.join(".chocofactory/plans/config.yaml");
+        let lead = "commands: { claude: [claude, --model, lead-model] }";
+        let both = "commands: { claude: [claude], omp: [omp, --model, lead-omp] }";
+        std::fs::write(config, CONFIG.replace(lead, both)).unwrap();
+        set_start_commands(&world, r#"{"omp": "aig omp"}"#);
+        for nth in 1..=4 {
+            let receipt = format!(r#"{{"address":"t5{nth}","state":"live"}}"#);
+            world.fixture.answer(&format!("hc.run.{nth}"), "0", receipt);
+        }
+        let plan = world.plan(&project).await;
+        world
+            .sql("UPDATE plan_steps SET cli = 'omp' WHERE id = '@planner'")
+            .await;
+        world.workers(&plan, &[("w1", &[], Some("omp"))]).await;
+        world.tick().await;
+
+        let runs = world.runs();
+        let steps = [(PLANNER_ID, "lead-omp"), ("w1", "writer-omp")];
+        assert_eq!(runs.len(), steps.len(), "{runs:?}");
+        for ((step, model), (session, run)) in steps.into_iter().zip(&runs) {
+            let base = argv(&["aig", "omp", "--model", model]);
+            assert_eq!(saved(&world, &plan, step).await, base, "{step}");
+            let own = world.column(&plan, step, "session_id").await.unwrap();
+            assert_eq!(*session, own, "{step}");
+            assert_eq!(run.len(), 7, "{run:?}");
+            assert_eq!(run[..4], base[..], "{step}");
+            assert_eq!(run[4..6], argv(&["--session-id", session])[..], "{step}");
+        }
+        let session = world.column(&plan, "w1", "session_id").await.unwrap();
+        let old = argv(&["aig", "omp", "--model", "writer-omp"]);
+
+        // A shell, the wrapper, a shell: the wrapper was taken for the agent,
+        // so the two shell readings are not two in a row.
+        let rows = |planner, worker| [(&*plan, PLANNER_ID, planner), (&*plan, "w1", worker)];
+        world.scan(&rows("shell", "wrapper")).await;
+        world.scan(&rows("wrapper", "wrapper")).await;
+        world.scan(&rows("shell", "finished")).await;
+        assert_eq!(world.state(&plan, PLANNER_ID).await, "running");
+        assert_eq!(world.state(&plan, "w1").await, "blocked");
+
+        set_start_commands(&world, r#"{"omp": "wrap2 run omp"}"#);
+        // Nothing listed and nothing at the saved address: the agent is gone.
+        world.fixture.answer("hc.get", "3", "");
+        let ack = world.ask(Recovery::Reopen, &plan, "w1").await.unwrap();
+        assert_eq!(ack.terminal.as_deref(), Some("t53"));
+        let runs = world.runs();
+        assert_eq!(runs.len(), 3, "{runs:?}");
+        let mut resumed = old.clone();
+        resumed.extend(argv(&["--resume", &session]));
+        assert_eq!(runs[2], (session.clone(), resumed), "the saved command");
+        assert_eq!(saved(&world, &plan, "w1").await, old);
+
+        world.scan(&rows("wrapper", "finished")).await;
+        assert_eq!(world.state(&plan, "w1").await, "blocked");
+        world.fixture.answer("hc.get", "3", "");
+        let ack = world.ask(Recovery::Retry, &plan, "w1").await.unwrap();
+        assert_eq!(ack.terminal.as_deref(), Some("t54"));
+        let runs = world.runs();
+        assert_eq!(runs.len(), 4, "{runs:?}");
+        let (fresh, run) = &runs[3];
+        assert_ne!(*fresh, session);
+        let new = argv(&["wrap2", "run", "omp", "--model", "writer-omp"]);
+        assert_eq!(run.len(), 8, "{run:?}");
+        assert_eq!(run[..5], new[..], "the current command");
+        assert_eq!(run[5..7], argv(&["--session-id", fresh])[..]);
+        assert!(run[7].starts_with(&format!("Choco plan {plan}, step w1\n")));
+        assert_eq!(saved(&world, &plan, "w1").await, new);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_start_command_file_holds_new_agents_and_nothing_else() {
+        let log = LogBuf::default();
+        let _capture = log.capture();
+        let mut world = World::new().await;
+        let project = world.project("demo").await;
+        let plan = world.plan(&project).await;
+        let steps: [(&str, &[&str], Option<&str>); 4] = [
+            ("healthy", &[], None),
+            ("lost", &[], None),
+            ("waiting", &[], None),
+            ("next", &["waiting"], None),
+        ];
+        world.workers(&plan, &steps).await;
+        for step in [PLANNER_ID, FOLLOWER_ID, "healthy", "lost"] {
+            world.open(&plan, step).await;
+        }
+        world
+            .sql("UPDATE plan_steps SET state = 'blocked' WHERE id = 'lost'")
+            .await;
+        let bad = r#"{"claude": "aig claude""#;
+        set_start_commands(&world, bad);
+        let file = world.server.config_root.join("plan-launchers.json");
+        let file = file.display().to_string();
+        let reason = "not valid JSON";
+        // Saved addresses read as gone unless a call says otherwise.
+        world.fixture.answer("hc.get", "3", "");
+
+        world.tick().await;
+        assert_eq!(world.state(&plan, "waiting").await, "pending");
+        assert_eq!(world.column(&plan, "waiting", "session_id").await, None);
+        assert_eq!(world.runs(), [], "nothing opened");
+
+        let before = stored(&world.pool, &plan).await;
+        let answer = world.ask(Recovery::Retry, &plan, "lost").await;
+        let (status, error) = refusal(answer).await;
+        assert_eq!(status, 400, "{error}");
+        assert!(error.starts_with(&format!("{file}: ")), "{error}");
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(stored(&world.pool, &plan).await, before);
+        assert_eq!(world.runs(), []);
+
+        // A running step is inspected as usual.
+        let rows = [(&*plan, FOLLOWER_ID, "agent"), (&*plan, "healthy", "agent")];
+        let expected = world.tabs(&rows).await;
+        let asked = gets(&world.fixture).len();
+        world.context.presence_due = Instant::now();
+        world.tick().await;
+        assert_eq!(gets(&world.fixture)[asked..], expected);
+        assert_eq!(world.state(&plan, "healthy").await, "running");
+        assert_eq!(world.state(&plan, "waiting").await, "pending");
+        let found = failures(&log);
+        assert_eq!(found.len(), 1, "logged once: {found:?}");
+        for part in [
+            "operation=\"load start commands\"",
+            &format!("plan_id=\"{plan}\""),
+            &file,
+            reason,
+        ] {
+            assert!(found[0].contains(part), "{part}: {}", found[0]);
+        }
+
+        // A reopen runs the saved command, whatever the file holds.
+        let ack = world.ask(Recovery::Reopen, &plan, "lost").await.unwrap();
+        assert_eq!(ack.terminal.as_deref(), Some("t49"));
+        let session = world.column(&plan, "lost", "session_id").await.unwrap();
+        let resumed = argv(&["claude", "--resume", &session]);
+        assert_eq!(world.runs(), [(session, resumed)]);
+
+        set_start_commands(&world, r#"{"claude": "aig claude"}"#);
+        world.tick().await;
+        assert_eq!(world.state(&plan, "waiting").await, "running");
+        let runs = world.runs();
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        let base = argv(&["aig", "claude", "--model", "writer-model"]);
+        assert_eq!(runs[1].1[..4], base[..]);
+
+        // The fault was retired, so the same one is said again.
+        set_start_commands(&world, bad);
+        world
+            .sql("UPDATE plan_steps SET state = 'done' WHERE id = 'waiting'")
+            .await;
+        world.tick().await;
+        assert_eq!(world.state(&plan, "next").await, "pending");
+        assert_eq!(failures(&log).len(), 2, "{:?}", failures(&log));
     }
 }

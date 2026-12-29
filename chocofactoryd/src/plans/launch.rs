@@ -181,7 +181,7 @@ mod tests {
     fn role() -> SelectedRole<'static> {
         SelectedRole {
             cli: "omp",
-            argv: &ARGV,
+            argv: ARGV[..].into(),
             role_prompt: "Write it".into(),
             project_prompt: None,
         }

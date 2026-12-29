@@ -228,6 +228,24 @@ impl fmt::Display for StepReadiness {
     }
 }
 
+/// A project's plan roles, as `GET /projects/{id}/plan-roles` answers. It
+/// holds no command and no prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanRoles {
+    pub planner_role: String,
+    /// By name.
+    pub roles: Vec<PlanRole>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanRole {
+    pub name: String,
+    /// The role's default CLI.
+    pub cli: String,
+    /// Every CLI the role has a command for, sorted.
+    pub clis: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Debug;

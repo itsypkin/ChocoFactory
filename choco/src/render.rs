@@ -9,8 +9,9 @@ use chocofactory_core::models::{
     Event, EventType, PauseOutcome, Project, QueuedTurn, ResumeOutcome, RetryOutcome, ReviewRef,
     SendAction, SendOutcome, Task, TaskSummary,
 };
+use chocofactory_core::plan_launchers::EffectiveCommands;
 use chocofactory_core::plans::{
-    PlanAck, PlanAction, PlanContact, PlanDetail, PlanStep, PlanSummary,
+    PlanAck, PlanAction, PlanContact, PlanDetail, PlanRoles, PlanStep, PlanSummary,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -194,6 +195,41 @@ pub fn plans(list: &[PlanSummary]) -> String {
         })
         .collect();
     table(&["ID", "STATE", "PAUSED", "BLOCKED", "TITLE"], &rows)
+}
+
+/// One line for each role: its name, default CLI and every CLI it has.
+pub fn plan_roles(roles: &PlanRoles) -> String {
+    let line = |role: &chocofactory_core::plans::PlanRole| {
+        format!(
+            "{}: default {}; available {}",
+            unbroken(&role.name),
+            unbroken(&role.cli),
+            unbroken(&role.clis.join(", "))
+        )
+    };
+    let lines: Vec<String> = roles.roles.iter().map(line).collect();
+    lines.join("\n")
+}
+
+pub fn launchers(commands: &EffectiveCommands) -> String {
+    format!(
+        "claude: {}\nomp: {}",
+        unbroken(&commands.claude),
+        unbroken(&commands.omp)
+    )
+}
+
+/// `text` on one line: a line break or other control character is written as
+/// its escape, and everything else is left as it is.
+fn unbroken(text: &str) -> String {
+    let escaped = |c: char| {
+        if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
+            c.escape_default().to_string()
+        } else {
+            c.to_string()
+        }
+    };
+    text.chars().map(escaped).collect()
 }
 
 pub fn plan(plan: &PlanDetail) -> String {
