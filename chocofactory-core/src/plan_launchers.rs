@@ -618,10 +618,11 @@ mod tests {
     #[test]
     fn a_write_that_fails_late_or_early_leaves_the_old_file() {
         // A pipe takes the bytes and then fails to sync them. A file opened
-        // to read fails at the write.
-        let (reader, writer) = io::pipe().unwrap();
+        // to read fails at the write alone.
+        let (_reader, writer) = io::pipe().unwrap();
         let pipe = File::from(OwnedFd::from(writer));
-        let read_only = File::open("/dev/null").unwrap();
+        let spare = Root::holding("spare");
+        let read_only = File::open(file_path(&spare.config())).unwrap();
         for (case, staged) in [("late", pipe), ("early", read_only)] {
             let root = Root::holding("old");
             let path = file_path(&root.config());
@@ -635,7 +636,6 @@ mod tests {
             assert_eq!(kept, "old", "{case}");
             assert_eq!(names(&root.config()), [FILE_NAME], "{case}");
         }
-        drop(reader);
     }
 
     #[test]
