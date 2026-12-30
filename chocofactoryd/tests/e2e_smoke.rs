@@ -3110,6 +3110,7 @@ impl PlanHome {
                 brief: "Write it".into(),
                 needs: needs.iter().map(|&need| need.into()).collect(),
                 delay: delay.map(String::from),
+                ticket_url: None,
             });
             let input = ReplacePending {
                 revision: 0,

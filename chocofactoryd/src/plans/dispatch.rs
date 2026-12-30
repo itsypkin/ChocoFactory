@@ -581,6 +581,7 @@ roles:
                 brief: format!("Write the {id} part"),
                 needs: needs.iter().map(|&need| need.into()).collect(),
                 delay: None,
+                ticket_url: None,
             });
             let input = ReplacePending {
                 revision: 0,
@@ -1913,6 +1914,18 @@ roles:
             shell(worker),
             expected(&[
                 status,
+                &[
+                    "plan",
+                    "progress",
+                    id,
+                    "w",
+                    "--session",
+                    session,
+                    "--pr",
+                    "URL",
+                    "--ready",
+                    "no"
+                ],
                 &[
                     "plan",
                     "done",

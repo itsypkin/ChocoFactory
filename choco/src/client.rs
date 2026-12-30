@@ -15,7 +15,7 @@ use chocofactory_core::models::{
 };
 use chocofactory_core::plans::{
     CreatePlan, PlanAck, PlanDetail, PlanRoles, PlanSummary, RecoverStep, ReplacePending,
-    ReportBlocked, ReportDone,
+    ReportBlocked, ReportDone, ReportProgress,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -572,6 +572,16 @@ impl Client {
         input: &ReportBlocked,
     ) -> Result<PlanAck, ClientError> {
         let url = self.plan_url(id, &format!("/steps/{}/block", segment(step)));
+        self.answer(self.http.post(url).json(input)).await
+    }
+
+    pub async fn report_progress(
+        &self,
+        id: &str,
+        step: &str,
+        input: &ReportProgress,
+    ) -> Result<PlanAck, ClientError> {
+        let url = self.plan_url(id, &format!("/steps/{}/progress", segment(step)));
         self.answer(self.http.post(url).json(input)).await
     }
 

@@ -295,6 +295,9 @@ fn plan_step(step: &PlanStep) -> Vec<String> {
             ("needs", needs),
             ("delay", spec.delay.clone()),
             ("brief", Some(spec.brief.clone())),
+            ("ticket", spec.ticket_url.clone()),
+            ("pull request", step.pr_url.clone()),
+            ("ready", step.pr_url.is_some().then(|| yes_no(step.ready))),
             ("session", step.session.clone()),
             ("saved tab", step.terminal.clone()),
             ("result", step.result.clone()),
@@ -315,6 +318,7 @@ pub fn plan_ack(ack: &PlanAck) -> String {
     let recorded: Cow<str> = match ack.recorded {
         PlanAction::Done => "recorded as done".into(),
         PlanAction::Blocked => "recorded as blocked".into(),
+        PlanAction::Progress => "progress recorded".into(),
         PlanAction::Paused => "paused".into(),
         PlanAction::Resumed => "resumed".into(),
         PlanAction::Cancelled => "cancelled".into(),
@@ -2125,20 +2129,21 @@ mod tests {
                 "session": "sess-f", "terminal": "t2", "reason": null, "launch_error": null},
             "steps": [
                 {"spec": {"id": "a", "role": "writer", "cli": null, "brief": "Write",
-                        "needs": [], "delay": null},
+                        "needs": [], "delay": null, "ticket_url": "https://t.example/1"},
                     "state": "done", "session": null, "terminal": null,
                     "result": "first\u{1b}[31m\nstate         pending", "reason": null,
                     "launch_error": null, "finished_at": "2026-01-03T03:04:05Z",
-                    "readiness": null},
+                    "pr_url": "https://p.example/1", "ready": true, "readiness": null},
                 {"spec": {"id": "c", "role": "writer", "cli": null, "brief": "Check",
                         "needs": [], "delay": null},
                     "state": "running", "session": "sess-c", "terminal": "t3",
                     "result": null, "reason": null, "launch_error": null, "finished_at": null,
-                    "readiness": null},
+                    "pr_url": "https://p.example/2", "ready": false, "readiness": null},
                 {"spec": {"id": "b", "role": "writer", "cli": null, "brief": "Review",
-                        "needs": ["c"], "delay": null},
+                        "needs": ["c"], "delay": null, "ticket_url": "https://t.example/3"},
                     "state": "pending", "session": null, "terminal": null, "result": null,
                     "reason": null, "launch_error": null, "finished_at": null,
+                    "pr_url": null, "ready": false,
                     "readiness": {"kind": "needs", "ids": ["c"]}}
             ]
         }))
@@ -2154,6 +2159,27 @@ mod tests {
         ] {
             assert!(shown.contains(part), "{part:?}: {shown}");
         }
+        // The ticket, pull request and ready lines of one step's section.
+        let links = |id: &str| -> Vec<&str> {
+            let section = shown.split(&format!("\nstep {id}\n")).nth(1).unwrap();
+            let lines = section.split("\n\n").next().unwrap().lines();
+            let labels = ["  ticket ", "  pull request ", "  ready "];
+            let link = |line: &&str| labels.iter().any(|label| line.starts_with(label));
+            lines.filter(link).collect()
+        };
+        assert_eq!(
+            links("a"),
+            [
+                "  ticket        https://t.example/1",
+                "  pull request  https://p.example/1",
+                "  ready         yes",
+            ]
+        );
+        assert_eq!(
+            links("c"),
+            ["  pull request  https://p.example/2", "  ready         no"]
+        );
+        assert_eq!(links("b"), ["  ticket        https://t.example/3"]);
         let warning = "A saved tab address does not show that an agent is running there.";
         assert_eq!(shown.matches(warning).count(), 1, "{shown}");
     }

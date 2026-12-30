@@ -78,13 +78,15 @@ impl From<StoreError> for ApiError {
         let message = err.to_string();
         match err {
             StoreError::MissingPlan | StoreError::MissingStep => ApiError::NotFound(message),
-            StoreError::BlankReport | StoreError::Config(_) | StoreError::InvalidGraph(_) => {
-                ApiError::BadRequest(message)
-            }
+            StoreError::BlankReport
+            | StoreError::InvalidProgressUrl { .. }
+            | StoreError::Config(_)
+            | StoreError::InvalidGraph(_) => ApiError::BadRequest(message),
             StoreError::StaleRevision
             | StoreError::FinishedPlan
             | StoreError::CancelledPlan
             | StoreError::ReportNotAccepted
+            | StoreError::ReadyWithoutPullRequest
             | StoreError::NotPending
             | StoreError::NotReady(_)
             | StoreError::NotReopenable

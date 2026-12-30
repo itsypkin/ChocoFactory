@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use clap::{ArgGroup, Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
 /// A `--interval`/`--timeout` value: parsed with the same
 /// `chocofactory_core::duration::parse_duration` the workflow YAML uses,
@@ -268,6 +268,30 @@ pub enum PlanCmd {
         #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         reason: String,
     },
+    /// Record a step's ticket, pull request or ready mark. It does not finish the step
+    #[command(group(
+        clap::ArgGroup::new("report")
+            .args(["pr", "ready", "ticket"])
+            .required(true)
+            .multiple(true)
+    ))]
+    Progress {
+        id: String,
+        #[arg(allow_hyphen_values = true)]
+        step: String,
+        /// The session ID the step's agent was given.
+        #[arg(long, value_name = "UUID")]
+        session: String,
+        /// The step's pull request, an https URL.
+        #[arg(long, value_name = "URL")]
+        pr: Option<String>,
+        /// Whether only the merge is left.
+        #[arg(long)]
+        ready: Option<YesNo>,
+        /// The step's ticket, an https URL.
+        #[arg(long, value_name = "URL")]
+        ticket: Option<String>,
+    },
     /// Stop choco from launching further steps on its own. `reopen` and `retry` still work
     Pause { id: String },
     /// Let choco start steps again
@@ -287,6 +311,13 @@ pub enum PlanCmd {
         /// A step ID, `@planner` or `@follower`.
         target: String,
     },
+}
+
+/// The value of `plan progress --ready`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum YesNo {
+    Yes,
+    No,
 }
 
 /// `choco plan launchers …`: the start commands, in this computer's config
