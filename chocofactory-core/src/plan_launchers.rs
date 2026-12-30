@@ -302,7 +302,14 @@ fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     // Not `metadata`: a link whose target is gone is an entry, not an absence.
     match std::fs::symlink_metadata(path) {
         Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Nor is a folder link that lost its target.
+            let mut folders = path.ancestors().skip(1);
+            if folders.any(|folder| folder.is_symlink() && !folder.exists()) {
+                return Err(io::Error::other("a folder link above it has no target"));
+            }
+            return Ok(None);
+        }
         Err(err) => return Err(err),
     }
     // Without `O_NONBLOCK`, opening a FIFO waits for a writer.
@@ -566,6 +573,22 @@ mod tests {
         let error = loaded.expect_err("a link with no target").to_string();
         let said = format!("{}: cannot read the file: No such file", file.display());
         assert!(error.starts_with(&said), "{error}");
+
+        // The config folder itself, or one above it, as a link to nowhere.
+        for link in [".config/chocofactory", ".config"] {
+            let root = Root::new();
+            let link = root.0.join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(root.0.join("gone"), link).unwrap();
+            let loaded = StartCommands::load(&root.config());
+            let error = loaded
+                .expect_err("a folder link with no target")
+                .to_string();
+            assert!(
+                error.contains("a folder link above it has no target"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
