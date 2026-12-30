@@ -343,7 +343,12 @@ impl Launcher {
             .map_err(|err| format!("{split}: {err}"))?;
         match exit_problem(&outcome) {
             None => Ok(()),
-            Some(problem) => Err(with_stderr(format!("{split}: {problem}"), &outcome.stderr)),
+            // herdr-app prints why it refused a command on stdout.
+            Some(problem) => {
+                let problem = format!("{split}: {problem}");
+                let problem = with_output(problem, "stdout", &outcome.stdout);
+                Err(with_stderr(problem, &outcome.stderr))
+            }
         }
     }
 
@@ -412,12 +417,17 @@ fn exit_problem(outcome: &ShellOutcome) -> Option<String> {
     }
 }
 
+/// `problem`, followed by whatever the tool said on `channel`.
+fn with_output(problem: String, channel: &str, said: &str) -> String {
+    match said.trim() {
+        "" => problem,
+        text => format!("{problem}; {channel}: {text}"),
+    }
+}
+
 /// `problem`, followed by whatever the tool said on stderr.
 fn with_stderr(problem: String, stderr: &str) -> String {
-    match stderr.trim() {
-        "" => problem,
-        text => format!("{problem}; stderr: {text}"),
-    }
+    with_output(problem, "stderr", stderr)
 }
 
 /// The JSON a query printed, or why there is none to trust.

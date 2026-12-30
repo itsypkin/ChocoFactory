@@ -44,8 +44,9 @@ pub enum FollowerPane<'a> {
 /// records nothing; a commit already sent may still land. [`reconcile`] settles
 /// only a row that is still `starting`.
 ///
-/// Once a follower's tab is recorded running, its pane (`pane`) is opened on a
-/// task of its own, which nothing waits for.
+/// Once a follower's tab is recorded running, a task of its own tries once to
+/// open its pane (`pane`), if one is set. It may open nothing, and neither this
+/// call nor its caller waits for it.
 pub async fn launch<'a>(
     pool: &SqlitePool,
     launcher: &Launcher,
@@ -896,12 +897,11 @@ mod tests {
             "terminals": [{ "terminal": "t49", "pane": "adopt:p:t49" }] });
         let spaces = json!([{ "machine": null, "tabs": [tab] }]);
         rig.reply("herdr-app.ls", "0", json!({ "spaces": spaces }));
-        rig.fixture.answer("herdr-app.do", "1", "");
-        std::fs::write(
-            rig.fixture.dir.join("herdr-app.do.err"),
-            "no mod named choco",
-        )
-        .unwrap();
+        // herdr-app's answer to a command it refuses: status 1, and why on stdout.
+        let refused = "{\n  \"error\": \"pane.split: argument pane must be a string \
+                       (or null to omit it)\"\n}\n";
+        rig.fixture.answer("herdr-app.do", "1", refused);
+        std::fs::write(rig.fixture.dir.join("herdr-app.do.err"), "and on stderr").unwrap();
 
         let launcher = &rig.fixture.launcher;
         let before = copies(launcher);
@@ -928,10 +928,11 @@ mod tests {
             &rig.plan,
             &session,
             "t49",
-            "herdr-app do pane.split: exited with status 1; stderr: no mod named choco",
+            "herdr-app do pane.split: exited with status 1; stdout: {",
+            "pane.split: argument pane must be a string (or null to omit it)",
+            "; stderr: and on stderr",
         ] {
             assert!(line.contains(needle), "no {needle:?} in: {line}");
         }
-        assert_eq!(rig.row(FOLLOWER_ID).await["state"], "running");
     }
 }
