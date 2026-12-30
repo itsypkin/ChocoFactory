@@ -901,7 +901,6 @@ mod tests {
         let refused = "{\n  \"error\": \"pane.split: argument pane must be a string \
                        (or null to omit it)\"\n}\n";
         rig.fixture.answer("herdr-app.do", "1", refused);
-        std::fs::write(rig.fixture.dir.join("herdr-app.do.err"), "and on stderr").unwrap();
 
         let launcher = &rig.fixture.launcher;
         let before = copies(launcher);
@@ -930,7 +929,6 @@ mod tests {
             "t49",
             "herdr-app do pane.split: exited with status 1; stdout: {",
             "pane.split: argument pane must be a string (or null to omit it)",
-            "; stderr: and on stderr",
         ] {
             assert!(line.contains(needle), "no {needle:?} in: {line}");
         }

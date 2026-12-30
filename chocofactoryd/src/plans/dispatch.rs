@@ -1019,6 +1019,8 @@ roles:
         world.tick().await;
         world.fixture.answer("hc.get", "3", "");
         show(&world, &["t49", "t51"]);
+        let session = world.column(&plan, FOLLOWER_ID, "session_id").await;
+        let session = session.unwrap();
         let block = format!(
             "UPDATE plan_steps SET state = 'blocked' WHERE plan_id = '{plan}' \
              AND id = '{FOLLOWER_ID}'"
@@ -1045,6 +1047,7 @@ roles:
             if recovery == Recovery::Retry {
                 // The split is refused, which changes nothing else.
                 world.fixture.answer("herdr-app.do", "1", "");
+                std::fs::write(world.fixture.dir.join("herdr-app.do.err"), "no window").unwrap();
             }
             let answer = tokio::time::timeout(soon, world.ask(recovery, &plan, FOLLOWER_ID)).await;
             let answer = answer.expect("the ack waited for the pane");
@@ -1065,6 +1068,18 @@ roles:
             let call = format!("hc.get.@{address}");
             world.fixture.answer(&call, "3", "");
         }
+        assert!(
+            log.text()
+                .contains("exited with status 1; stderr: no window")
+        );
+        let [reopen, retry] = &world.runs()[..] else {
+            panic!("not two opens: {:?}", world.runs());
+        };
+        assert_eq!(reopen.0, session);
+        assert_eq!(reopen.1, argv(&["claude", "--resume", &session]));
+        assert_ne!(retry.0, session);
+        assert_eq!(retry.1[..3], ["omp", "--model", "watch-model"]);
+        let retry_session = retry.0.clone();
 
         // A reopen reads the configuration only for the pane: no setting is
         // said nothing of, and a failure to read one is only logged.
@@ -1096,6 +1111,8 @@ roles:
                 already + warnings,
                 "{why}"
             );
+            let saved = argv(&["omp", "--model", "watch-model", "--resume", &retry_session]);
+            assert_eq!(world.runs().last().unwrap().1, saved, "{why}");
             if warnings == 1 {
                 let text = log.text();
                 let line = text
