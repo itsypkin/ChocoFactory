@@ -754,9 +754,9 @@ async fn refused_report(
 /// It finishes and blocks nothing: the step's state, result, reason, finish
 /// time and launch error are left as they are.
 ///
-/// A field left out keeps its stored value. A ready mark that the report
-/// doesn't give is cleared by a pull request other than the stored one, and one
-/// that says ready needs a pull request, reported or stored.
+/// A field left out keeps its stored value, with one exception: a ready mark
+/// that the report doesn't give is cleared by a pull request other than the
+/// stored one. Saying ready needs a pull request, reported or stored.
 pub async fn report_progress(
     pool: &SqlitePool,
     plan_id: &str,

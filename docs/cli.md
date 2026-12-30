@@ -594,12 +594,13 @@ terminal tabs and tasks as they are.
 `progress` records a step's ticket link, its pull request and whether only the
 merge is left, and finishes nothing: only `done` does, and only then do the
 steps that need it start. It takes at least one of `--pr`, `--ready` and
-`--ticket`, and a value you leave out is kept. Only the worker's current session
-can report, while the step is `starting`, `running` or `blocked`, in a plan that
-is not cancelled; a pause does not stop it. Both links are `https` URLs. Ready is
-the agent's own word, which nothing checks, and needs a pull request.
+`--ticket`. A value you leave out is kept, except the ready mark: a different
+pull request clears it unless the same report sets it. Only the worker's current
+session can report, while the step is `starting`, `running` or `blocked`, in a
+plan that is not cancelled; a pause does not stop it. Both links are `https`
+URLs. Ready is the agent's own word, which nothing checks, and needs a pull
+request.
 
-A different pull request clears the ready mark unless the same report sets it.
 Every move to blocked, including a lost tab or a failed reopen, clears the ready
 mark; the pull request and ticket are kept, and the agent can report
 `--ready yes` again. A fresh agent from `retry` starts without the mark, and

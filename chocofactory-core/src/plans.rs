@@ -89,7 +89,8 @@ pub struct ReportBlocked {
 }
 
 /// A session's report on its step's ticket and pull request, which finishes
-/// nothing. A field left out keeps the stored value.
+/// nothing. A field left out keeps the stored value, except that a `pr_url`
+/// other than the stored one clears the ready mark unless `ready` is given.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReportProgress {
     pub session: String,

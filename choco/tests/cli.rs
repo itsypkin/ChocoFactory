@@ -5277,6 +5277,13 @@ async fn plan_agents_commands_work_as_printed() {
     let said = rig.shell(&line, "").await;
     let recorded = format!("plan {id}, step a: progress recorded\n");
     assert_eq!(said.stdout, recorded);
+    let opened = rig.status(&id).await;
+    let a = &opened["steps"][0];
+    assert_eq!((&a["pr_url"], &a["ready"]), (&json!(pr), &json!(false)));
+    assert_eq!(a["state"], "running");
+    assert_eq!(opened["steps"][1]["state"], "pending");
+    let needs = json!({"kind": "needs", "ids": ["a"]});
+    assert_eq!(opened["steps"][1]["readiness"], needs);
     let line = line.replace("--ready no", "--ready yes --json");
     let ack: Value = serde_json::from_str(&rig.shell(&line, "").await.stdout).unwrap();
     assert_eq!(
@@ -5289,7 +5296,6 @@ async fn plan_agents_commands_work_as_printed() {
     assert_eq!((&a["pr_url"], &a["ready"]), (&json!(pr), &json!(true)));
     assert_eq!(a["state"], "running");
     assert_eq!(plan["steps"][1]["state"], "pending");
-    let needs = json!({"kind": "needs", "ids": ["a"]});
     assert_eq!(plan["steps"][1]["readiness"], needs);
     let session = a["session"].as_str().unwrap();
     let out = rig
