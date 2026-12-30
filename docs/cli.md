@@ -558,7 +558,11 @@ finished) is a `409`.
 
 A plan is an ordered list of steps, each done by an agent in its own terminal
 tab. The daemon opens the tabs on its own schedule. A project's plan roles live
-in `.chocofactory/plans/config.yaml`, under the project's repo directory.
+in `.chocofactory/plans/config.yaml`, under the project's repo directory. The
+file's optional `follower_pane: <mod name>` asks for that herdr-app mod in a pane
+beside the follower: after the follower's new tab is recorded running, the daemon
+tries once to open it, only logs a failure, and does not open it again when it
+restarts.
 
 A first plan, step by step, with roles to copy: [plans.md](plans.md).
 

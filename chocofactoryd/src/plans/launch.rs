@@ -8,14 +8,25 @@
 
 use std::path::Path;
 
+use chocofactory_core::plans::FOLLOWER_ID;
 use sqlx::SqlitePool;
 
 use crate::db::plans::{self, Claim, LaunchOutcome, StoreError};
 use crate::plans::launcher::{Launcher, Lookup, OpenRequest, Presence};
-use crate::plans::notify_attention;
+use crate::plans::{config, notify_attention};
 
 /// The `launch_error` of a start that [`reconcile`] settles as blocked.
 const INTERRUPTED: &str = "the launch was interrupted before its result was recorded";
+
+/// Which mod to open beside the tab, if the tab is the follower's.
+#[derive(Debug, Clone, Copy)]
+pub enum FollowerPane<'a> {
+    /// The `follower_pane` of the configuration the launch was prepared from.
+    Known(Option<&'a str>),
+    /// Nobody has read the configuration: a reopen runs the saved command
+    /// without it.
+    Unread,
+}
 
 /// Opens a tab for `claim` and records the outcome. A step that ends up blocked
 /// is recorded, not an error. Returns the outcome, and whether it is what
@@ -32,11 +43,16 @@ const INTERRUPTED: &str = "the launch was interrupted before its result was reco
 /// Dropping this may leave a tab. A drop before the outcome's commit is sent
 /// records nothing; a commit already sent may still land. [`reconcile`] settles
 /// only a row that is still `starting`.
+///
+/// Once a follower's tab is recorded running, a task of its own tries once to
+/// open its pane (`pane`), if one is set. It may open nothing, and neither this
+/// call nor its caller waits for it.
 pub async fn launch<'a>(
     pool: &SqlitePool,
     launcher: &Launcher,
     claim: Claim<'_>,
     prompt: impl Into<Option<&'a str>>,
+    pane: FollowerPane<'_>,
 ) -> Result<(LaunchOutcome, bool), StoreError> {
     let prompt = prompt.into();
     let plan = claim.detail();
@@ -59,7 +75,67 @@ pub async fn launch<'a>(
         }
     };
     let blocked = record(pool, &plan.summary.id, claim.step_id(), session, &outcome).await?;
+    if let LaunchOutcome::Running { address } = &outcome
+        && claim.step_id() == FOLLOWER_ID
+    {
+        open_pane(pool, launcher, pane, &plan.summary.id, session, address);
+    }
     Ok((outcome, blocked))
+}
+
+/// Tries once to open the follower's pane beside `address`, on a task of its
+/// own. A failure is logged and changes nothing else. Nothing about it is
+/// stored, so a task that is dropped is not taken up again.
+fn open_pane(
+    pool: &SqlitePool,
+    launcher: &Launcher,
+    pane: FollowerPane<'_>,
+    plan_id: &str,
+    session: &str,
+    address: &str,
+) {
+    let known = match pane {
+        FollowerPane::Known(None) => return,
+        FollowerPane::Known(Some(name)) => Some(name.to_string()),
+        FollowerPane::Unread => None,
+    };
+    let (pool, launcher) = (pool.clone(), launcher.clone());
+    let [plan_id, session, address] = [plan_id, session, address].map(String::from);
+    tokio::spawn(async move {
+        let name = match known {
+            Some(name) => Ok(Some(name)),
+            None => configured_pane(&pool, &plan_id).await,
+        };
+        let opened = match name {
+            Ok(None) => return,
+            Ok(Some(name)) => {
+                launcher
+                    .split_beside(&address, &session, &name, &plan_id)
+                    .await
+            }
+            Err(why) => Err(format!("could not read follower_pane: {why}")),
+        };
+        if let Err(reason) = opened {
+            tracing::warn!(
+                plan_id,
+                address,
+                session,
+                reason,
+                "could not confirm a pane beside the plan follower"
+            );
+        }
+    });
+}
+
+/// The `follower_pane` of the plan's project, as its configuration reads now.
+async fn configured_pane(pool: &SqlitePool, plan_id: &str) -> Result<Option<String>, String> {
+    let registration = plans::registration(pool, plan_id).await;
+    let (cwd, repo_path) = registration.map_err(|err| err.to_string())?;
+    let load = move || config::load(repo_path.as_deref(), Some(&cwd));
+    let loaded = tokio::task::spawn_blocking(load).await;
+    let config = loaded.map_err(|err| err.to_string())?;
+    let config = config.map_err(|err| err.to_string())?;
+    Ok(config.follower_pane().map(String::from))
 }
 
 async fn record(
@@ -168,7 +244,10 @@ mod tests {
     use crate::db::plans::{ControlAssignment, Tab};
     use crate::db::{connect, projects};
     use crate::plans::config::{self, SelectedRole};
-    use crate::plans::launcher::tests::Fixture;
+    use crate::plans::launcher::tests::{Fixture, copies, settled};
+    use crate::test_support::LogBuf;
+
+    const NO_PANE: FollowerPane<'static> = FollowerPane::Known(None);
 
     static ARGV: LazyLock<Vec<String>> = LazyLock::new(|| {
         ["omp", "--model", "anthropic/claude-opus-5", "--thinking"]
@@ -372,7 +451,9 @@ mod tests {
         for claim in won {
             claimed.push((claim.session().to_string(), claim.detail().clone()));
             let launcher = &rig.fixture.launcher;
-            launch(&rig.pool, launcher, claim, prompt).await.unwrap();
+            launch(&rig.pool, launcher, claim, prompt, NO_PANE)
+                .await
+                .unwrap();
         }
         let log = rig.fixture.log("hc");
         let runs = log.iter().filter(|arg| *arg == "--bg").count();
@@ -504,7 +585,9 @@ mod tests {
         rig.reply("hc.ls", "0", json!({ "terminals": [] }));
         let claim = rig.claim(FOLLOWER_ID).await.unwrap();
         let launcher = &rig.fixture.launcher;
-        launch(&rig.pool, launcher, claim, "Follow").await.unwrap();
+        launch(&rig.pool, launcher, claim, "Follow", NO_PANE)
+            .await
+            .unwrap();
 
         let row = rig.row(FOLLOWER_ID).await;
         assert_eq!(
@@ -676,7 +759,9 @@ mod tests {
         let claim = rig.claim("a").await.unwrap();
         let session = claim.session().to_string();
         rig.show_tab("a", "t77", &["/Users/me/.bun/bin/omp"]).await;
-        launch(&rig.pool, launcher, claim, "Work").await.unwrap();
+        launch(&rig.pool, launcher, claim, "Work", NO_PANE)
+            .await
+            .unwrap();
         running_at(&rig.row("a").await, "t77");
         let log = rig.fixture.log("hc");
         assert_eq!(log[0], "run");
@@ -730,7 +815,9 @@ mod tests {
             };
             let from = rig.fixture.log("hc").len();
             let launcher = &rig.fixture.launcher;
-            launch(&rig.pool, launcher, claim, "Work").await.unwrap();
+            launch(&rig.pool, launcher, claim, "Work", NO_PANE)
+                .await
+                .unwrap();
 
             let row = rig.row(step).await;
             assert_eq!(
@@ -784,12 +871,66 @@ mod tests {
         let claim = rig.claim("b").await.unwrap();
         plans::cancel(&rig.pool, &rig.plan).await.unwrap();
         rig.reply("hc.run", "0", json!({ "address": "t49", "state": "live" }));
-        launch(&rig.pool, launcher, claim, "Work").await.unwrap();
+        launch(&rig.pool, launcher, claim, "Work", NO_PANE)
+            .await
+            .unwrap();
         let row = rig.row("b").await;
         assert_eq!(
             (&row["state"], &row["terminal"]),
             (&json!("running"), &json!("t49"))
         );
         assert_eq!(rig.detail().await.summary.state, PlanState::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_pane_split_is_logged_once() {
+        let log = LogBuf::default();
+        let _capture = log.capture();
+        let rig = Rig::new(&["a", "b"]).await;
+        rig.open(PLANNER_ID).await;
+        rig.reply("hc.run", "0", json!({ "address": "t49", "state": "live" }));
+        let claim = rig.claim(FOLLOWER_ID).await.unwrap();
+        let session = claim.session().to_string();
+        let labels = json!({ "choco.session": session });
+        rig.reply("hc.get", "0", json!({ "state": "live", "labels": labels }));
+        let tab = json!({ "id": "adopt:tb:t49",
+            "terminals": [{ "terminal": "t49", "pane": "adopt:p:t49" }] });
+        let spaces = json!([{ "machine": null, "tabs": [tab] }]);
+        rig.reply("herdr-app.ls", "0", json!({ "spaces": spaces }));
+        // herdr-app's answer to a command it refuses: status 1, and why on stdout.
+        let refused = "{\n  \"error\": \"pane.split: argument pane must be a string \
+                       (or null to omit it)\"\n}\n";
+        rig.fixture.answer("herdr-app.do", "1", refused);
+
+        let launcher = &rig.fixture.launcher;
+        let before = copies(launcher);
+        let pane = FollowerPane::Known(Some("choco"));
+        launch(&rig.pool, launcher, claim, "Follow", pane)
+            .await
+            .unwrap();
+        settled(launcher, before).await;
+
+        let asked = rig.fixture.log("herdr-app");
+        assert_eq!(
+            asked.iter().filter(|arg| *arg == "do").count(),
+            1,
+            "{asked:?}"
+        );
+        let text = log.text();
+        let warned: Vec<&str> = text.lines().filter(|line| line.contains("pane")).collect();
+        let [line] = warned[..] else {
+            panic!("not one line about the pane: {text}");
+        };
+        for needle in [
+            "WARN",
+            "could not confirm a pane beside the plan follower",
+            &rig.plan,
+            &session,
+            "t49",
+            "herdr-app do pane.split: exited with status 1; stdout: {",
+            "pane.split: argument pane must be a string (or null to omit it)",
+        ] {
+            assert!(line.contains(needle), "no {needle:?} in: {line}");
+        }
     }
 }
