@@ -508,12 +508,14 @@ and 5 if the five minutes pass first. Go on only after a 0. Without `--now` the
 running turn finishes without the correction, and only later turns get it. A
 `stuck` task needs no pause: send, then `choco task retry <id>`.
 
-Before sending, check the stage in `choco task status <id>`, and go on only if
-the task is paused at the stage you expect. Don't paste the next block at a
-human gate (`gate_markers` in `choco --json task status <id>` is then a list,
-even an empty one): there the message is the gate's answer. `choco task resume
-<id>` ends the pause and leaves the gate waiting. Off a gate, send, and resume
-only if that worked:
+Before sending, check the stage in `choco task status <id>`. Go on only if the
+task is paused at the stage you expect and its workflow shows that this stage
+isn't a `human_gate`: at a human gate the message is the gate's answer. A list
+in `gate_markers` (`choco --json task status <id>`), even an empty one, shows a
+gate, but `null` doesn't show there is none: a workflow that can't be read also
+gives `null`. `choco task resume <id>` ends the pause at a gate too, and the gate
+then works as usual, so one that watches for its answer may move on by itself.
+Off a gate, send, and resume only if that worked:
 
 ```bash
 choco task send "$id" --text "the correction" && choco task resume "$id"
