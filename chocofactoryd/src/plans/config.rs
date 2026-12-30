@@ -639,7 +639,7 @@ roles:
         let with = |value| format!("{ONE_ROLE}follower_pane: {value}\n");
         project.write("config.yaml", &with("\"board: demo\""));
         assert_eq!(project.load().unwrap().follower_pane(), Some("board: demo"));
-        for value in ["null", "true", "[choco]", "{ mod: choco }"] {
+        for value in ["true", "null", "[choco]", "{ mod: choco }"] {
             project.write("config.yaml", &with(value));
             let Err(err) = project.load() else {
                 panic!("follower_pane: {value} was accepted");

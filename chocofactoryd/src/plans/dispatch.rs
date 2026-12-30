@@ -1058,7 +1058,12 @@ roles:
             assert_eq!(answer.unwrap(), ack(action, address));
             assert_eq!(world.state(&plan, FOLLOWER_ID).await, "running");
             tab_of(&world.pool, &world.fixture, &plan, FOLLOWER_ID, address).await;
-            until(|| gets(&world.fixture).iter().any(|call| call[4] == address)).await;
+            // Held at its query, unless there is no pane work at all.
+            until(|| {
+                gets(&world.fixture).iter().any(|call| call[4] == address)
+                    || copies(&world.fixture.launcher) == before
+            })
+            .await;
             std::fs::remove_file(&held).unwrap();
             settled(&world.fixture.launcher, before).await;
             assert_eq!(splits(&world).last(), Some(&split_of(&plan, address)));

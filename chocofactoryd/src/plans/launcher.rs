@@ -1104,13 +1104,14 @@ pub(crate) mod tests {
             ("1", &ours, "hc get: exited with status 1"),
         ] {
             fixture.answer("hc.get", code, reply);
-            let error = open().await.expect_err(why);
+            let opened = open().await;
+            assert_eq!(fixture.log("herdr-app"), [""; 0], "{why}: {opened:?}");
+            let error = opened.expect_err(why);
             assert!(
                 error.starts_with("could not verify the terminal"),
                 "{error}"
             );
             assert!(error.contains(why), "{error}");
-            assert_eq!(fixture.log("herdr-app"), [""; 0], "{why}");
         }
 
         fixture.answer("hc.get", "0", ours);
@@ -1126,6 +1127,25 @@ pub(crate) mod tests {
             // One more look, and no split.
             assert_eq!(fixture.log("herdr-app"), vec!["ls"; looks], "{why}");
         }
+
+        // herdr-app goes away once it has listed the tab, so the split cannot
+        // be started.
+        fixture.answer("herdr-app.ls", "0", showing_t49());
+        fixture.set("herdr-app.ls.hold", "");
+        let gone = async {
+            wait_until("the next look", || async {
+                (fixture.log("herdr-app").len() == 3)
+                    .then_some(())
+                    .ok_or_else(String::new)
+            })
+            .await;
+            std::fs::remove_file(fixture.dir.join("herdr-app")).unwrap();
+            std::fs::remove_file(fixture.dir.join("herdr-app.ls.hold")).unwrap();
+        };
+        let (opened, ()) = tokio::join!(open(), gone);
+        let error = opened.expect_err("split without herdr-app");
+        let unstarted = "herdr-app do pane.split: failed to start command";
+        assert!(error.starts_with(unstarted), "{error}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
