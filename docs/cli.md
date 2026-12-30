@@ -585,9 +585,9 @@ choco plan retry ID TARGET
 steps, a YAML list in `--file` (`-` reads standard input), and the revision
 from `status`. Empty input is refused and `[]` removes every pending step, and
 is refused if no started step would remain. The agents of a plan report with
-`progress`, `done` and `block`. The reply to a report that newly blocks a step waits for
-one attempt to run the `on_attention` command, if one is configured, and an
-attempt that fails or is cut short is not repeated. `pause` stops further
+`progress`, `done` and `block`. The reply to a report that newly blocks a step
+waits for one attempt to run the `on_attention` command, if one is configured,
+and an attempt that fails or is cut short is not repeated. `pause` stops further
 automatic launches (`reopen` and `retry` still work), and `cancel` leaves
 terminal tabs and tasks as they are.
 
@@ -701,8 +701,8 @@ or removed, or showed only a shell on two checks. A tab it can't read is left
 running, and a planner is not checked once there is a follower. A failed launch
 that is recorded as a block leaves the step `blocked` with the reason. If the
 agent had already reported it done or blocked, the report stands, and the
-command says that the step changed. If the daemon can't record what came of a launch, the
-command fails with that error and the step may stay `starting`, which refuses
+command says that the step changed. If the daemon can't record what came of a
+launch, the command fails with that error and the step may stay `starting`, which refuses
 both commands until a restarted daemon settles it.
 
 ## Stuck tasks

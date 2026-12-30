@@ -87,7 +87,7 @@ plan=paste-the-plan-id
 choco plan status $plan
 ```
 
-`plan status` shows each step's ticket, pull request and ready mark, as far as there are any. The agent reports them while it works, and ready is what the agent said: nothing checks the pull request.
+`plan status` shows each step's ticket, pull request and ready mark, as far as there are any. The agent reports the pull request and ready mark while it works, and can replace the ticket. Ready is what the agent said: nothing checks the pull request.
 
 With `choco plan pause $plan`, no more steps start by themselves; `choco plan resume $plan` ends the pause. `choco plan cancel $plan` ends the whole plan for good.
 

@@ -419,7 +419,8 @@ async fn load(conn: &mut SqliteConnection, plan_id: &str) -> Result<Option<Plan>
     };
     let steps = sqlx::query_as::<_, StepRow>(
         "SELECT id, position, role, cli, brief, needs, delay, ticket_url, pr_url, ready, \
-         json_quote(state) AS state, result, reason, finished_at, session_id, terminal, launch_error, first_opened_at, argv \
+         json_quote(state) AS state, result, reason, finished_at, session_id, terminal, \
+         launch_error, first_opened_at, argv \
          FROM plan_steps WHERE plan_id = ? ORDER BY position, id",
     )
     .bind(plan_id)

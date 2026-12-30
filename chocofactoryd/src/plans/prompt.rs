@@ -172,7 +172,8 @@ fn control_assignment<'r>(
          steps that have not started, and N is the revision you read:\n\n{apply}\n\
          PATH may be `-` to read the list from standard input. The file is a YAML list at the \
          top level. Each item has `id`, `role`, optionally `cli`, `brief`, and optionally \
-         `needs`, `delay` and `ticket_url` (the step's `https` ticket link). The configured roles are: {names}. For example:\n\n\
+         `needs`, `delay` and `ticket_url` (the step's `https` ticket link). The configured \
+         roles are: {names}. For example:\n\n\
          ```yaml\n- id: fix\n  role: {example}\n  brief: |\n    fix #425\n```\n\n\
          Keep `brief: |` with the text indented under it: in plain YAML a ` #` starts a \
          comment and the rest of the line is lost.\n\n\
