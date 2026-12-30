@@ -508,8 +508,12 @@ and 5 if the five minutes pass first. Go on only after a 0. Without `--now` the
 running turn finishes without the correction, and only later turns get it. A
 `stuck` task needs no pause: send, then `choco task retry <id>`.
 
-Before sending, check the stage in `choco task status <id>`: at a human gate the
-message is the gate's answer. Then send, and resume only if that worked:
+Before sending, check the stage in `choco task status <id>`, and go on only if
+the task is paused at the stage you expect. Don't paste the next block at a
+human gate (`gate_markers` in `choco --json task status <id>` is then a list,
+even an empty one): there the message is the gate's answer. `choco task resume
+<id>` ends the pause and leaves the gate waiting. Off a gate, send, and resume
+only if that worked:
 
 ```bash
 choco task send "$id" --text "the correction" && choco task resume "$id"
@@ -632,12 +636,14 @@ folder.
 
 The file is invalid if it can't be read, is not a JSON object, has a key other
 than `claude` and `omp`, or a value that is not a string or not a valid command.
-Then `get` and a `set` of one command fail with the reason, and a `set` of both
-replaces the file without reading it. It can't replace a directory at that path:
-remove that yourself first. `plan start` and `retry` are refused with the file
-and the reason. The daemon opens no new agent: pending steps wait, the reason is
-in the daemon's log, and they start once the file is fixed. Running agents,
-`reopen`, the daemon's checks of tabs and `on_attention` are not affected.
+Then `get` and a `set` of one command fail with the reason. A `set` of both
+doesn't read the old file, and repairs it if a new file can be renamed over that
+path. It can't where the folder can't be written, or where the path is a
+directory (remove that yourself first). `plan start` and `retry` are refused
+with the file and the reason. The daemon opens no new agent: pending steps wait,
+the reason is in the daemon's log, and they start once the file is fixed.
+Running agents, `reopen`, the daemon's checks of tabs and `on_attention` are not
+affected.
 
 ### Recovering a lost agent
 
