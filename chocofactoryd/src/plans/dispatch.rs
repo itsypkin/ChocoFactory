@@ -14,10 +14,12 @@
 //! row that has no outcome yet and no report stays `starting` for the next
 //! daemon; a report, or a commit already sent, stands.
 //!
-//! Accepted costs: helper calls are made one at a time, and a launch already
-//! admitted is not preempted when shutdown is asked for. The kill is sent but
-//! the daemon doesn't wait to see the helper gone. Choco kills only its own
-//! helpers: a terminal tab may outlive them.
+//! Accepted costs: the loop makes its helper calls one at a time, and a launch
+//! already admitted is not preempted when shutdown is asked for. The kill is
+//! sent but the daemon doesn't wait to see the helper gone. Choco kills only its
+//! own helpers: a terminal tab may outlive them. The calls that open a
+//! follower's pane ([`super::launch`]) are not the loop's: they run beside it,
+//! and shutdown does not wait for them.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
@@ -34,7 +36,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use crate::api::{ApiError, ServerInfo};
 use crate::db::plans::{self, Candidate, RunningTab, StoreError, Tab};
 use crate::db::projects;
-use crate::plans::launch::{ReconcileError, launch, reconcile};
+use crate::plans::launch::{FollowerPane, ReconcileError, launch, reconcile};
 use crate::plans::launcher::{Launcher, Presence};
 use crate::plans::recover::{self, Request};
 use crate::plans::{config, notify_attention, prompt};
@@ -334,7 +336,9 @@ impl Context {
                 self.faults.succeeded(operation, plan, step);
             }
             let prompt = prompt::compose(&claim, config.role_names(), server);
-            if let Err(error) = launch(pool, &self.launcher, claim, prompt.as_str()).await {
+            let pane = FollowerPane::Known(config.follower_pane());
+            let launched = launch(pool, &self.launcher, claim, prompt.as_str(), pane).await;
+            if let Err(error) = launched {
                 self.faults.failed(RECORD, plan, step, error);
             }
             // A control's first successful open is what the workers wait for.
@@ -434,7 +438,7 @@ mod tests {
     use axum::body::to_bytes;
     use axum::response::IntoResponse;
     use chocofactory_core::plans::{
-        CreatePlan, PlanAck, ReplacePending, ReportBlocked, ReportDone, StepSpec,
+        CreatePlan, PlanAck, PlanAction, ReplacePending, ReportBlocked, ReportDone, StepSpec,
     };
     use serde_json::json;
 
@@ -445,7 +449,7 @@ mod tests {
     use crate::db::plans::tests::stored;
     use crate::db::plans::{ControlAssignment, LaunchOutcome, Recovery};
     use crate::plans::config::SelectedRole;
-    use crate::plans::launcher::tests::Fixture;
+    use crate::plans::launcher::tests::{Fixture, copies, settled};
     use crate::test_support::{LOAD_ALLOWANCE, LogBuf, write_executable};
 
     const SHELL_REASON: &str = "the tab showed only a shell; close it before reopening";
@@ -871,6 +875,250 @@ roles:
             assert_eq!(refusal(answer).await, (409, error.to_string()));
             assert_eq!(stored(&world.pool, &plan).await, before, "{error}");
             assert_eq!(world.runs(), [], "{error}");
+        }
+    }
+
+    /// A project whose configuration also names a follower's pane.
+    async fn paned(world: &World) -> (String, PathBuf) {
+        let project = world.project("paned").await;
+        let config = project.1.join(".chocofactory/plans/config.yaml");
+        std::fs::write(config, format!("{CONFIG}follower_pane: choco\n")).unwrap();
+        project
+    }
+
+    /// `herdr-app ls` showing each of `addresses` in a tab of its own.
+    fn show(world: &World, addresses: &[&str]) {
+        let tabs: Vec<_> = addresses
+            .iter()
+            .map(|address| {
+                json!({ "id": format!("adopt:tb:{address}"), "terminals":
+                    [{ "terminal": address, "pane": format!("adopt:p:{address}") }] })
+            })
+            .collect();
+        let listing = json!({ "spaces": [{ "machine": null, "tabs": tabs }] });
+        world
+            .fixture
+            .answer("herdr-app.ls", "0", listing.to_string());
+    }
+
+    /// `hc get` of `address` reads a live tab of the step's committed session,
+    /// with its harness in front.
+    async fn tab_of(pool: &SqlitePool, hc: &Fixture, plan: &str, step: &str, address: &str) {
+        let sql = "SELECT session_id, cli FROM plan_steps WHERE plan_id = ? AND id = ?";
+        let row = sqlx::query_as(sql).bind(plan).bind(step);
+        let (session, cli): (String, String) = row.fetch_one(pool).await.unwrap();
+        let tab = json!({ "state": "live", "status": null,
+            "labels": { "choco.session": session }, "foreground": { "argv": [cli] } });
+        hc.answer(&format!("hc.get.@{address}"), "0", tab.to_string());
+    }
+
+    /// The request of each split asked for.
+    fn splits(world: &World) -> Vec<serde_json::Value> {
+        let calls = calls_of(&world.fixture, &["herdr-app", "do"]);
+        calls
+            .iter()
+            .map(|call| serde_json::from_str(&call[3]).unwrap())
+            .collect()
+    }
+
+    fn split_of(plan: &str, address: &str) -> serde_json::Value {
+        json!({ "pane": format!("adopt:p:{address}"), "direction": "right", "mod": "choco",
+            "props": { "plan_id": plan, "tab_id": format!("adopt:tb:{address}") } })
+    }
+
+    #[tokio::test]
+    async fn only_configured_fresh_follower_gets_a_pane() {
+        let mut world = World::new().await;
+        let paned = paned(&world).await;
+        let plain = world.project("plain").await;
+        let two: [(&str, &[&str], Option<&str>); 2] = [("w1", &[], None), ("w2", &[], None)];
+        let fresh = world.plan(&paned).await;
+        let unconfigured = world.plan(&plain).await;
+        let unrecorded = world.plan(&paned).await;
+        let left = world.plan(&paned).await;
+        for plan in [&fresh, &unconfigured, &unrecorded, &left] {
+            world.workers(plan, &two).await;
+        }
+        // A follower an earlier daemon left `starting`, in a plan that
+        // dispatch leaves alone.
+        world.open(&left, PLANNER_ID).await;
+        world.claim(&left, FOLLOWER_ID).await;
+        world
+            .sql(&format!("UPDATE plans SET paused = 1 WHERE id = '{left}'"))
+            .await;
+        world
+            .sql(&format!(
+                "CREATE TRIGGER unrecorded BEFORE UPDATE ON plan_steps \
+                 WHEN NEW.plan_id = '{unrecorded}' AND NEW.id = '{FOLLOWER_ID}' \
+                 AND NEW.state = 'running' BEGIN SELECT RAISE(ABORT, 'no record'); END"
+            ))
+            .await;
+        for nth in 1..=10 {
+            let receipt = json!({ "address": format!("t{}", 50 + nth), "state": "live" });
+            let call = format!("hc.run.{nth}");
+            world.fixture.answer(&call, "0", receipt.to_string());
+        }
+        // The second open, the configured fresh follower's, fails; its tab is
+        // found by label at another address.
+        let failed = r#"{"address":"t48","state":"live"}"#;
+        world.fixture.answer("hc.run.2", "1", failed);
+        let found = |address| format!(r#"{{"terminals":[{{"address":"{address}"}}]}}"#);
+        world.fixture.answer("hc.ls.1", "0", found("t70"));
+        world.fixture.answer("hc.ls.2", "0", found("t49"));
+        tab_of(&world.pool, &world.fixture, &left, FOLLOWER_ID, "t70").await;
+        show(&world, &["t51", "t49", "t53", "t55", "t56", "t60", "t70"]);
+        let hold = world.fixture.dir.join("hc.run.2.hold");
+        std::fs::write(&hold, "").unwrap();
+
+        let before = copies(&world.fixture.launcher);
+        let (pool, hc) = (&world.pool, &world.fixture);
+        let prepared = async {
+            let ran = hc.dir.join("hc.run.n");
+            until(|| std::fs::read_to_string(&ran).is_ok_and(|n| n.trim() == "2")).await;
+            tab_of(pool, hc, &fresh, FOLLOWER_ID, "t49").await;
+            std::fs::remove_file(&hold).unwrap();
+        };
+        let ticked = world.context.tick(pool, &world.server);
+        tokio::join!(ticked, prepared);
+        settled(&world.fixture.launcher, before).await;
+
+        assert_eq!(world.opened().await[1], (fresh.clone(), FOLLOWER_ID.into()));
+        assert_eq!(world.runs().len(), 10);
+        for (plan, step, state) in [
+            (&fresh, PLANNER_ID, "running"),
+            (&fresh, FOLLOWER_ID, "running"),
+            (&fresh, "w1", "running"),
+            (&unconfigured, FOLLOWER_ID, "running"),
+            (&unrecorded, FOLLOWER_ID, "starting"),
+            (&left, FOLLOWER_ID, "running"),
+        ] {
+            assert_eq!(world.state(plan, step).await, state, "{plan} {step}");
+        }
+        let terminal = world.column(&fresh, FOLLOWER_ID, "terminal").await;
+        assert_eq!(terminal.as_deref(), Some("t49"));
+        // One reading settles the old start, one the failed open, and the only
+        // other is the pane's.
+        let mut read: Vec<String> = gets(&world.fixture).iter().map(|c| c[4].clone()).collect();
+        read.sort();
+        assert_eq!(read, ["t49", "t49", "t70"]);
+        assert_eq!(splits(&world), [split_of(&fresh, "t49")]);
+    }
+
+    #[tokio::test]
+    async fn follower_reopen_and_retry_do_not_wait_for_pane() {
+        let log = LogBuf::default();
+        let _capture = log.capture();
+        let mut world = World::new().await;
+        let project = paned(&world).await;
+        let plan = world.plan(&project).await;
+        world
+            .workers(&plan, &[("w1", &[], None), ("w2", &[], None)])
+            .await;
+        world.open(&plan, PLANNER_ID).await;
+        world.open(&plan, FOLLOWER_ID).await;
+        world
+            .sql(&format!("UPDATE plans SET paused = 1 WHERE id = '{plan}'"))
+            .await;
+        world.tick().await;
+        world.fixture.answer("hc.get", "3", "");
+        show(&world, &["t49", "t51"]);
+        let session = world
+            .column(&plan, FOLLOWER_ID, "session_id")
+            .await
+            .unwrap();
+        let block = format!(
+            "UPDATE plan_steps SET state = 'blocked' WHERE plan_id = '{plan}' \
+             AND id = '{FOLLOWER_ID}'"
+        );
+        let before = copies(&world.fixture.launcher);
+        // The ack is given while the pane's first query is still held.
+        let ack = |action, terminal: &str| PlanAck {
+            plan_id: plan.clone(),
+            step_id: Some(FOLLOWER_ID.into()),
+            recorded: action,
+            terminal: Some(terminal.into()),
+        };
+        let soon = LOAD_ALLOWANCE / 2;
+
+        for (recovery, action, address) in [
+            (Recovery::Reopen, PlanAction::Reopened, "t49"),
+            (Recovery::Retry, PlanAction::Retried, "t51"),
+        ] {
+            world.sql(&block).await;
+            let receipt = json!({ "address": address, "state": "live" }).to_string();
+            world.fixture.answer("hc.run", "0", receipt);
+            let held = world.fixture.dir.join(format!("hc.get.@{address}.hold"));
+            std::fs::write(&held, "").unwrap();
+            if recovery == Recovery::Retry {
+                // The split is refused, which changes nothing else.
+                world.fixture.answer("herdr-app.do", "1", "");
+            }
+            let answer = tokio::time::timeout(soon, world.ask(recovery, &plan, FOLLOWER_ID)).await;
+            let answer = answer.expect("the ack waited for the pane");
+            assert_eq!(answer.unwrap(), ack(action, address));
+            assert_eq!(world.state(&plan, FOLLOWER_ID).await, "running");
+            tab_of(&world.pool, &world.fixture, &plan, FOLLOWER_ID, address).await;
+            until(|| gets(&world.fixture).iter().any(|call| call[4] == address)).await;
+            std::fs::remove_file(&held).unwrap();
+            settled(&world.fixture.launcher, before).await;
+            assert_eq!(splits(&world).last(), Some(&split_of(&plan, address)));
+            // That tab is lost too before the next recovery.
+            let call = format!("hc.get.@{address}");
+            world.fixture.answer(&call, "3", "");
+        }
+        assert_eq!(splits(&world).len(), 2);
+        let retried = world.column(&plan, FOLLOWER_ID, "session_id").await;
+        assert_ne!(retried.as_deref(), Some(session.as_str()));
+        let [reopen, retry] = &world.runs()[..] else {
+            panic!("not two opens: {:?}", world.runs());
+        };
+        assert_eq!(reopen.0, session);
+        assert_eq!(reopen.1, argv(&["claude", "--resume", &session]));
+        assert_eq!(Some(&retry.0), retried.as_ref());
+        assert_eq!(retry.1[..3], ["omp", "--model", "watch-model"]);
+        let retry_session = retry.0.clone();
+
+        // A reopen reads the configuration only for the pane: no setting is
+        // said nothing of, and a failure to read one is only logged.
+        let config = project.1.join(".chocofactory/plans/config.yaml");
+        let warned = |needle: &str| log.text().matches(needle).count();
+        world
+            .fixture
+            .answer("hc.run", "0", r#"{"address":"t52","state":"live"}"#);
+        for (written, sql, warnings, why) in [
+            (CONFIG, "SELECT 1", 0, "follower_pane"),
+            ("roles: [", "SELECT 1", 1, "config.yaml"),
+            (
+                CONFIG,
+                "ALTER TABLE projects RENAME TO gone",
+                1,
+                "no such table",
+            ),
+        ] {
+            std::fs::write(&config, written).unwrap();
+            world.sql(&block).await;
+            world.sql(sql).await;
+            let already = warned("could not confirm a pane");
+            let answer = world.ask(Recovery::Reopen, &plan, FOLLOWER_ID).await;
+            assert_eq!(answer.unwrap(), ack(PlanAction::Reopened, "t52"), "{why}");
+            settled(&world.fixture.launcher, before).await;
+            assert_eq!(splits(&world).len(), 2, "{why}");
+            assert_eq!(
+                warned("could not confirm a pane"),
+                already + warnings,
+                "{why}"
+            );
+            let saved = argv(&["omp", "--model", "watch-model", "--resume", &retry_session]);
+            assert_eq!(world.runs().last().unwrap().1, saved, "{why}");
+            if warnings == 1 {
+                let text = log.text();
+                let line = text
+                    .lines()
+                    .rfind(|line| line.contains("could not confirm a pane"));
+                let line = line.unwrap();
+                assert!(line.contains("could not read follower_pane"), "{line}");
+                assert!(line.contains(why), "{line}");
+            }
         }
     }
 

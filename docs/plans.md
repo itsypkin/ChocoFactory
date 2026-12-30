@@ -102,3 +102,5 @@ After a reboot, start the daemon again the same way, on the same port. A restore
 ## Your own roles
 
 `.chocofactory/plans/config.yaml` names your roles. Each has a prompt file, which must be in that folder, a default `cli`, and a command for `claude`, `omp` or both. A command whose program is exactly `claude` or `omp` starts with [this computer's start command](#a-company-tool-that-starts-the-cli) in its place. Choco already tells each agent its plan, its step and how to report, so a role's prompt only needs what is special about it. `on_attention`, if set, runs when an agent gets blocked, with the plan ID, step ID and reason added.
+
+With `follower_pane: <mod name>` in the same file, Choco tries once to open that herdr-app mod in a pane to the right of the follower, each time it records the follower running in a tab it has just opened. That is best effort: a failure is only logged, and restarting the daemon doesn't open the pane again.

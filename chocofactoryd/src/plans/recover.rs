@@ -19,7 +19,7 @@ use crate::api::{ApiError, ServerInfo};
 use crate::db::plans::{self, LaunchOutcome, Recovery, StoreError};
 use crate::plans::config::SelectedRole;
 use crate::plans::dispatch::{Stop, stopped};
-use crate::plans::launch::launch;
+use crate::plans::launch::{FollowerPane, launch};
 use crate::plans::launcher::{Launcher, Lookup, Presence};
 use crate::plans::{config, prompt};
 
@@ -114,7 +114,7 @@ pub(crate) async fn recover(
             };
             let session = session.to_string();
             let claim = plans::recovery_claim(pool, plan_id, &step, session, role, stop).await?;
-            let opened = launch(pool, launcher, claim, None).await?;
+            let opened = launch(pool, launcher, claim, None, FollowerPane::Unread).await?;
             (PlanAction::Reopened, opened)
         }
         Some(commands) => {
@@ -127,7 +127,8 @@ pub(crate) async fn recover(
             let session = Uuid::new_v4().to_string();
             let claim = plans::recovery_claim(pool, plan_id, &step, session, role, stop).await?;
             let prompt = prompt::compose(&claim, config.role_names(), server);
-            let opened = launch(pool, launcher, claim, prompt.as_str()).await?;
+            let pane = FollowerPane::Known(config.follower_pane());
+            let opened = launch(pool, launcher, claim, prompt.as_str(), pane).await?;
             (PlanAction::Retried, opened)
         }
     };

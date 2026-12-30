@@ -69,6 +69,12 @@ impl<'de> Deserialize<'de> for Text {
     }
 }
 
+/// For a key that may be left out but, once written, must be a string: a plain
+/// `Option<Text>` would also take `null`.
+fn written<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Text>, D::Error> {
+    Text::deserialize(deserializer).map(Some)
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
@@ -76,6 +82,8 @@ struct FileConfig {
     follower_role: Text,
     project_prompt_file: Option<Text>,
     on_attention: Option<Vec<Text>>,
+    #[serde(default, deserialize_with = "written")]
+    follower_pane: Option<Text>,
     roles: BTreeMap<Text, FileRole>,
 }
 
@@ -112,6 +120,7 @@ pub struct PlanConfig {
     follower_role: String,
     project_prompt: Option<Prompt>,
     on_attention: Option<Vec<String>>,
+    follower_pane: Option<String>,
     roles: BTreeMap<String, Role>,
 }
 
@@ -251,6 +260,7 @@ pub fn load(repo_path: Option<&str>, pinned_cwd: Option<&str>) -> Result<PlanCon
         follower_role,
         project_prompt,
         on_attention,
+        follower_pane: file.follower_pane.map(|Text(name)| name),
         roles,
     })
 }
@@ -272,6 +282,11 @@ impl PlanConfig {
     /// The command configured to get a person's attention, if there is one.
     pub fn on_attention(&self) -> Option<&[String]> {
         self.on_attention.as_deref()
+    }
+
+    /// The mod to open in a pane beside the follower, if one is configured.
+    pub fn follower_pane(&self) -> Option<&str> {
+        self.follower_pane.as_deref()
     }
 
     /// Every configured role, in alphabetical order.
@@ -614,6 +629,25 @@ roles:
             let owner = format!("role \"lead\" commands.{harness}");
             let token = format!("argument {token:?}");
             assert_names(&err, &[&project.config_path(), &owner, &token]);
+        }
+    }
+
+    #[test]
+    fn follower_pane_config_is_strict() {
+        let project = Project::new(ONE_ROLE);
+        assert_eq!(project.load().unwrap().follower_pane(), None);
+        let with = |value| format!("{ONE_ROLE}follower_pane: {value}\n");
+        project.write("config.yaml", &with("\"board: demo\""));
+        assert_eq!(project.load().unwrap().follower_pane(), Some("board: demo"));
+        for value in ["null", "true", "[choco]", "{ mod: choco }"] {
+            project.write("config.yaml", &with(value));
+            let Err(err) = project.load() else {
+                panic!("follower_pane: {value} was accepted");
+            };
+            assert_names(
+                &err,
+                &[&project.config_path(), "follower_pane: invalid type"],
+            );
         }
     }
 

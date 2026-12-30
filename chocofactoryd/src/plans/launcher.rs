@@ -1,5 +1,6 @@
 //! Finds, opens and observes the herdr terminal tabs that plan steps run in,
-//! through the `hc` and `herdr-app` command line tools (#428).
+//! through the `hc` and `herdr-app` command line tools (#428), and opens a mod
+//! in a pane beside one (#453).
 //!
 //! The program in front counts as the agent if it is named after the CLI, or
 //! if one of its arguments is exactly the session ID, which choco puts on every
@@ -16,7 +17,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::shell::{ShellError, ShellOutcome, run_command};
@@ -26,6 +27,9 @@ pub(crate) const SESSION_LABEL: &str = "choco.session";
 
 /// hc's documented exit code for `not_found`.
 const NOT_FOUND: i32 = 3;
+
+/// The time between two looks for a new terminal's pane.
+const ADOPTION_POLL: Duration = Duration::from_millis(100);
 
 /// Shell names. One of these as the basename of the reported `argv[0]`, with
 /// only trailing strings starting with `-` and a `null` status, reads as
@@ -44,6 +48,12 @@ pub struct Launcher {
     herdr_app: PathBuf,
     open_timeout: Duration,
     query_timeout: Duration,
+    /// For all of the looking for a new terminal's pane, not for one look.
+    adoption_timeout: Duration,
+    /// Shared by every copy, so that a test can wait for the detached work that
+    /// holds one.
+    #[cfg(test)]
+    copies: std::sync::Arc<()>,
 }
 
 impl Default for Launcher {
@@ -54,6 +64,9 @@ impl Default for Launcher {
             herdr_app: PathBuf::from("herdr-app"),
             open_timeout: Duration::from_secs(90),
             query_timeout: Duration::from_secs(10),
+            adoption_timeout: Duration::from_secs(5),
+            #[cfg(test)]
+            copies: Default::default(),
         }
     }
 }
@@ -281,7 +294,77 @@ impl Launcher {
         }
     }
 
-    /// Runs a read-only tool from `/` under the query deadline.
+    /// Opens the mod `name` in a pane to the right of the terminal at
+    /// `address`, if `hc` reports that terminal live with `session`'s label and
+    /// herdr-app shows its pane on this computer. Waits for herdr-app to show
+    /// it for the adoption deadline at most, and asks for the split once.
+    ///
+    /// The error says why no pane is confirmed. After a split was asked for,
+    /// it does not say that there is none.
+    pub async fn split_beside(
+        &self,
+        address: &str,
+        session: &str,
+        name: &str,
+        plan_id: &str,
+    ) -> Result<(), String> {
+        let run = self
+            .query(&self.hc, &["get", "--json", "--", address])
+            .await;
+        let tab = read_json("hc get", run)
+            .map_err(|why| format!("could not verify the terminal: {why}"))?;
+        if tab["state"] != "live" || tab["labels"][SESSION_LABEL].as_str() != Some(session) {
+            return Err(
+                "could not verify the terminal: hc get did not report it live \
+                        with this session's label"
+                    .to_string(),
+            );
+        }
+        // The deadline drops a look in flight, and with it `run_command` kills
+        // the helper's process group.
+        let (tab_id, pane) = tokio::time::timeout(self.adoption_timeout, self.shown(address))
+            .await
+            .map_err(|_| {
+                let allowed = self.adoption_timeout;
+                format!("target lookup: herdr-app ls showed no usable target within {allowed:?}")
+            })?
+            .map_err(|why| format!("target lookup failed: {why}"))?;
+        let request = json!({
+            "pane": pane,
+            "direction": "right",
+            "mod": name,
+            "props": { "plan_id": plan_id, "tab_id": tab_id },
+        })
+        .to_string();
+        let split = "herdr-app do pane.split";
+        let outcome = self
+            .query(&self.herdr_app, &["do", "pane.split", &request])
+            .await
+            .map_err(|err| format!("{split}: {err}"))?;
+        match exit_problem(&outcome) {
+            None => Ok(()),
+            Some(problem) => Err(with_stderr(format!("{split}: {problem}"), &outcome.stderr)),
+        }
+    }
+
+    /// The tab and pane IDs herdr-app gives the terminal at `address`, once it
+    /// shows that terminal on this computer with both. Has no deadline of its
+    /// own.
+    async fn shown(&self, address: &str) -> Result<(String, String), String> {
+        loop {
+            let run = self.query(&self.herdr_app, &["ls"]).await;
+            let listing = read_json("herdr-app ls", run)?;
+            let Some(spaces) = listing["spaces"].as_array() else {
+                return Err("herdr-app ls printed no `spaces` array".to_string());
+            };
+            if let Some(found) = tab_and_pane(spaces, address) {
+                return Ok(found);
+            }
+            tokio::time::sleep(ADOPTION_POLL).await;
+        }
+    }
+
+    /// Runs a tool from `/` under the query deadline.
     async fn query(&self, program: &Path, args: &[&str]) -> Result<ShellOutcome, ShellError> {
         let mut cmd = Command::new(program);
         cmd.args(args);
@@ -294,6 +377,27 @@ fn address_of(entry: &Value) -> Option<&str> {
     entry["address"]
         .as_str()
         .filter(|address| !address.trim().is_empty())
+}
+
+/// The tab and pane IDs of the terminal at `address` in `herdr-app ls`'s
+/// spaces, if a space said to be on this computer lists it with both.
+fn tab_and_pane(spaces: &[Value], address: &str) -> Option<(String, String)> {
+    let id = |value: &Value| {
+        let id = value.as_str().filter(|id| !id.trim().is_empty());
+        id.map(str::to_string)
+    };
+    spaces
+        .iter()
+        // Only an explicit `null` says local; a missing key does not.
+        .filter(|space| space.get("machine") == Some(&Value::Null))
+        .flat_map(|space| space["tabs"].as_array().into_iter().flatten())
+        .find_map(|tab| {
+            let terminals = tab["terminals"].as_array()?;
+            let terminal = terminals
+                .iter()
+                .find(|entry| entry["terminal"] == address)?;
+            Some((id(&tab["id"])?, id(&terminal["pane"])?))
+        })
 }
 
 /// `None` for a run that exited 0 in time; otherwise what went wrong.
@@ -390,12 +494,29 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::test_support::{LOAD_ALLOWANCE, write_executable};
+    use crate::test_support::{KillPidFileOnDrop, LOAD_ALLOWANCE, wait_until, write_executable};
 
     const OURS: &str = "s-1";
 
     /// Stands in for `hc` and `herdr-app`; its own comment says how.
     const RECORDER: &str = include_str!("../../tests/fixtures/fake_herdr.sh");
+
+    /// How many copies of `launcher` are alive.
+    pub(crate) fn copies(launcher: &Launcher) -> usize {
+        std::sync::Arc::strong_count(&launcher.copies)
+    }
+
+    /// Waits until only `before` copies are left, so that what detached work
+    /// did, or did not do, can be asserted on.
+    pub(crate) async fn settled(launcher: &Launcher, before: usize) {
+        wait_until("the detached work to end", || async {
+            match copies(launcher) {
+                alive if alive <= before => Ok(()),
+                alive => Err(format!("{alive} copies alive, {before} before")),
+            }
+        })
+        .await
+    }
 
     /// The two recorders in a directory of their own, and a launcher that
     /// runs them.
@@ -416,6 +537,8 @@ pub(crate) mod tests {
                 herdr_app: dir.join("herdr-app"),
                 open_timeout: LOAD_ALLOWANCE,
                 query_timeout: LOAD_ALLOWANCE,
+                adoption_timeout: LOAD_ALLOWANCE,
+                copies: Default::default(),
             };
             Fixture { dir, launcher }
         }
@@ -890,6 +1013,169 @@ pub(crate) mod tests {
         assert_eq!(error.address, None);
         let error = fixture.launcher.resolve_space("x").await.unwrap_err();
         assert!(matches!(error, SpaceError::Query(_)), "{error:?}");
+    }
+
+    /// `hc get`'s reply for a live tab of the session `label`, with nothing
+    /// said of the program in front.
+    fn labelled(label: &str, state: &str) -> String {
+        json!({ "state": state, "labels": { "choco.session": label } }).to_string()
+    }
+
+    /// `herdr-app ls` with one local tab that shows `t49`.
+    fn showing_t49() -> String {
+        json!({ "spaces": [{ "machine": null, "tabs": [
+            { "id": "adopt:tb:t49", "terminals": [{ "terminal": "t49", "pane": "adopt:p:t49" }] },
+        ] }] })
+        .to_string()
+    }
+
+    fn splits(fixture: &Fixture) -> Vec<Vec<String>> {
+        let mut calls = fixture.calls();
+        calls.retain(|call| call[0] == "herdr-app" && call[1] == "do");
+        calls
+    }
+
+    #[tokio::test]
+    async fn follower_pane_targets_verified_tab() {
+        let fixture = Fixture::new();
+        fixture.answer("hc.get", "0", labelled(OURS, "live"));
+        let tab = |id: Value, terminal: &str, pane: Value| {
+            let terminals = json!([{ "terminal": terminal, "pane": pane }]);
+            json!({ "id": id, "active": true, "terminals": terminals })
+        };
+        // None of these is the pane: another terminal's, one on another
+        // machine, one not said to be local, and two without both IDs.
+        let mut spaces = vec![
+            json!({ "machine": null, "active": true,
+                "tabs": [tab("tb-other".into(), "t4", "p-other".into())] }),
+            json!({ "machine": "box", "tabs": [tab("tb-far".into(), "t49", "p-far".into())] }),
+            json!({ "tabs": [tab("tb-unsaid".into(), "t49", "p-unsaid".into())] }),
+            json!({ "machine": null, "tabs": [
+                tab(Value::Null, "t49", "p-no-tab".into()),
+                tab("tb-no-pane".into(), "t49", "".into()),
+            ] }),
+        ];
+        let not_yet = json!({ "spaces": spaces }).to_string();
+        fixture.answer("herdr-app.ls.1", "0", not_yet);
+        let ours = tab("adopt:tb:t49".into(), "t49", "adopt:p:t49".into());
+        spaces.push(json!({ "machine": null, "tabs": [ours] }));
+        fixture.answer("herdr-app.ls", "0", json!({ "spaces": spaces }).to_string());
+
+        let launcher = &fixture.launcher;
+        let opened = launcher.split_beside("t49", OURS, "board: demo", "plan-7");
+        assert_eq!(opened.await, Ok(()));
+
+        assert_eq!(fixture.log("hc"), ["get", "--json", "--", "t49"]);
+        let [split] = &splits(&fixture)[..] else {
+            panic!("not one split: {:?}", fixture.calls());
+        };
+        assert_eq!(split[..3], ["herdr-app", "do", "pane.split"]);
+        assert_eq!(split.len(), 4, "{split:?}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&split[3]).unwrap(),
+            json!({ "pane": "adopt:p:t49", "direction": "right", "mod": "board: demo",
+                "props": { "plan_id": "plan-7", "tab_id": "adopt:tb:t49" } })
+        );
+    }
+
+    #[tokio::test]
+    async fn follower_pane_needs_a_verified_terminal_and_a_readable_listing() {
+        let fixture = Fixture::new();
+        fixture.answer("herdr-app.ls", "0", showing_t49());
+        let open = || {
+            fixture
+                .launcher
+                .split_beside("t49", OURS, "choco", "plan-7")
+        };
+        let ours = labelled(OURS, "live");
+        let another = labelled("s-other", "live");
+        let finished = labelled(OURS, "finished");
+        for (code, reply, why) in [
+            (
+                "0",
+                &another,
+                "did not report it live with this session's label",
+            ),
+            (
+                "0",
+                &finished,
+                "did not report it live with this session's label",
+            ),
+            ("1", &ours, "hc get: exited with status 1"),
+        ] {
+            fixture.answer("hc.get", code, reply);
+            let error = open().await.expect_err(why);
+            assert!(
+                error.starts_with("could not verify the terminal"),
+                "{error}"
+            );
+            assert!(error.contains(why), "{error}");
+            assert_eq!(fixture.log("herdr-app"), [""; 0], "{why}");
+        }
+
+        fixture.answer("hc.get", "0", ours);
+        let listings = [
+            ("1", showing_t49(), "herdr-app ls: exited with status 1"),
+            ("0", "{}".to_string(), "printed no `spaces` array"),
+        ];
+        for (looks, (code, reply, why)) in (1..).zip(listings) {
+            fixture.answer("herdr-app.ls", code, reply);
+            let error = open().await.expect_err(why);
+            assert!(error.starts_with("target lookup failed"), "{error}");
+            assert!(error.contains(why), "{error}");
+            // One more look, and no split.
+            assert_eq!(fixture.log("herdr-app"), vec!["ls"; looks], "{why}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn follower_pane_lookup_has_one_deadline() {
+        let mut fixture = Fixture::new();
+        fixture.launcher.adoption_timeout = Launcher::default().adoption_timeout;
+        let _script = KillPidFileOnDrop(fixture.dir.join("self.pid"));
+        let _child = KillPidFileOnDrop(fixture.dir.join("pid"));
+        fixture.answer("hc.get", "0", labelled(OURS, "live"));
+        // A first look that misses after three seconds, then one that hangs.
+        fixture.answer("herdr-app.ls", "0", r#"{"spaces":[]}"#);
+        fixture.answer("herdr-app.ls.2", "0", "");
+        fixture.set("herdr-app.ls.2.hang", "");
+        fixture.set("herdr-app.ls.1.hold", "");
+        let looked = fixture.dir.join("herdr-app.ls.n");
+
+        let opened = fixture
+            .launcher
+            .split_beside("t49", OURS, "choco", "plan-7");
+        let watched = async {
+            wait_until("the first look", || async {
+                looked.exists().then_some(()).ok_or_else(String::new)
+            })
+            .await;
+            let watchdog = tokio::time::Instant::now() + Duration::from_secs(7);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            std::fs::remove_file(fixture.dir.join("herdr-app.ls.1.hold")).unwrap();
+            watchdog
+        };
+        tokio::pin!(opened);
+        let watchdog = tokio::select! {
+            early = &mut opened => panic!("ended early: {early:?}"),
+            watchdog = watched => watchdog,
+        };
+        let error = tokio::time::timeout_at(watchdog, opened)
+            .await
+            .expect("the lookup outlived its one deadline")
+            .unwrap_err();
+
+        assert_eq!(
+            error,
+            "target lookup: herdr-app ls showed no usable target within 5s"
+        );
+        assert_eq!(splits(&fixture), Vec::<Vec<String>>::new());
+        for file in ["self.pid", "pid"] {
+            let pid = std::fs::read_to_string(fixture.dir.join(file));
+            let pid = pid.expect("the second look was held");
+            let pid: i32 = pid.trim().parse().unwrap();
+            assert!(dies(pid).await, "{file} {pid} outlived the deadline");
+        }
     }
 
     #[tokio::test]

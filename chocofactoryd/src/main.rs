@@ -357,7 +357,7 @@ async fn main() {
     // lock, so a successor never overlaps with live runners of this daemon.
     engine.abort_all_detached_runners().await;
     // The plan loop too: it returns once the pass in flight has ended, or has
-    // been dropped at the end of the grace with any active helper killed.
+    // been dropped at the end of the grace with that pass's helper killed.
     // Neither means that a launch's outcome was saved.
     if let Err(err) = plan_loop.await {
         tracing::error!(%err, "the plan loop ended abnormally");
