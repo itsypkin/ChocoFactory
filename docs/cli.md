@@ -628,19 +628,16 @@ A long flag of these is refused with a value attached too, as in `--mode=rpc`.
 Both strings are saved as typed in `~/.config/chocofactory/plan-launchers.json`.
 `choco` reads and writes that file itself. It first asks the daemon, which has to
 be running, for its config folder, and does nothing if that is not this same
-folder, or if the daemon can't name its folder exactly (a path that is not valid
-UTF-8). `set` writes a new file that only you can read, in place of the old one
-or of a link there.
+folder.
 
-The file is invalid if it can't be read as a regular file (a link to one is
-fine, a link with no target is not), is not a JSON object, has a key other than
-`claude` and `omp` or has one twice, or has a value that is not a string or not a
-valid command. Then `get` and a `set` of one command fail with the reason. A
-`set` of both doesn't read the old file and writes over it. It can't write over a
-directory at that path: remove that yourself first. `plan start` and `retry` are
-refused with the file and the reason. The daemon opens no new agent: pending steps wait, the reason is in the
-daemon's log, and they start once the file is fixed. Running agents, `reopen`,
-the daemon's checks of tabs and `on_attention` are not affected.
+The file is invalid if it can't be read, is not a JSON object, has a key other
+than `claude` and `omp`, or a value that is not a string or not a valid command.
+Then `get` and a `set` of one command fail with the reason, and a `set` of both
+replaces the file without reading it. It can't replace a directory at that path:
+remove that yourself first. `plan start` and `retry` are refused with the file
+and the reason. The daemon opens no new agent: pending steps wait, the reason is
+in the daemon's log, and they start once the file is fixed. Running agents,
+`reopen`, the daemon's checks of tabs and `on_attention` are not affected.
 
 ### Recovering a lost agent
 

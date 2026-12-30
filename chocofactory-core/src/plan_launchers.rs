@@ -7,20 +7,14 @@
 //! keys are `claude` and `omp`. Each value is the command as it was typed. It
 //! is split into words the way a POSIX shell quotes them, and no shell ever
 //! runs it. A missing file, a missing key or `""` means the bare CLI name.
-//! Anything else that can't be read as that is an error, never a fallback:
-//! that includes a link with no target, a path that is not a regular file and
-//! a key given twice. The file is written for its owner only, as a command may
-//! carry private options.
+//! Anything else that can't be read as that is an error, never a fallback.
 
-use std::collections::HashSet;
 use std::fmt;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-use serde::de::{Deserializer, Error as _, IgnoredAny, MapAccess, Visitor};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 /// The file's name in the config folder.
@@ -204,20 +198,20 @@ impl StartCommands {
     pub fn load(config_root: &Path) -> Result<Self, LaunchersError> {
         let path = file_path(config_root);
         let fail = |reason: String| LaunchersError::new(path.display(), reason);
-        let contents = read(&path).map_err(|err| fail(format!("cannot read the file: {err}")))?;
-        let entries = match contents {
-            Some(contents) => {
+        let entries = match std::fs::read(&path) {
+            Ok(contents) => {
                 let value = serde_json::from_slice(&contents)
                     .map_err(|err| fail(format!("not valid JSON: {err}")))?;
                 let Value::Object(entries) = value else {
                     return Err(fail("the file must hold a JSON object".to_string()));
                 };
-                // `entries` kept only the last of a key given twice.
-                serde_json::from_slice::<UniqueKeys>(&contents)
-                    .map_err(|err| fail(err.to_string()))?;
                 entries
             }
-            None => Default::default(),
+            // A link whose target is gone is not found either, but it is there.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+                Default::default()
+            }
+            Err(err) => return Err(fail(format!("cannot read the file: {err}"))),
         };
         let (mut claude, mut omp) = (None, None);
         for (key, value) in entries {
@@ -247,9 +241,8 @@ impl StartCommands {
 
     /// Writes both commands to the file in `config_root`, creating the folder
     /// if it is missing. The file is replaced whole by a rename, so a failure
-    /// leaves the old one as it was. The new one is readable and writable by
-    /// its owner only. A process killed in between can leave the temporary
-    /// file behind.
+    /// leaves the old one as it was. A process killed in between can leave the
+    /// temporary file behind.
     pub fn save(&self, config_root: &Path) -> Result<(), LaunchersError> {
         let path = file_path(config_root);
         let fail = |reason: String| LaunchersError::new(path.display(), reason);
@@ -263,13 +256,18 @@ impl StartCommands {
         std::fs::create_dir_all(config_root)
             .map_err(|err| fail(format!("cannot create the folder: {err}")))?;
         let temp = config_root.join(format!(".{FILE_NAME}.{}.tmp", uuid::Uuid::new_v4()));
-        let file = OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            // The command may carry private options.
             .mode(0o600)
             .open(&temp)
             .map_err(|err| fail(format!("cannot create a temporary file beside it: {err}")))?;
-        publish(file, contents.as_bytes(), &temp, &path).map_err(fail)
+        let written = file.write_all(contents.as_bytes());
+        drop(file);
+        written
+            .and_then(|()| std::fs::rename(&temp, &path))
+            .map_err(|err| fail(discard(&temp, format!("cannot write the file: {err}"))))
     }
 
     pub fn get(&self, harness: Harness) -> &StartCommand {
@@ -296,80 +294,6 @@ impl StartCommands {
     }
 }
 
-/// The contents of the file at `path`, or `None` where there is no entry
-/// there. An entry that can't be read as a regular file is an error.
-fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    // Not `metadata`: a link whose target is gone is an entry, not an absence.
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            // Nor is a folder link that lost its target.
-            let mut folders = path.ancestors().skip(1);
-            if folders.any(|folder| folder.is_symlink() && !folder.exists()) {
-                return Err(io::Error::other("a folder link above it has no target"));
-            }
-            return Ok(None);
-        }
-        Err(err) => return Err(err),
-    }
-    // Without `O_NONBLOCK`, opening a FIFO waits for a writer.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    contents(file).map(Some)
-}
-
-/// What the open `file` holds, if it is a regular file.
-fn contents(mut file: File) -> io::Result<Vec<u8>> {
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("not a regular file"));
-    }
-    let mut contents = Vec::new();
-    file.read_to_end(&mut contents)?;
-    Ok(contents)
-}
-
-/// A JSON object in which no key is given twice.
-struct UniqueKeys;
-
-impl<'de> Deserialize<'de> for UniqueKeys {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(UniqueKeys)
-    }
-}
-
-impl<'de> Visitor<'de> for UniqueKeys {
-    type Value = UniqueKeys;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a JSON object")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
-        let mut seen = HashSet::new();
-        while let Some((key, IgnoredAny)) = map.next_entry::<String, IgnoredAny>()? {
-            if seen.contains(&key) {
-                let twice = format_args!("the key {key:?} is given twice");
-                return Err(A::Error::custom(twice));
-            }
-            seen.insert(key);
-        }
-        Ok(UniqueKeys)
-    }
-}
-
-/// Writes `contents` to the temporary file `file`, at `temp`, and renames it
-/// over `path`. A failure removes `temp` and leaves `path` as it was.
-fn publish(mut file: File, contents: &[u8], temp: &Path, path: &Path) -> Result<(), String> {
-    file.write_all(contents)
-        // Closing a file reports no error. This gets a late write error
-        // while the old file is still there.
-        .and_then(|()| file.sync_all())
-        .and_then(|()| std::fs::rename(temp, path))
-        .map_err(|err| discard(temp, format!("cannot write the file: {err}")))
-}
-
 /// Removes the temporary file of a failed write. Returns `reason`, with what
 /// stopped the removal added to it if it failed too.
 fn discard(temp: &Path, reason: String) -> String {
@@ -384,10 +308,7 @@ fn discard(temp: &Path, reason: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::OwnedFd;
-    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
-    use std::time::Duration;
 
     use super::*;
 
@@ -469,6 +390,8 @@ mod tests {
         let stored: Value = serde_json::from_str(&file).unwrap();
         assert_eq!(stored, json!({ "claude": "", "omp": typed }));
         assert_eq!(names(&root.config()), [FILE_NAME], "no temporary file");
+        let saved = std::fs::metadata(file_path(&root.config())).unwrap();
+        assert_eq!(saved.permissions().mode() & 0o077, 0, "for its owner only");
 
         let read = StartCommands::load(&root.config()).unwrap();
         assert_eq!(read, commands);
@@ -490,28 +413,17 @@ mod tests {
         assert_eq!(stored, json!({ "claude": "claude", "omp": "aig omp" }));
     }
 
-    fn mode(path: &Path) -> u32 {
-        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-    }
-
     #[test]
     fn an_invalid_file_is_an_error_not_the_default() {
-        let directory = Root::new();
-        std::fs::create_dir_all(file_path(&directory.config())).unwrap();
+        let unreadable = Root::new();
+        std::fs::create_dir_all(file_path(&unreadable.config())).unwrap();
+        let dangling = Root::new();
+        std::fs::create_dir_all(dangling.config()).unwrap();
+        symlink("gone", file_path(&dangling.config())).unwrap();
         let holding = Root::holding;
-        let under_a_file = Root::new();
-        std::fs::write(under_a_file.0.join(".config"), "").unwrap();
         for (root, reason) in [
-            (directory, "cannot read the file: not a regular file"),
-            (under_a_file, "cannot read the file: Not a directory"),
-            (
-                holding(r#"{"omp": null, "omp": "aig omp"}"#),
-                "the key \"omp\" is given twice",
-            ),
-            (
-                holding(r#"{"claude": "claude", "claude": "claude"}"#),
-                "the key \"claude\" is given twice",
-            ),
+            (unreadable, "cannot read the file: Is a directory"),
+            (dangling, "cannot read the file: No such file"),
             (holding(r#"{"omp": "aig omp""#), "not valid JSON: EOF"),
             (holding(""), "not valid JSON: EOF"),
             (
@@ -555,109 +467,6 @@ mod tests {
             let path = file_path(&root.config()).display().to_string();
             assert!(error.starts_with(&format!("{path}: ")), "{error}");
             assert!(error.contains(reason), "no {reason:?} in: {error}");
-        }
-    }
-
-    #[test]
-    fn a_link_is_read_only_where_it_leads_to_a_regular_file() {
-        let target = Root::holding(r#"{"omp": "aig omp"}"#);
-        let root = Root::new();
-        std::fs::create_dir_all(root.config()).unwrap();
-        let file = file_path(&root.config());
-        symlink(file_path(&target.config()), &file).unwrap();
-        let commands = StartCommands::load(&root.config()).unwrap();
-        assert_eq!(commands.omp.effective(), "aig omp");
-
-        std::fs::remove_file(file_path(&target.config())).unwrap();
-        let loaded = StartCommands::load(&root.config());
-        let error = loaded.expect_err("a link with no target").to_string();
-        let said = format!("{}: cannot read the file: No such file", file.display());
-        assert!(error.starts_with(&said), "{error}");
-
-        // The config folder itself, or one above it, as a link to nowhere.
-        for link in [".config/chocofactory", ".config"] {
-            let root = Root::new();
-            let link = root.0.join(link);
-            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-            symlink(root.0.join("gone"), link).unwrap();
-            let loaded = StartCommands::load(&root.config());
-            let error = loaded
-                .expect_err("a folder link with no target")
-                .to_string();
-            assert!(
-                error.contains("a folder link above it has no target"),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_fifo_is_refused_without_waiting_for_a_writer() {
-        let root = Root::new();
-        std::fs::create_dir_all(root.config()).unwrap();
-        let file = file_path(&root.config());
-        let name = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `name` is a NUL-terminated string that outlives the call.
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-
-        let (said, heard) = std::sync::mpsc::channel();
-        let config = root.config();
-        std::thread::spawn(move || said.send(StartCommands::load(&config)));
-        let loaded = heard.recv_timeout(Duration::from_secs(30));
-        // Lets a reader that did wait go on, so that none is left behind.
-        let _writer = OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&file);
-        let loaded = loaded.expect("still waiting for a writer");
-        let error = loaded.expect_err("a FIFO").to_string();
-        let said = "cannot read the file: not a regular file";
-        assert!(error.contains(said), "{error}");
-    }
-
-    #[test]
-    fn a_read_that_fails_is_an_error_not_an_empty_file() {
-        let root = Root::holding("{}");
-        // Opened to write only, so reading it fails.
-        let file = OpenOptions::new()
-            .write(true)
-            .open(file_path(&root.config()));
-        contents(file.unwrap()).unwrap_err();
-    }
-
-    #[test]
-    fn a_saved_file_is_for_its_owner_only() {
-        let root = Root::holding(r#"{"omp": "aig omp --token t"}"#);
-        let file = file_path(&root.config());
-        let commands = StartCommands::load(&root.config()).unwrap();
-        // One that was open to all, and one its owner had closed.
-        for before in [0o644, 0o600] {
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(before)).unwrap();
-            commands.save(&root.config()).unwrap();
-            assert_eq!(mode(&file) & !0o600, 0, "was {before:o}: {:o}", mode(&file));
-        }
-    }
-
-    #[test]
-    fn a_write_that_fails_late_or_early_leaves_the_old_file() {
-        // A pipe takes the bytes and then fails to sync them. A file opened
-        // to read fails at the write alone.
-        let (_reader, writer) = io::pipe().unwrap();
-        let pipe = File::from(OwnedFd::from(writer));
-        let spare = Root::holding("spare");
-        let read_only = File::open(file_path(&spare.config())).unwrap();
-        for (case, staged) in [("late", pipe), ("early", read_only)] {
-            let root = Root::holding("old");
-            let path = file_path(&root.config());
-            let temp = root.config().join("staged.tmp");
-            std::fs::write(&temp, "").unwrap();
-            let Err(error) = publish(staged, b"new", &temp, &path) else {
-                panic!("{case}: published");
-            };
-            assert!(error.starts_with("cannot write the file: "), "{error}");
-            let kept = std::fs::read_to_string(&path).unwrap();
-            assert_eq!(kept, "old", "{case}");
-            assert_eq!(names(&root.config()), [FILE_NAME], "{case}");
         }
     }
 

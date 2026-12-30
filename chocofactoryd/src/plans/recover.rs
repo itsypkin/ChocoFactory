@@ -9,6 +9,7 @@
 //! again and goes by what the terminal tools report then: a tab they don't list,
 //! whose address was never saved, is not seen.
 
+use chocofactory_core::plan_launchers::StartCommands;
 use chocofactory_core::plans::{PlanAck, PlanAction};
 use sqlx::SqlitePool;
 use tokio::sync::{mpsc, oneshot};
@@ -17,7 +18,7 @@ use uuid::Uuid;
 use crate::api::{ApiError, ServerInfo};
 use crate::db::plans::{self, LaunchOutcome, Recovery, StoreError};
 use crate::plans::config::SelectedRole;
-use crate::plans::dispatch::{Faults, Stop, stopped};
+use crate::plans::dispatch::{Stop, stopped};
 use crate::plans::launch::launch;
 use crate::plans::launcher::{Launcher, Lookup, Presence};
 use crate::plans::{config, prompt};
@@ -81,7 +82,6 @@ pub(crate) async fn recover(
     server: &ServerInfo,
     launcher: &Launcher,
     stop: &Stop,
-    faults: &mut Faults,
     request: &Request,
 ) -> Answer {
     let (recovery, plan_id) = (request.recovery, request.plan_id.as_str());
@@ -89,7 +89,7 @@ pub(crate) async fn recover(
     // Only a fresh agent starts from this computer's commands, which are read
     // before anything is looked for or written. A reopen runs the saved one.
     let commands = (recovery == Recovery::Retry)
-        .then(|| faults.start_commands(&server.config_root))
+        .then(|| StartCommands::load(&server.config_root))
         .transpose()?;
     // Without these there is nothing to look for, which is not an absence.
     let (Some(session), Some(cli)) = (step.session_id.as_deref(), step.cli.as_deref()) else {

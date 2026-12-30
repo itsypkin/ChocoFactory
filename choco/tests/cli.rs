@@ -5569,36 +5569,28 @@ async fn plan_launchers_are_set_in_the_daemons_config_folder() {
     }
 
     // An invalid file fails `get` and a one-flag `set`, and both flags repair it.
-    for (bad, reason) in [
-        (
-            r#"{"claude": "claude", "omp": 5}"#,
-            "\"omp\" must be a string, not 5\n",
-        ),
-        (r#"{"omp": "aig omp""#, "not valid JSON: EOF"),
-    ] {
-        std::fs::write(&file, bad).unwrap();
-        let said_of_it = format!("error: {}: {reason}", file.display());
-        for args in [get.clone(), set(&["--omp", "fine"])] {
-            let refused = run(args.clone()).await;
-            assert_eq!(refused.code, Some(1), "{args:?}: {}", refused.stdout);
-            assert_eq!(refused.stdout, "", "{args:?}");
-            assert!(
-                refused.stderr.starts_with(&said_of_it),
-                "{args:?}: {}",
-                refused.stderr
-            );
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), bad, "{args:?}");
-        }
-        let repaired = r#"{"claude":"cc","omp":"aig omp"}"#;
-        said(
-            &run(set(&["--claude", "cc", "--omp", "aig omp"])).await,
-            repaired,
-        );
-        assert_eq!(
-            stored(),
-            serde_json::json!({"claude": "cc", "omp": "aig omp"})
-        );
+    let bad = r#"{"claude": "claude", "omp": 5}"#;
+    std::fs::write(&file, bad).unwrap();
+    let reason = format!(
+        "error: {}: \"omp\" must be a string, not 5\n",
+        file.display()
+    );
+    for args in [get.clone(), set(&["--omp", "fine"])] {
+        let refused = run(args.clone()).await;
+        assert_eq!(refused.code, Some(1), "{args:?}: {}", refused.stdout);
+        assert_eq!(refused.stdout, "", "{args:?}");
+        assert_eq!(refused.stderr, reason, "{args:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), bad, "{args:?}");
     }
+    let repaired = r#"{"claude":"cc","omp":"aig omp"}"#;
+    said(
+        &run(set(&["--claude", "cc", "--omp", "aig omp"])).await,
+        repaired,
+    );
+    assert_eq!(
+        stored(),
+        serde_json::json!({"claude": "cc", "omp": "aig omp"})
+    );
 
     // A save that fails prints no commands.
     std::fs::remove_file(&file).unwrap();
@@ -5682,33 +5674,6 @@ async fn plan_launchers_refuse_any_folder_but_the_daemons() {
             format!("error: failed to connect to chocofactoryd at {base_url} (is it running?): ");
         assert!(out.stderr.starts_with(&said), "{}", out.stderr);
         unchanged();
-    }
-}
-
-/// A daemon reports a folder that is not valid UTF-8 with U+FFFD for the bad
-/// bytes, which is also how a folder really spelled with U+FFFD reads. So such
-/// a report proves nothing, even where it is this user's own spelling.
-#[tokio::test]
-async fn plan_launchers_refuse_a_folder_that_may_not_be_spelled_as_reported() {
-    let outer = TempHome::new();
-    let home = TempHome(outer.0.join("home \u{FFFD}"));
-    std::fs::create_dir_all(&home.0).unwrap();
-    let daemon = Daemon::spawn(home).await;
-    let home = daemon._home.0.clone();
-    let file = home.join(START_COMMANDS);
-    let old = r#"{"omp": "aig omp"}"#;
-    std::fs::write(&file, old).unwrap();
-    let folder = home.join(".config/chocofactory").display().to_string();
-    for args in [
-        &["plan", "launchers", "get"][..],
-        &["plan", "launchers", "set", "--claude", "cc", "--omp", "o"],
-    ] {
-        let refused = run_choco_in(Some(home.as_os_str()), &home, &daemon.base_url, args).await;
-        assert_eq!(refused.code, Some(1), "{args:?}: {}", refused.stdout);
-        assert_eq!(refused.stdout, "", "{args:?}");
-        let said = format!("error: the daemon reports its config folder as {folder}, ");
-        assert!(refused.stderr.starts_with(&said), "{}", refused.stderr);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), old, "{args:?}");
     }
 }
 
@@ -5825,14 +5790,10 @@ async fn plan_start_refuses_an_invalid_start_command_file() {
         error.starts_with(&format!("{}: not valid JSON", file.display())),
         "{error}"
     );
-    // Refused before the space was looked up.
-    let looked_up = home.join("app-fake/herdr-app.log");
-    assert!(!looked_up.exists(), "herdr-app was asked");
     let list = ["plan", "list", "--project", "demo"];
     assert_eq!(rig.json(&list).await, serde_json::json!([]), "none stored");
 
     std::fs::remove_file(&file).unwrap();
     let response = client.post(&url).json(&start).send().await.unwrap();
     assert_eq!(response.status().as_u16(), 201);
-    assert!(looked_up.exists(), "herdr-app records its calls there");
 }
