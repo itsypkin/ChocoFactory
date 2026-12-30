@@ -5461,3 +5461,339 @@ async fn plan_recovers_a_lost_agent() {
     assert_eq!(step["terminal"], "t5");
     assert_eq!(step["reason"], Value::Null);
 }
+
+/// [`run_choco`] with a `HOME` of the child's own, or none, from `cwd`.
+async fn run_choco_in(
+    home: Option<&std::ffi::OsStr>,
+    cwd: &std::path::Path,
+    base_url: &str,
+    args: &[&str],
+) -> ChocoOutput {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_choco"));
+    command
+        .arg("--base-url")
+        .arg(base_url)
+        .args(args)
+        .current_dir(cwd)
+        .kill_on_drop(true);
+    match home {
+        Some(home) => command.env("HOME", home),
+        None => command.env_remove("HOME"),
+    };
+    let output = tokio::time::timeout(LOAD_ALLOWANCE, command.output())
+        .await
+        .unwrap_or_else(|_| panic!("`choco {args:?}` was still running"))
+        .expect("failed to spawn choco");
+    ChocoOutput {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        code: output.status.code(),
+    }
+}
+
+const START_COMMANDS: &str = ".config/chocofactory/plan-launchers.json";
+
+#[tokio::test]
+async fn plan_launchers_are_set_in_the_daemons_config_folder() {
+    let daemon = Daemon::spawn(TempHome::new()).await;
+    let home = daemon._home.0.clone();
+    let file = home.join(START_COMMANDS);
+    let run = |args: Vec<&'static str>| {
+        let (home, base_url) = (home.clone(), daemon.base_url.clone());
+        async move { run_choco_in(Some(home.as_os_str()), &home, &base_url, &args).await }
+    };
+    let get = vec!["--json", "plan", "launchers", "get"];
+    let set = |flags: &[&'static str]| {
+        let mut args = vec!["--json", "plan", "launchers", "set"];
+        args.extend_from_slice(flags);
+        args
+    };
+    let stored = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+    let said = |out: &ChocoOutput, json: &str| {
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        assert_eq!(out.stdout, format!("{json}\n"));
+    };
+
+    said(
+        &run(get.clone()).await,
+        r#"{"claude":"claude","omp":"omp"}"#,
+    );
+    assert!(!file.exists(), "get writes nothing");
+
+    let both = r#"{"claude":"claude","omp":"aig  omp"}"#;
+    said(&run(set(&["--omp", "aig  omp"])).await, both);
+    assert_eq!(
+        stored(),
+        serde_json::json!({"claude": "claude", "omp": "aig  omp"})
+    );
+    said(&run(get.clone()).await, both);
+
+    let quoted = r#"{"claude":"'/a b/cc' --x","omp":"aig  omp"}"#;
+    said(&run(set(&["--claude", "'/a b/cc' --x"])).await, quoted);
+    let human = run(vec!["plan", "launchers", "get"]).await;
+    said(&human, "claude: '/a b/cc' --x\nomp: aig  omp");
+
+    let reset = r#"{"claude":"'/a b/cc' --x","omp":"omp"}"#;
+    said(&run(set(&["--omp", ""])).await, reset);
+    assert_eq!(
+        stored(),
+        serde_json::json!({"claude": "'/a b/cc' --x", "omp": ""})
+    );
+    let human = run(set(&["--omp", "aig\nomp\u{2028}\u{2029}"]).split_off(1)).await;
+    said(
+        &human,
+        "claude: '/a b/cc' --x\nomp: aig\\nomp\\u{2028}\\u{2029}",
+    );
+
+    let none = run(set(&[])).await;
+    assert_eq!(none.code, Some(2), "{}", none.stderr);
+    assert!(none.stderr.contains("required"), "{}", none.stderr);
+
+    let before = std::fs::read(&file).unwrap();
+    for (flags, flag, word) in [
+        (
+            &["--claude", "claude --print", "--omp", "omp"][..],
+            "--claude",
+            "--print",
+        ),
+        (&["--omp", "aig omp -r"], "--omp", "-r"),
+    ] {
+        let refused = run(set(flags)).await;
+        assert_eq!(refused.code, Some(1), "{}", refused.stdout);
+        assert_eq!(refused.stdout, "");
+        assert_eq!(
+            refused.stderr,
+            format!("error: {flag}: the argument \"{word}\" is not allowed in a start command\n")
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), before, "{flags:?}");
+    }
+
+    // An invalid file fails `get` and a one-flag `set`, and both flags repair it.
+    let bad = r#"{"claude": "claude", "omp": 5}"#;
+    std::fs::write(&file, bad).unwrap();
+    let reason = format!(
+        "error: {}: \"omp\" must be a string, not 5\n",
+        file.display()
+    );
+    for args in [get.clone(), set(&["--omp", "fine"])] {
+        let refused = run(args.clone()).await;
+        assert_eq!(refused.code, Some(1), "{args:?}: {}", refused.stdout);
+        assert_eq!(refused.stdout, "", "{args:?}");
+        assert_eq!(refused.stderr, reason, "{args:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), bad, "{args:?}");
+    }
+    let repaired = r#"{"claude":"cc","omp":"aig omp"}"#;
+    said(
+        &run(set(&["--claude", "cc", "--omp", "aig omp"])).await,
+        repaired,
+    );
+    assert_eq!(
+        stored(),
+        serde_json::json!({"claude": "cc", "omp": "aig omp"})
+    );
+
+    // A save that fails prints no commands.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let failed = run(set(&["--claude", "cc", "--omp", "aig omp"])).await;
+    assert_eq!(failed.code, Some(1), "{}", failed.stdout);
+    assert_eq!(failed.stdout, "");
+    let said = format!("error: {}: cannot write the file: ", file.display());
+    assert!(failed.stderr.starts_with(&said), "{}", failed.stderr);
+}
+
+#[tokio::test]
+async fn plan_launchers_refuse_any_folder_but_the_daemons() {
+    let daemon = Daemon::spawn(TempHome::new()).await;
+    let home = daemon._home.0.clone();
+    let file = home.join(START_COMMANDS);
+    let old = r#"{"omp": "aig omp"}"#;
+    std::fs::write(&file, old).unwrap();
+    let other = TempHome::new();
+    let theirs = home.join(".config/chocofactory").display().to_string();
+    let ours = other.0.join(".config/chocofactory").display().to_string();
+    let commands = [
+        &["plan", "launchers", "get"][..],
+        &["plan", "launchers", "set", "--claude", "cc", "--omp", "o"],
+    ];
+    let unchanged = || {
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+        assert!(!other.0.join(".config").exists(), "nothing made");
+    };
+    let not_utf8 = {
+        use std::os::unix::ffi::OsStringExt as _;
+        let mut bytes = other.0.clone().into_os_string().into_vec();
+        bytes.push(0xff);
+        std::ffi::OsString::from_vec(bytes)
+    };
+    let relative = std::ffi::OsString::from("relative");
+    let unknown = "cannot determine this user's config folder: ";
+    for (case, user_home, needles) in [
+        (
+            "another HOME",
+            Some(other.0.as_os_str()),
+            vec![format!(
+                "the daemon's config folder is {theirs}, but this user's is {ours}"
+            )],
+        ),
+        ("no HOME", None, vec![format!("{unknown}HOME is not set")]),
+        (
+            "a relative HOME",
+            Some(relative.as_os_str()),
+            vec![unknown.to_string(), "is not an absolute path".to_string()],
+        ),
+        (
+            "a HOME that is not UTF-8",
+            Some(not_utf8.as_os_str()),
+            vec![unknown.to_string(), "is not valid UTF-8".to_string()],
+        ),
+    ] {
+        for args in commands {
+            let refused = run_choco_in(user_home, &other.0, &daemon.base_url, args).await;
+            assert_eq!(refused.code, Some(1), "{case}: {}", refused.stdout);
+            assert_eq!(refused.stdout, "", "{case}");
+            for needle in &needles {
+                assert!(
+                    refused.stderr.contains(needle),
+                    "{case}: {}",
+                    refused.stderr
+                );
+            }
+            unchanged();
+            assert!(!other.0.join("relative").exists(), "{case}");
+        }
+    }
+
+    // With no daemon, the usual connection error and no write.
+    let base_url = format!("http://127.0.0.1:{}", free_port());
+    for args in commands {
+        let out = run_choco_in(Some(other.0.as_os_str()), &other.0, &base_url, args).await;
+        assert_eq!(out.code, Some(1), "{args:?}");
+        assert_eq!(out.stdout, "", "{args:?}");
+        let said =
+            format!("error: failed to connect to chocofactoryd at {base_url} (is it running?): ");
+        assert!(out.stderr.starts_with(&said), "{}", out.stderr);
+        unchanged();
+    }
+}
+
+#[tokio::test]
+async fn plan_roles_lists_roles_and_clis_without_commands_or_prompts() {
+    let daemon = Daemon::spawn(TempHome::new()).await;
+    let home = daemon._home.0.clone();
+    let repo = home.join("my project");
+    let plans = repo.join(".chocofactory/plans");
+    std::fs::create_dir_all(&plans).unwrap();
+    // Declared against alphabetical order. The prompts are not UTF-8, so
+    // reading their text would fail.
+    let config = "\
+planner_role: writer
+follower_role: driver
+roles:
+  writer:
+    prompt_file: role.md
+    cli: omp
+    commands:
+      omp: [omp, --model, secret-omp]
+      claude: [claude, --model, secret-claude]
+  driver:
+    prompt_file: role.md
+    cli: claude
+    commands:
+      claude: [claude]
+";
+    std::fs::write(plans.join("config.yaml"), config).unwrap();
+    std::fs::write(plans.join("role.md"), [0xff, 0xfe]).unwrap();
+    // This computer's start commands are no concern of the list.
+    std::fs::write(home.join(START_COMMANDS), "not JSON").unwrap();
+    let repo_arg = repo.to_str().unwrap();
+    let create = ["project", "create", "demo", "--repo", repo_arg];
+    let project = run_choco_json(&daemon.base_url, &create).await.json();
+    let id = project["id"].as_str().unwrap().to_string();
+
+    let client = reqwest::Client::new();
+    let route = |id: &str| {
+        let url = format!("{}/projects/{id}/plan-roles", daemon.base_url);
+        let request = client.get(url).send();
+        async move {
+            let response = request.await.unwrap();
+            let status = response.status().as_u16();
+            (status, response.json::<Value>().await.unwrap())
+        }
+    };
+    let expected = serde_json::json!({
+        "planner_role": "writer",
+        "roles": [
+            {"name": "driver", "cli": "claude", "clis": ["claude"]},
+            {"name": "writer", "cli": "omp", "clis": ["claude", "omp"]},
+        ],
+    });
+    assert_eq!(route(&id).await, (200, expected.clone()));
+    for named in ["demo", &id] {
+        let listed = run_choco_json(&daemon.base_url, &["plan", "roles", "--project", named]).await;
+        assert_eq!(listed.code, Some(0), "{}", listed.stderr);
+        assert_eq!(listed.json(), expected, "{named}");
+    }
+    let list = ["plan", "roles", "--project", "demo"];
+    let human = run_choco(&daemon.base_url, &list).await;
+    assert_eq!(
+        human.stdout,
+        "driver: default claude; available claude\n\
+         writer: default omp; available claude, omp\n"
+    );
+    let (status, body) = route("no-such-project").await;
+    assert_eq!(status, 404, "{body}");
+
+    // A name with a line break stays on one line.
+    let broken = config.replace("  driver:", "  \"dri\\nver\":");
+    let broken = broken.replace("follower_role: driver", "follower_role: \"dri\\nver\"");
+    std::fs::write(plans.join("config.yaml"), broken).unwrap();
+    let human = run_choco(&daemon.base_url, &list).await;
+    assert_eq!(
+        human.stdout,
+        "dri\\nver: default claude; available claude\n\
+         writer: default omp; available claude, omp\n",
+        "{}",
+        human.stderr
+    );
+
+    // A configuration that is refused is refused as `plan start` refuses it.
+    let refused = config.replace("cli: omp", "cli: codex");
+    std::fs::write(plans.join("config.yaml"), refused).unwrap();
+    let start = serde_json::json!({
+        "project_id": id, "space": "main", "title": "T", "prompt": "P",
+    });
+    let url = format!("{}/plans", daemon.base_url);
+    let started = client.post(url).json(&start).send().await.unwrap();
+    assert_eq!(started.status().as_u16(), 400);
+    let started = started.json::<Value>().await.unwrap();
+    assert_eq!(route(&id).await, (400, started));
+}
+
+#[tokio::test]
+async fn plan_start_refuses_an_invalid_start_command_file() {
+    let rig = PlanRig::new().await;
+    let home = rig.repo.parent().unwrap();
+    let file = home.join(START_COMMANDS);
+    std::fs::write(&file, r#"{"omp": "aig omp""#).unwrap();
+    // Valid in every other way: a real project and a space the fake lists.
+    let start = serde_json::json!({
+        "project_id": rig.project_id, "space": "main", "title": "T", "prompt": "P",
+    });
+    let url = format!("{}/plans", rig.daemon.base_url);
+    let client = reqwest::Client::new();
+    let response = client.post(&url).json(&start).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    let body = response.json::<Value>().await.unwrap();
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.starts_with(&format!("{}: not valid JSON", file.display())),
+        "{error}"
+    );
+    let list = ["plan", "list", "--project", "demo"];
+    assert_eq!(rig.json(&list).await, serde_json::json!([]), "none stored");
+
+    std::fs::remove_file(&file).unwrap();
+    let response = client.post(&url).json(&start).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 201);
+}

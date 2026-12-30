@@ -5,9 +5,10 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use chocofactory_core::plan_launchers::StartCommands;
 use chocofactory_core::plans::{
-    CreatePlan, PlanAck, PlanAction, PlanDetail, PlanSummary, RecoverStep, ReplacePending,
-    ReportBlocked, ReportDone,
+    CreatePlan, PlanAck, PlanAction, PlanDetail, PlanRoles, PlanSummary, RecoverStep,
+    ReplacePending, ReportBlocked, ReportDone,
 };
 use chrono::Utc;
 use serde::Deserialize;
@@ -38,6 +39,8 @@ pub async fn create(
     let selected = config
         .select(role, body.cli.as_deref())
         .map_err(StoreError::Config)?;
+    // Only checked: the plan loop reads it again when it claims the planner.
+    StartCommands::load(&state.server.config_root)?;
     let space_id = Launcher::default().resolve_space(&body.space).await?;
     let planner = ControlAssignment {
         role,
@@ -45,6 +48,19 @@ pub async fn create(
     };
     let detail = plans::create(&state.pool, &body, &space_id, config.cwd(), planner).await?;
     Ok((StatusCode::CREATED, Json(detail)))
+}
+
+/// The roles a plan of this project can use. It reads no prompt's text and not
+/// this computer's start commands.
+pub async fn roles(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<Json<PlanRoles>, ApiError> {
+    let project = projects::get(&state.pool, &project_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("no such project '{project_id}'")))?;
+    let config = config::load(project.repo_path.as_deref(), None).map_err(StoreError::Config)?;
+    Ok(Json(config.plan_roles()))
 }
 
 #[derive(Deserialize)]

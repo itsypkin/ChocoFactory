@@ -5,44 +5,21 @@
 //! directory. Project files are trusted: a plan picks a declared role and
 //! harness, and never supplies an executable or an argument. A missing or broken
 //! file is an error, never a fallback to a default.
+//!
+//! A command whose program is exactly `claude` or `omp` is not run as written:
+//! its program is replaced by this computer's start command for that CLI
+//! ([`SelectedRole::started_with`]).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use chocofactory_core::plan_launchers::{Harness, StartCommands};
+use chocofactory_core::plans::{PlanRole, PlanRoles};
 use serde::de::{self, Deserialize, Deserializer};
 
 use crate::fileref::{FileRefError, resolve_relative};
-
-/// Arguments that take over the session or make Claude Code non-interactive.
-/// `--` would turn choco's own `--session-id` into prompt text.
-const CLAUDE_REFUSED: &[&str] = &[
-    "--session-id",
-    "-r",
-    "--resume",
-    "-c",
-    "--continue",
-    "-p",
-    "--print",
-    "--",
-];
-
-/// The same for omp.
-const OMP_REFUSED: &[&str] = &[
-    "--session-id",
-    "-r",
-    "--resume",
-    "--session",
-    "--restore",
-    "--fork",
-    "-c",
-    "--continue",
-    "--no-session",
-    "-p",
-    "--print",
-    "--mode",
-    "--",
-];
 
 /// Why the configuration could not be loaded or a role selected from it.
 #[derive(Debug)]
@@ -143,10 +120,22 @@ pub struct PlanConfig {
 pub struct SelectedRole<'a> {
     /// The harness: `claude` or `omp`.
     pub cli: &'a str,
-    /// The configured program and its arguments, as written.
-    pub argv: &'a [String],
+    /// The program and its arguments: as configured, until
+    /// [`SelectedRole::started_with`] replaces the program.
+    pub argv: Cow<'a, [String]>,
     pub role_prompt: String,
     pub project_prompt: Option<String>,
+}
+
+impl SelectedRole<'_> {
+    /// The role as it is started on this computer: a program that is exactly
+    /// `claude` or `omp` becomes that CLI's start command.
+    pub fn started_with(mut self, commands: &StartCommands) -> Self {
+        if let Some(argv) = commands.replaced(&self.argv) {
+            self.argv = argv.into();
+        }
+        self
+    }
 }
 
 /// Loads and checks the configuration of the project registered at
@@ -204,18 +193,14 @@ pub fn load(repo_path: Option<&str>, pinned_cwd: Option<&str>) -> Result<PlanCon
         let owner = format!("role {name:?}");
         let mut commands = BTreeMap::new();
         for (Text(cli), words) in role.commands {
-            let refused = match cli.as_str() {
-                "claude" => CLAUDE_REFUSED,
-                "omp" => OMP_REFUSED,
-                _ => {
-                    return Err(fail(format!(
-                        "{owner}: commands has the key {cli:?}, which is not claude or omp"
-                    )));
-                }
+            let Some(harness) = Harness::from_name(&cli) else {
+                return Err(fail(format!(
+                    "{owner}: commands has the key {cli:?}, which is not claude or omp"
+                )));
             };
             let owner = format!("{owner} commands.{cli}");
             let argv = command(&owner, words)?;
-            if let Some(arg) = argv[1..].iter().find(|arg| is_refused(arg, refused)) {
+            if let Some(arg) = harness.refused_argument(&argv[1..]) {
                 return Err(fail(format!(
                     "{owner}: the argument {arg:?} is not allowed in a role command"
                 )));
@@ -270,19 +255,6 @@ pub fn load(repo_path: Option<&str>, pinned_cwd: Option<&str>) -> Result<PlanCon
     })
 }
 
-/// Whether `arg` is one of the `refused` words, or a refused long flag with a
-/// value attached by `=`.
-fn is_refused(arg: &str, refused: &[&str]) -> bool {
-    refused.iter().any(|&flag| {
-        let with_value = flag != "--"
-            && flag.starts_with("--")
-            && arg
-                .strip_prefix(flag)
-                .is_some_and(|rest| rest.starts_with('='));
-        arg == flag || with_value
-    })
-}
-
 impl PlanConfig {
     /// The project's registered directory, as it was given to [`load`].
     pub fn cwd(&self) -> &str {
@@ -314,6 +286,19 @@ impl PlanConfig {
         Some(role.commands.keys().cloned().collect())
     }
 
+    /// The roles with their CLIs, without commands or prompts.
+    pub fn plan_roles(&self) -> PlanRoles {
+        let roles = self.roles.iter().map(|(name, role)| PlanRole {
+            name: name.clone(),
+            cli: role.cli.clone(),
+            clis: role.commands.keys().cloned().collect(),
+        });
+        PlanRoles {
+            planner_role: self.planner_role.clone(),
+            roles: roles.collect(),
+        }
+    }
+
     /// The command and prompts for `role`, with `cli` or else the role's default
     /// harness. The prompt files are read now.
     pub fn select(&self, role: &str, cli: Option<&str>) -> Result<SelectedRole<'_>, ConfigError> {
@@ -338,7 +323,7 @@ impl PlanConfig {
             .transpose()?;
         Ok(SelectedRole {
             cli,
-            argv,
+            argv: argv.into(),
             role_prompt,
             project_prompt,
         })
@@ -454,7 +439,7 @@ roles:
         assert_eq!(config.role_clis("planner").unwrap(), ["claude"]);
         let selected = config.select("planner", None).unwrap();
         assert_eq!(selected.cli, "claude");
-        assert_eq!(selected.argv, ["claude", "--model", "opus"]);
+        assert_eq!(*selected.argv, ["claude", "--model", "opus"]);
         assert_eq!(selected.role_prompt, "planner text\n");
         assert_eq!(selected.project_prompt.as_deref(), Some("project text\n"));
 
@@ -464,7 +449,7 @@ roles:
         assert_eq!(selected.role_prompt, "new planner text\n");
         let reloaded = project.load().unwrap();
         let selected = reloaded.select("planner", None).unwrap();
-        assert_eq!(selected.argv, ["claude", "--model", "sonnet"]);
+        assert_eq!(*selected.argv, ["claude", "--model", "sonnet"]);
     }
 
     #[test]
@@ -494,11 +479,11 @@ roles:
 
         let selected = config.select("lead", None).unwrap();
         assert_eq!(selected.cli, "claude");
-        assert_eq!(selected.argv, ["claude", "--model", "opus"]);
+        assert_eq!(*selected.argv, ["claude", "--model", "opus"]);
         assert_eq!(selected.project_prompt, None);
         let selected = config.select("lead", Some("omp")).unwrap();
         assert_eq!(selected.cli, "omp");
-        assert_eq!(selected.argv, ["omp", "--model", "other"]);
+        assert_eq!(*selected.argv, ["omp", "--model", "other"]);
 
         let path = project.config_path();
         let err = config.select("solo", Some("omp")).unwrap_err();

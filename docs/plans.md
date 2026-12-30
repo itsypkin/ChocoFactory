@@ -5,7 +5,7 @@ A plan is a list of steps. Choco opens an agent for each step, in its own termin
 ## You need
 
 - herdr-app, with `hc` and `herdr-app` on the daemon's `PATH`.
-- Claude Code. The example's researcher runs on omp; without omp, set its `cli:` to `claude`.
+- Claude Code, and omp for the example's `researcher`; without omp, set its `cli:` to `claude`. By default `planner`, `follower` and `driver` run on Claude Code and `researcher` on omp. All four also have a command for the other CLI: pick it with `--cli` at `plan start` for the planner or with a step's `cli:`, or change the role's default `cli:`.
 - For the example's driver, the [`run-choco-task` skill](../README.md#using-choco-from-claude-code) in your project.
 
 ## A first plan
@@ -41,7 +41,18 @@ A plan is a list of steps. Choco opens an agent for each step, in its own termin
 
    The daemon then opens a planner tab. Claude Code may first ask there whether you trust the folder. Agents ask for permissions in their tabs as usual, so a step you aren't watching can wait for you; you can add your CLI's own flag to a role's command.
 
-4. Agree the steps with the planner before it applies them: after that, ready steps open without asking again. Read the steps `apply` prints back.
+4. Agree the steps with the planner before it applies them: after that, ready steps open without asking again. Read the steps `apply` prints back. Agree by typing in the planner's own tab; an agent may refuse a "yes" passed on by another agent.
+
+## A company tool that starts the CLI
+
+If this computer starts omp through another command, say `aig omp`, set that here rather than in the project's roles, which other people share. The daemon has to be running.
+
+```bash
+choco plan launchers set --omp "aig omp"
+choco plan launchers get
+```
+
+Claude Code is set the same way with `--claude`. Where a role command's program is exactly `claude` or `omp`, each new agent, and each `retry`, then starts with the command set for it, followed by the role's own arguments. A path or another program runs as written. See [the CLI reference](cli.md#plan-roles-and-start-commands).
 
 ## Steps
 
@@ -84,10 +95,10 @@ A plan with more than one step also gets a follower: ask it about the plan, or h
 Close its old tab first. Then, with the step ID, `@planner` or `@follower` as the target:
 
 - `choco plan reopen $plan build`: the saved conversation. Then tell the agent to continue; if `/clear` or a handoff was used in it, check first which task it has.
-- `choco plan retry $plan build`: a fresh agent, also for a first start that failed. It needs `status` to show the agent blocked, which a closed tab does once the daemon has checked it, usually within a minute or two (not the planner once there is a follower; `reopen` that one). It gets the work at once, so first check what the earlier one already changed.
+- `choco plan retry $plan build`: a fresh agent, also for a first start that failed. It needs `status` to show the agent blocked, which a closed tab does once the daemon has checked it, usually within a minute or two (not the planner once there is a follower; `reopen` that one). It gets the work at once, so first check what the earlier one already changed. If `retry` still sees the tab you just closed as live, wait a few seconds and run it again.
 
 After a reboot, start the daemon again the same way, on the same port. A restored shell is not an agent, and an agent herdr-app brought back without its command's flags or tools is not the one you configured: close that tab and `reopen`.
 
 ## Your own roles
 
-`.chocofactory/plans/config.yaml` names your roles. Each has a prompt file, which must be in that folder, a default `cli`, and a command for `claude`, `omp` or both. Choco already tells each agent its plan, its step and how to report, so a role's prompt only needs what is special about it. `on_attention`, if set, runs when an agent gets blocked, with the plan ID, step ID and reason added.
+`.chocofactory/plans/config.yaml` names your roles. Each has a prompt file, which must be in that folder, a default `cli`, and a command for `claude`, `omp` or both. A command whose program is exactly `claude` or `omp` starts with [this computer's start command](#a-company-tool-that-starts-the-cli) in its place. Choco already tells each agent its plan, its step and how to report, so a role's prompt only needs what is special about it. `on_attention`, if set, runs when an agent gets blocked, with the plan ID, step ID and reason added.

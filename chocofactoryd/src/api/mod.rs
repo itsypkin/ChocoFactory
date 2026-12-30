@@ -62,6 +62,7 @@ pub fn router(state: AppState) -> Router {
         .route("/tasks/{id}/context", get(tasks::context))
         .route("/tasks/{id}/events", get(events::list))
         .route("/tasks/{id}/events/live", get(ws::task_events))
+        .route("/projects/{id}/plan-roles", get(plans::roles))
         .route("/plans", post(plans::create).get(plans::list))
         .route("/plans/{id}", get(plans::get))
         .route("/plans/{id}/pending", put(plans::replace_pending))

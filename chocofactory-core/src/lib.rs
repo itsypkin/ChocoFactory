@@ -9,5 +9,6 @@ pub mod duration;
 pub mod mcp;
 pub mod models;
 pub mod paths;
+pub mod plan_launchers;
 pub mod plans;
 pub mod version;

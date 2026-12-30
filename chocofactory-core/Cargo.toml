@@ -9,6 +9,8 @@ chrono = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+shlex = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }

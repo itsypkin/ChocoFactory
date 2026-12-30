@@ -226,6 +226,15 @@ pub enum PlanCmd {
     },
     /// Show one plan. A saved tab address does not show that an agent is running there
     Status { id: String },
+    /// List a project's plan roles and the CLIs each one can run on
+    Roles {
+        /// Project name or id.
+        #[arg(long)]
+        project: String,
+    },
+    /// How Claude Code and omp are started on this computer for a plan's agents
+    #[command(subcommand)]
+    Launchers(LaunchersCmd),
     /// Replace the steps that have not started with the YAML list in --file (- reads stdin)
     Apply {
         id: String,
@@ -277,6 +286,23 @@ pub enum PlanCmd {
         id: String,
         /// A step ID, `@planner` or `@follower`.
         target: String,
+    },
+}
+
+/// `choco plan launchers …`: the start commands, in this computer's config
+/// folder.
+#[derive(Subcommand)]
+pub enum LaunchersCmd {
+    /// Show both start commands
+    Get,
+    /// Save a start command. An empty one goes back to the bare CLI name
+    Set {
+        /// What starts Claude Code, quoted as one argument. No shell runs it.
+        #[arg(long, value_name = "COMMAND", required_unless_present = "omp")]
+        claude: Option<String>,
+        /// What starts omp, quoted as one argument. No shell runs it.
+        #[arg(long, value_name = "COMMAND")]
+        omp: Option<String>,
     },
 }
 

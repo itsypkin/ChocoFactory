@@ -61,6 +61,20 @@ fn shipped_example_loads_and_selects_every_role() {
         assert_eq!(chosen.cli, cli, "{role}");
         assert_eq!(chosen.argv[0], cli, "{role}");
         assert_eq!(chosen.role_prompt, prompt(role), "{role}");
+
+        // Every role runs on either CLI.
+        for harness in ["claude", "omp"] {
+            let chosen = config
+                .select(role, Some(harness))
+                .unwrap_or_else(|err| panic!("{role} on {harness}: {err}"));
+            assert_eq!(chosen.cli, harness, "{role}");
+            assert_eq!(chosen.argv[0], harness, "{role}");
+            assert_eq!(chosen.role_prompt, prompt(role), "{role}");
+            if harness == "omp" {
+                let model = ["omp", "--model", "openai-codex/gpt-6.2-sol"];
+                assert_eq!(*chosen.argv, model, "{role}");
+            }
+        }
     }
 
     // Without omp, the researcher runs on Claude.

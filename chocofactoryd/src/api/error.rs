@@ -6,6 +6,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chocofactory_core::models::SendOutcome;
+use chocofactory_core::plan_launchers::LaunchersError;
 use serde_json::json;
 
 use crate::db::plans::StoreError;
@@ -92,6 +93,14 @@ impl From<StoreError> for ApiError {
             StoreError::Stopping => ApiError::Unavailable(message),
             StoreError::Database(_) => ApiError::Internal(message),
         }
+    }
+}
+
+/// The start commands are part of what a new agent is started from, so a bad
+/// file refuses the request as a bad plan configuration does.
+impl From<LaunchersError> for ApiError {
+    fn from(err: LaunchersError) -> Self {
+        ApiError::BadRequest(err.to_string())
     }
 }
 

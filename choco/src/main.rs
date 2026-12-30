@@ -6,6 +6,7 @@ mod cli;
 mod client;
 mod daemon_env;
 mod dashboard;
+mod launchers;
 mod mcp;
 mod render;
 mod server;
@@ -18,9 +19,10 @@ use std::process::ExitCode;
 use chocofactory_core::models::{
     PauseOutcome, Project, ResumeOutcome, RetryMode, RetryOutcome, SendOutcome, Task,
 };
+use chocofactory_core::plan_launchers::EffectiveCommands;
 use chocofactory_core::plans::{
-    CreatePlan, PlanAck, PlanDetail, PlanSummary, ReplacePending, ReportBlocked, ReportDone,
-    StepSpec,
+    CreatePlan, PlanAck, PlanDetail, PlanRoles, PlanSummary, ReplacePending, ReportBlocked,
+    ReportDone, StepSpec,
 };
 use clap::Parser;
 use cli::{Cli, Command, PlanCmd, ProjectCmd, RoleOverrideArgs, TaskCmd};
@@ -318,6 +320,10 @@ enum Output {
     Plans(Vec<PlanSummary>),
     /// A plan report, flag change or recovery.
     PlanAck(PlanAck),
+    /// `plan roles`.
+    PlanRoles(PlanRoles),
+    /// `plan launchers get` and what `set` saved.
+    Launchers(EffectiveCommands),
 }
 
 impl Output {
@@ -338,6 +344,8 @@ impl Output {
             Output::PlanStarted(p) | Output::Plan(p) => serde_json::to_string(p),
             Output::Plans(p) => serde_json::to_string(p),
             Output::PlanAck(a) => serde_json::to_string(a),
+            Output::PlanRoles(r) => serde_json::to_string(r),
+            Output::Launchers(c) => serde_json::to_string(c),
         };
         Some(value.expect("API models are always serializable"))
     }
@@ -360,6 +368,8 @@ impl Output {
             Output::Plan(p) => render::plan(p),
             Output::Plans(p) => render::plans(p),
             Output::PlanAck(a) => render::plan_ack(a),
+            Output::PlanRoles(r) => render::plan_roles(r),
+            Output::Launchers(c) => render::launchers(c),
         })
     }
 }
@@ -568,6 +578,11 @@ async fn run_plan(client: &Client, command: PlanCmd) -> Result<Output, ClientErr
             Output::Plans(client.list_plans(&project_id).await?)
         }
         PlanCmd::Status { id } => Output::Plan(client.plan(&id).await?),
+        PlanCmd::Roles { project } => {
+            let project_id = client.resolve_project(&project).await?;
+            Output::PlanRoles(client.plan_roles(&project_id).await?)
+        }
+        PlanCmd::Launchers(command) => Output::Launchers(launchers::run(client, command).await?),
         PlanCmd::Apply { id, revision, file } => {
             // Read and checked before anything is sent.
             let pending = read_step_list(&file)?;

@@ -98,10 +98,11 @@ fn contact(commands: &Commands) -> String {
          3. Send only if all three of these are true:\n\
          \x20  - the tab's `{SESSION_LABEL}` label is the contact's session ID;\n\
          \x20  - the tab's `state` is `live`;\n\
-         \x20  - the file name of `foreground.argv[0]` is the contact's CLI, `claude` or `omp`. \
+         \x20  - the file name of `foreground.argv[0]` is the contact's CLI, `claude` or `omp`, \
+         or one of the other `foreground.argv` entries is exactly the contact's session ID. \
          Do not judge this by the program's display name or by the turn status.\n\n\
-         If anything is missing, stale, malformed or uncertain, or only a shell is in front, \
-         send nothing.\n\
+         If anything is missing, stale, malformed or uncertain, or only a bare shell is in \
+         front, send nothing.\n\
          4. Then send with plain `hc send`, also when the turn status is `done`:\n\n\
          \x20   hc send ADDRESS MESSAGE\n\n\
          Do not add `--if` or `--force`, and do not type keys into the tab. If `hc send` \

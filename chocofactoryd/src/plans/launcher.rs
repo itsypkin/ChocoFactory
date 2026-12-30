@@ -1,7 +1,15 @@
 //! Finds, opens and observes the herdr terminal tabs that plan steps run in,
 //! through the `hc` and `herdr-app` command line tools (#428).
 //!
-//! Accepted cost: a wrapper script or a `node …`-style install that is what herdr reports in front reads as `Unknown` ("can't tell"), not as running.
+//! The program in front counts as the agent if it is named after the CLI, or
+//! if one of its arguments is exactly the session ID, which choco puts on every
+//! agent's command line. So a wrapper that stays in front and passes the ID on
+//! is recognised (#452). One that drops or rewrites it, and is not named after
+//! the CLI, reads as `Unknown` ("can't tell").
+//!
+//! Accepted costs: a wrapper that hangs before it starts the CLI counts as a
+//! running agent, and so does any other program that is given the session ID
+//! as an argument in the session's own labelled tab.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -106,7 +114,7 @@ impl std::error::Error for OpenError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Presence {
     /// The basename of the `argv[0]` hc reports for the program in front is
-    /// the harness's name.
+    /// the harness's name, or a later `argv` entry is exactly the session ID.
     Running,
     /// hc reports the tab finished, or finds nothing at the address.
     Gone,
@@ -358,7 +366,10 @@ fn presence_of(tab: &Value, session: &str, harness: &str) -> Presence {
     let Some((program, args)) = front else {
         return Presence::Unknown("hc reports no program in front".to_string());
     };
-    if program == OsStr::new(harness) {
+    // A wrapper that stays in front keeps the session ID in its own `argv`.
+    // `args` leaves out `argv[0]`.
+    let carries_session = args.iter().any(|arg| arg.as_str() == Some(session));
+    if program == OsStr::new(harness) || carries_session {
         return Presence::Running;
     }
     // A script or command after the shell may be running anything.
@@ -558,6 +569,81 @@ pub(crate) mod tests {
     async fn another_harness_in_front_is_unknown() {
         let presence = Fixture::new().inspect(&live(&["omp"])).await;
         assert_unknown(presence, "omp under claude");
+    }
+
+    #[test]
+    fn a_wrapper_that_carries_the_session_id_is_the_agent() {
+        const OUR: &str = "8c1f4a52-6d0e-4a2b-9f3e-1b7a5c9d2e10";
+        const OTHER: &str = "0a9e7c31-54b2-4d8f-8a6c-2f1e9b4d7c55";
+        let within = format!("--note=resume:{OUR}");
+        let running = Some(Presence::Running);
+        // `None`: can't tell.
+        for (case, label, state, argv, expected) in [
+            (
+                "a wrapper",
+                OUR,
+                "live",
+                &["/x/aig", "omp", "--session-id", OUR][..],
+                running.clone(),
+            ),
+            (
+                "a sh wrapper, reopened",
+                OUR,
+                "live",
+                &["/bin/sh", "/x/aig", "omp", "--resume", OUR],
+                running.clone(),
+            ),
+            (
+                "a zsh wrapper",
+                OUR,
+                "live",
+                &["zsh", "/x/wrapper", "--session-id", OUR],
+                running,
+            ),
+            (
+                "another session's ID",
+                OUR,
+                "live",
+                &["/x/aig", "omp", "--session-id", OTHER],
+                None,
+            ),
+            (
+                "the ID inside a longer argument",
+                OUR,
+                "live",
+                &["/x/aig", "omp", &within],
+                None,
+            ),
+            ("the ID as argv[0] only", OUR, "live", &[OUR, "omp"], None),
+            (
+                "a bare shell",
+                OUR,
+                "live",
+                &["zsh"],
+                Some(Presence::NoAgent),
+            ),
+            (
+                "under another session's label",
+                OTHER,
+                "live",
+                &["/x/aig", "omp", "--session-id", OUR],
+                None,
+            ),
+            (
+                "finished",
+                OUR,
+                "finished",
+                &["/x/aig", "omp", "--session-id", OUR],
+                Some(Presence::Gone),
+            ),
+        ] {
+            let tab = tab(label, state, argv, Value::Null);
+            let read = presence_of(&tab, OUR, "omp");
+            match expected {
+                Some(expected) => assert_eq!(read, expected, "{case}"),
+                None => assert_unknown(read, case),
+            }
+        }
     }
 
     #[tokio::test]
