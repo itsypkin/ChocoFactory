@@ -925,12 +925,27 @@ stages:
             format!("gitdir: {}\n", missing.display()),
         )
         .unwrap();
+        // Git versions word this differently, so take the words from the
+        // `git` the daemon runs.
+        let probe = std::process::Command::new("git")
+            .env("LC_ALL", "C")
+            .arg("-C")
+            .arg(&broken)
+            .args(["rev-parse", "--git-dir"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8(probe.stderr).unwrap();
+        let said = said.trim();
+        assert!(said.starts_with("fatal: "), "{said}");
+        assert!(
+            !said.starts_with("fatal: not a git repository (or any "),
+            "{said}"
+        );
 
         let response = post_wt(&server, &project_id, "wt", &broken, None).await;
         assert_eq!(response.status(), 400);
         let error = response.json()["error"].as_str().unwrap().to_string();
-        let said = format!("fatal: not a git repository: {}", missing.display());
-        assert!(error.contains(&said), "{error}");
+        assert!(error.contains(said), "{error}");
         assert!(!error.contains("pass --repo"), "{error}");
     }
 
