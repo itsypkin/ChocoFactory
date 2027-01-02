@@ -4150,6 +4150,7 @@ mod queue_tests {
             "{out}"
         );
         assert!(super::project(&project("acme", Some(3))).contains("Max agents  3"));
+        assert!(super::project(&project("acme", None)).contains("\nFolder      -"));
     }
 
     fn pools_status() -> ServerStatus {

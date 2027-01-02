@@ -1679,6 +1679,19 @@ async fn project_create_with_repo_dot_sends_an_absolute_path() {
             "create with {flag}"
         );
     }
+
+    // A path that is refused is named by the public spelling.
+    std::fs::write(dot.0.join("file"), "").unwrap();
+    for (given, said) in [
+        ("missing", "--folder 'missing' could not be resolved"),
+        ("file", "--folder 'file' is not a directory"),
+    ] {
+        let args = ["project", "create", "demo", "--folder", given];
+        let home = Some(daemon._home.0.as_os_str());
+        let refused = run_choco_in(home, &dot.0, &daemon.base_url, &args).await;
+        assert_eq!(refused.code, Some(1), "{}", refused.stdout);
+        assert!(refused.stderr.contains(said), "{}", refused.stderr);
+    }
 }
 
 /// `project update --folder` sets the folder and `--no-folder` sends an
@@ -1739,6 +1752,74 @@ async fn project_update_no_repo_clears_the_repo_path() {
             "list after {flags:?}"
         );
     }
+
+    let unchanged = run_choco(&daemon.base_url, &["project", "update", "demo"]).await;
+    assert_eq!(unchanged.code, Some(1), "{}", unchanged.stdout);
+    assert!(
+        unchanged
+            .stderr
+            .contains("--name/--folder/--no-folder/--max-agents"),
+        "{}",
+        unchanged.stderr
+    );
+}
+
+/// git's wording decides whether `--repo` is suggested, so discovery has to
+/// ask for it untranslated. The stand-in plays a localized git: it answers
+/// in German unless `LC_ALL` is `C`.
+#[tokio::test]
+async fn a_translated_git_still_gets_the_repo_advice() {
+    let tools = TempRepoDir::new();
+    chocofactory_test_support::write_executable(
+        &tools.0.join("git"),
+        "#!/bin/sh\n\
+         if [ \"$LC_ALL\" = C ]; then\n\
+         echo 'fatal: not a git repository (or any of the parent directories): .git' >&2\n\
+         else echo 'Schwerwiegend: Kein Git-Repository' >&2; fi\n\
+         exit 128\n",
+    );
+    let path = std::env::var("PATH").unwrap();
+    let env = [
+        ("PATH", format!("{}:{path}", tools.0.display())),
+        ("LC_ALL", "de_DE.UTF-8".to_string()),
+    ];
+    let daemon = Daemon::spawn_with(TempHome::new(), &env).await;
+    let folder = TempRepoDir::new();
+    let workflow = folder.0.join("wt.yaml");
+    std::fs::write(
+        &workflow,
+        "name: wt\nworktree: true\nstages:\n  hold:\n    kind: human_gate\n    \
+         on: { resumed: done }\n  done:\n    kind: terminal\n",
+    )
+    .unwrap();
+    api_post(
+        &daemon.base_url,
+        "/projects",
+        Some(json!({ "name": "demo", "repo_path": folder.0 })),
+    )
+    .await;
+
+    let args = [
+        "task",
+        "create",
+        "--project",
+        "demo",
+        "--workflow",
+        workflow.to_str().unwrap(),
+        "--title",
+        "t",
+        "--prompt",
+        "p",
+    ];
+    let refused = run_choco(&daemon.base_url, &args).await;
+    assert_eq!(refused.code, Some(1), "{}", refused.stdout);
+    assert!(
+        refused
+            .stderr
+            .contains("pass --repo with the Git repository"),
+        "{}",
+        refused.stderr
+    );
 }
 
 /// `project init-workflows` seeds the built-in workflows and prompts into
@@ -1770,6 +1851,13 @@ async fn project_init_workflows_prints_the_created_files() {
     )
     .await;
     assert_eq!(seeded.code, Some(0), "stderr: {}", seeded.stderr);
+    assert!(
+        seeded
+            .stdout
+            .contains("If the project folder is a Git repository, commit"),
+        "stdout: {}",
+        seeded.stdout
+    );
     assert!(
         seeded.stdout.contains("created"),
         "stdout: {}",
