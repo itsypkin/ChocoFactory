@@ -1854,7 +1854,10 @@ async fn project_init_workflows_prints_the_created_files() {
     assert!(
         seeded
             .stdout
-            .contains("If the project folder is a Git repository, commit"),
+            .contains("If the project folder is a Git repository, commit")
+            && seeded
+                .stdout
+                .contains("From the project folder, run: git add .chocofactory/ && git commit"),
         "stdout: {}",
         seeded.stdout
     );

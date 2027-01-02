@@ -647,9 +647,10 @@ pub struct TaskCreateArgs {
     /// A workflow name, or a path to a workflow `.yaml` file. A name resolves
     /// to `<folder>/.chocofactory/workflows/<name>.yaml` in the project's
     /// folder when that file exists, else to the built-in of that name;
-    /// `--repo` does not change this. A path (anything containing `/` or
-    /// ending in `.yaml` or `.yml`) is read by `choco` as is; its prompts and
-    /// scripts resolve next to it.
+    /// `--repo` does not change this. For a path (anything containing `/` or
+    /// ending in `.yaml` or `.yml`), `choco` resolves it to an absolute path
+    /// and the daemon reads the file, so the daemon must be able to read it;
+    /// its prompts and scripts resolve next to it.
     #[arg(long)]
     pub workflow: String,
     #[arg(long)]
@@ -657,10 +658,11 @@ pub struct TaskCreateArgs {
     /// The task's initial message.
     #[arg(long)]
     pub prompt: String,
-    /// Working directory for the task's agent subprocess, and the repository
-    /// a worktree task forks from. Maps to `config.cwd`, sent as written: a
-    /// worktree task needs an absolute path to a Git repository. Defaults to
-    /// the project's folder when no task cwd is supplied.
+    /// The task's directory: `config.cwd`, sent as written. Defaults to the
+    /// project's folder when no task cwd is supplied. A task without a
+    /// worktree runs in it. A worktree task forks from it, so it must be an
+    /// absolute path to a Git repository; the task then runs in its own
+    /// linked worktree, not in this directory.
     #[arg(long)]
     pub repo: Option<String>,
     /// Commit to fork the task's worktree from: a `<remote>/<branch>`
@@ -795,7 +797,8 @@ pub enum ProjectCmd {
     /// version of chocofactoryd as a starting point (an eject); later
     /// upgrades don't change the copies.
     /// If the project folder is a Git repository, commit the seeded directory
-    /// to share it with the team: `git add .chocofactory/ && git commit`.
+    /// to share it with the team. From the project folder, run
+    /// `git add .chocofactory/ && git commit`.
     InitWorkflows {
         /// Project name or id.
         project: String,

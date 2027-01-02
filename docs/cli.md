@@ -1283,14 +1283,15 @@ keeps the config it started with.
 
 ## Other flags
 
-- `--repo <path>` on `task create` sets the working directory for the
-  task's agent subprocess (stored as `config.cwd`). Defaults to the project's
-  folder when the project has one. A worktree workflow (all the coding
-  built-ins) needs an absolute path to a Git repository there. With neither a
-  folder nor `--repo`, or with a path that isn't in a Git repository, creating
-  such a task fails with an error and nothing is created. A non-worktree
-  workflow such as `chat` needs no repository: it runs in that directory, or in
-  the daemon's own working directory when there is none.
+- `--repo <path>` on `task create` sets the task's directory (stored as
+  `config.cwd`). Defaults to the project's folder when the project has one. A
+  worktree workflow (all the coding built-ins) forks from it, so it needs an
+  absolute path to a Git repository there; the task then runs in its own linked
+  worktree of that repository, not in that directory. With neither a folder nor
+  `--repo`, or with a path that isn't in a Git repository, creating such a task
+  fails with an error and nothing is created. A non-worktree workflow such as
+  `chat` needs no repository: it runs in that directory, or in the daemon's own
+  working directory when there is none.
 - `--base <ref>` on `task create` is the commit the task's worktree forks
   from: a `<remote>/<branch>` (fetched first), or any local branch, tag, SHA
   or `HEAD`, used as the repo has it. Without it, the task forks from the

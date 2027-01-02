@@ -44,8 +44,9 @@ A task created with no `--repo` of its own defaults to the project's folder
 (as `config.cwd`), so registering a Git repository as the folder is also what
 makes `--repo` optional on every task under it. A worktree workflow (all the
 coding built-ins) needs a Git repository: with neither a folder nor `--repo`,
-or with a folder that isn't one and no `--repo`, it can't start. A folder that
-holds several repositories takes `--repo` on each task; see
+or with a folder that isn't one and no `--repo`, it can't start. Under a folder
+that holds several repositories, each task of a worktree workflow takes
+`--repo`, while a task without a worktree, such as `chat`, needs none; see
 [several repositories under one folder](plans.md#several-repositories-under-one-folder).
 
 `choco project init-workflows <project>` seeds the project's folder, which
@@ -64,7 +65,7 @@ Seeded /Users/you/code/acme/.chocofactory/workflows
   created   /Users/you/code/acme/.chocofactory/workflows/prompts/coder-turn.md
   ...
 
-If the project folder is a Git repository, commit this directory so the team shares it: git add .chocofactory/ && git commit
+If the project folder is a Git repository, commit this directory so the team shares it. From the project folder, run: git add .chocofactory/ && git commit
 ```
 
 From there, edit the seeded files freely (rename `coding-task.yaml` to

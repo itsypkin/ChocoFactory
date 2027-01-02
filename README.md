@@ -94,7 +94,7 @@ Set up once from your project's folder (`project create` is once per project; st
 ```
 choco server start
 choco server status
-choco project create my-project --folder .
+choco project create myapp --folder .
 ```
 
 `server start` runs the daemon in the background and waits until it answers, `server status` shows its version, pid, port and open tasks, and `project create` registers the folder.

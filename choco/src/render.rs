@@ -134,7 +134,8 @@ pub fn init_workflows(result: &crate::client::InitWorkflowsResult) -> String {
     }
     out.push_str(
         "\nIf the project folder is a Git repository, commit this directory \
-         so the team shares it: git add .chocofactory/ && git commit",
+         so the team shares it. From the project folder, run: \
+         git add .chocofactory/ && git commit",
     );
     out
 }

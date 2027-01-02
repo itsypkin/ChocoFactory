@@ -159,20 +159,23 @@ printed was valid.
 `git fetch` of the task branch shows only what has been pushed. The branch
 `task/<task-id>` is a local branch of the repository the task works in, and the
 task's worktree is a linked worktree of the same repository, so the branch's
-commits show before they are pushed. Take that repository, and the full task
-ID, from the task's status. Don't take it from the project's `FOLDER`, which
-may hold several repositories, or from `config.cwd`, which can be changed
-after the worktree is made. Put the task ID in place of `paste-the-task-id`:
+commits show before they are pushed. Take that repository, the full task ID
+and the commit the task forked from (`base_commit`) from the task's status.
+Don't take the repository from the project's `FOLDER`, which may hold several
+repositories, or from `config.cwd`, which can be changed after the worktree is
+made. Put the task ID in place of `paste-the-task-id`:
 
 ```bash
 detail=$(choco --json task status paste-the-task-id)
 id=$(printf '%s' "$detail" | jq -r .id)
 repo=$(printf '%s' "$detail" | jq -r .worktree_repo)
-git -C "$repo" log --oneline "origin/main..task/$id"
+base=$(printf '%s' "$detail" | jq -r .base_commit)
+git -C "$repo" log --oneline "$base..task/$id"
 git -C "$repo" worktree list --porcelain | grep -B2 "refs/heads/task/$id"
 ```
 
-The last command prints the task's worktree path on the `worktree <path>` line
+The log lists what the branch has added since `base_commit`, so after a rebase
+it also lists the base branch's newer commits. The last command prints the task's worktree path on the `worktree <path>` line
 two lines above the `branch` line. `worktree_repo` is `null` until the task's
 worktree is made, and stays set after the worktree and the branch are removed:
 it says where to look, not that they are still there.
