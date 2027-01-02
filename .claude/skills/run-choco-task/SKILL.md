@@ -86,13 +86,22 @@ choco --version
 - It refuses with exit 1 for a copy that wasn't installed by the install
   script; the error says what to run instead.
 
-**First run.** Once per machine and repo, from the repo choco will work on:
+**First run.** Once per machine and project, from the folder choco will work
+on:
 
 ```bash
-claude --version              # agents run the claude CLI, logged in as you
-gh auth status                # open_pr and the polls run gh as this account; it is who "you" are when voting
+claude --version
+gh auth status
 choco server start && choco server status
-choco project list            # or: choco project create <name> --repo .
+choco project list
+```
+
+Agents run the `claude` CLI, logged in as you. `open_pr` and the polls run `gh`
+as the account `gh auth status` shows; it is who "you" are when voting. If the
+list doesn't have your project, register its folder, from inside it:
+
+```bash
+choco project create my-project --folder .
 ```
 
 **Before each task**, check the daemon:
@@ -167,12 +176,19 @@ command in step 3 and the pre-merge check in step 4.
   (`(N sessions without data)`, `(N turns without a cost)`). `choco --json task list` carries
   each task's total as `usage_total`, and the dashboard shows it in a `cost`
   column on wide terminals.
-- **A project with no repo** (`REPO -` in `choco project list`) always gets
-  the built-in workflows, and every `coding-task` needs `--repo`.
-- **A repo can override a built-in.** If the *project's* repo has
+- **A project with no folder** (`-` in the `FOLDER` column of `choco project
+  list`) finds workflow names only among the built-ins (a `--workflow` file
+  path still works), and supplies no repository: for a task of a worktree
+  workflow, such as `coding-task`, pass `--repo <absolute-path>`.
+- **A project folder need not be a Git repository.** One that isn't in a Git
+  repository, such as a plain folder holding several, supplies none either:
+  pass `--repo <absolute-path>`, naming the repository the task works in. A
+  worktree task that is given no repository is refused; a task without a
+  worktree needs none.
+- **A project folder can override a built-in.** If the *project's* folder has
   `.chocofactory/workflows/<name>.yaml`, that file wins over the built-in of
-  that name, and choco updates don't change it (`choco project
-  init-workflows` creates exactly that folder). To change a workflow, see
+  that name, whatever `--repo` says, and choco updates don't change it (`choco
+  project init-workflows` creates exactly that folder). To change a workflow, see
   the [customize-choco-workflow skill](../customize-choco-workflow/SKILL.md).
 - **Don't stop or restart the daemon while a task's agent turn (including a
   parallel group's running branches) or shell step runs.** `stop` and
@@ -254,7 +270,9 @@ explicit out-of-scope list.
   flags, including a file another PR's tests copy or pin. Two tasks that
   both take the next number conflict, and the second PR's CI may not run.
   A running task's files show before its PR with
-  `git -C <project-repo> diff --stat <base> task/<task-id>`.
+  `git -C <task-repo> diff --stat <base> task/<task-id>`, where `<task-repo>`
+  is the task's `worktree_repo` (see
+  [reference/watch.md](reference/watch.md#watching-commits-in-a-revise-lap)).
 - **`--closes` decides what the PR closes.** Each `--closes <n>` makes the
   PR say `Closes #n` (repeat the flag for several issues); a `#N` anywhere in
   the title, including a trailing `(#N)`, only gives `Refs #N`. For one part
@@ -563,8 +581,9 @@ instruction, or needs cancelling. In short:
   lower it.
 - **Every stage runs a real agent CLI** (`claude`, or `omp` for a role with
   `cli: omp`). Don't create a task to try something out, except the budgeted acceptance tasks a spec assigns to the operator or another named person (see [reference/spec.md](reference/spec.md#docs-only-tasks)). For a first run, pick a small, real change.
-- **A repo's `.chocofactory/workflows/` and any `--workflow` file can run
-  shell commands as you.** Pointing choco at a repo trusts its workflows.
+- **A project folder's `.chocofactory/workflows/` and any `--workflow` file
+  can run shell commands as you.** Registering a folder on a project trusts its
+  workflows, whether or not the folder is a repository.
 - **To free the machine for a while, or to hold one task while another
   finishes, pause it** instead of cancelling it: `choco task pause <id>` lets
   a running turn finish and starts nothing new; `--now` also stops the turn

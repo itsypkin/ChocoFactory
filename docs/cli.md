@@ -240,21 +240,21 @@ or clone and `cargo build --workspace` (see [CONTRIBUTING.md](../CONTRIBUTING.md
 Create a project:
 
 ```
-$ choco project create acme --repo ~/code/acme
+$ choco project create acme --folder ~/code/acme
 Name     acme
 ID       7a0cafdf-8c3a-4e9f-8453-78d11be2a4e4
-Repo     /Users/you/code/acme
+Folder   /Users/you/code/acme
 Created  2026-08-01 12:33:37 UTC
 ```
 
-`--repo` is optional on a project (see
+`--folder` is optional on a project (see
 [Project workflows](workflows.md#project-workflows)); the coding workflows need
-one, from the project or from the task.
+a Git repository, which is the project's folder or the task's `--repo`.
 
 Create a task in it. `--project` takes **either the project name or its
 id** — a name is resolved against `project list`, and is rejected naming
 the candidates if it matches more than one project (names aren't unique).
-`--workflow` is a workflow name (the project's own repo first, then the
+`--workflow` is a workflow name (the project's folder first, then the
 built-ins — `chat`, `coding-task` and `coding-task-planned` ship in the daemon) or a path to a
 workflow `.yaml` file — see [Project workflows](workflows.md#project-workflows):
 
@@ -558,7 +558,7 @@ finished) is a `409`.
 
 A plan is an ordered list of steps, each done by an agent in its own terminal
 tab. The daemon opens the tabs on its own schedule. A project's plan roles live
-in `.chocofactory/plans/config.yaml`, under the project's repo directory. The
+in `.chocofactory/plans/config.yaml`, under the project's folder. The
 file's optional `follower_pane: <mod name>` asks for that herdr-app mod in a pane
 beside the follower: after the follower's new tab is recorded running, the daemon
 tries once to open it, only logs a failure, and does not open it again when it
@@ -1283,12 +1283,15 @@ keeps the config it started with.
 
 ## Other flags
 
-- `--repo <path>` on `task create` sets the working directory for the
-  task's agent subprocess (stored as `config.cwd`). Defaults to the project's
-  repo when the project has one. With neither, creating a task on a worktree
-  workflow (all the coding built-ins) fails with an error and nothing is
-  created. A non-worktree workflow such as `chat` runs in the daemon's own
-  working directory.
+- `--repo <path>` on `task create` sets the task's directory (stored as
+  `config.cwd`). Defaults to the project's folder when the project has one. A
+  worktree workflow (all the coding built-ins) forks from it, so it needs an
+  absolute path to a Git repository there; the task then runs in its own linked
+  worktree of that repository, not in that directory. When the task gets no
+  directory, or one that isn't in a Git repository, creating such a task
+  fails with an error and nothing is created. A non-worktree workflow such as
+  `chat` needs no repository: it runs in that directory, or in the daemon's own
+  working directory when there is none.
 - `--base <ref>` on `task create` is the commit the task's worktree forks
   from: a `<remote>/<branch>` (fetched first), or any local branch, tag, SHA
   or `HEAD`, used as the repo has it. Without it, the task forks from the

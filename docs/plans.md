@@ -10,7 +10,7 @@ A plan is a list of steps. Choco opens an agent for each step, in its own termin
 
 ## A first plan
 
-1. In your project's root, copy the example roles. It copies nothing if you already have a `.chocofactory/plans/`.
+1. In your project's folder, copy the example roles. It copies nothing if you already have a `.chocofactory/plans/`.
 
    ```bash
    ver=$(choco --version | awk '{print $2}')
@@ -27,7 +27,7 @@ A plan is a list of steps. Choco opens an agent for each step, in its own termin
 
    ```bash
    choco server restart
-   choco project create my-project --repo .
+   choco project create my-project --folder .
    ```
 
    Every agent of a plan starts in the project's registered folder.
@@ -42,6 +42,51 @@ A plan is a list of steps. Choco opens an agent for each step, in its own termin
    The daemon then opens a planner tab. Claude Code may first ask there whether you trust the folder. Agents ask for permissions in their tabs as usual, so a step you aren't watching can wait for you; you can add your CLI's own flag to a role's command.
 
 4. Agree the steps with the planner before it applies them: after that, ready steps open without asking again. Read the steps `apply` prints back. Agree by typing in the planner's own tab; an agent may refuse a "yes" passed on by another agent.
+
+## Several repositories under one folder
+
+A plan's folder need not be a Git repository. Say `shop/` is a plain folder that holds two Git repositories you already have, `api/` and `web/`. Copy the example roles into `shop/` as in step 1. Then, from `shop/`, run this in place of the `project create` in step 2 (if `my-project` is already registered to `shop/`, use it as it is):
+
+```bash
+choco project create my-project --folder .
+```
+
+The roles and `config.yaml` stay in `shop/.chocofactory/plans/`. Every agent of a plan starts in `shop/`, whichever repository its step names. A coding task runs in a linked worktree of the repository you give it, so name that repository in each step brief:
+
+```yaml
+- id: api
+  role: driver
+  brief: |
+    In api/, add rate limiting.
+- id: web
+  role: driver
+  needs: [api]
+  brief: |
+    In web/, show a message when the API refuses a request for being too frequent.
+```
+
+From `shop/`, the tasks for those steps look like this. This one takes the workflow by name:
+
+```bash
+choco task create --project my-project --workflow coding-task --repo "$(pwd -P)/api" --title 'Update API rate limiting' --prompt 'In api/, add rate limiting.'
+```
+
+This one names a workflow file that `web/` already has; choco doesn't create it. Without such a file, pass a name here too:
+
+```bash
+choco task create --project my-project --workflow "$(pwd -P)/web/.chocofactory/workflows/coding-task.yaml" --repo "$(pwd -P)/web" --title 'Handle rate limits in the web app' --prompt 'In web/, show a message when the API refuses a request for being too frequent.'
+```
+
+- `--repo` must be an absolute path for a worktree workflow such as `coding-task`: it is sent as written, and `./api` is refused. Without `--repo` the task would use `shop/`, which isn't a repository, so it is refused too.
+- `--repo` never changes where a workflow name is looked up. A name uses `shop/.chocofactory/workflows/<name>.yaml` if that file exists, else the built-in of that name; a file in `api/` or `web/` is used only when you pass its path.
+
+To have every agent of the plan follow the same rule, add the optional top-level key `project_prompt_file: project.md` to `shop/.chocofactory/plans/config.yaml`, and write `project.md` in that folder, where the daemon can read it:
+
+```markdown
+Name the repository in every step brief. When driving a Choco task for a step, pass its repository's absolute path with task `--repo`.
+```
+
+The path is relative to `config.yaml`. The text joins the role's instructions in the first prompt of each agent of a plan (planner, follower and worker). It is not added to a coding task's prompt, and an agent that is already running doesn't get it.
 
 ## A company tool that starts the CLI
 

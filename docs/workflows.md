@@ -1,20 +1,22 @@
 # Writing and customising workflows
 
-A workflow is a YAML file that defines a task's stages, roles and routing. This page covers where a workflow comes from, how to keep your own in a repo, and how to write one: routing on an agent's verdict, what an agent can see, read-only roles, human gates and parallel stages. Back to the [README](../README.md).
+A workflow is a YAML file that defines a task's stages, roles and routing. This page covers where a workflow comes from, how to keep your own in a project's folder, and how to write one: routing on an agent's verdict, what an agent can see, read-only roles, human gates and parallel stages. Back to the [README](../README.md).
 
 ## Project workflows
 
-A project can carry a repo of its own (`repo_path`), set at creation or
-after the fact:
+A project can have a folder of its own (`repo_path` in the API), set at
+creation or after the fact:
 
 ```
-choco project create acme --repo ~/code/acme
-choco project update acme --repo ~/code/acme   # or: --no-repo, to clear it
+choco project create acme --folder ~/code/acme
+choco project update acme --folder ~/code/acme
 ```
 
-`--repo` is resolved to an absolute path client-side (a relative path,
+`choco project update acme --no-folder` clears it.
+
+`--folder` is resolved to an absolute path client-side (a relative path,
 including `.`, works) before the request is sent, and must already be an
-existing directory — it does not need to be a git repo.
+existing directory — it does not need to be a Git repository.
 
 A task's workflow comes from **one of three places, checked in this
 order**:
@@ -22,26 +24,34 @@ order**:
 1. an explicit path: `choco task create --workflow <path-to.yaml>` (anything
    containing `/` or ending in `.yaml`/`.yml`; its prompts and scripts
    resolve next to it);
-2. the project's repo: `<repo_path>/.chocofactory/workflows/<name>.yaml`, if
-   the project has a repo;
+2. the project's folder: `<folder>/.chocofactory/workflows/<name>.yaml`, if
+   the project has a folder and that file exists;
 3. the built-in of that name, embedded in the daemon binary.
 
-The first match wins. A repo's `.chocofactory/workflows/` has one
+The first match wins, and a task's `--repo` doesn't change which folder is
+searched. A folder's `.chocofactory/workflows/` has one
 `<name>.yaml` per workflow, plus a
 `prompts/` directory and a `scripts/` directory next to it for any prompt or
 script files the workflow references by relative path (`prompts/coder.md` in a workflow at
-`<repo>/.chocofactory/workflows/coding-task.yaml` resolves to
-`<repo>/.chocofactory/workflows/prompts/coder.md`). This is the whole point of a repo workflow: a team's own
-stages, roles, models and prompts, reviewed and versioned alongside the
-code they work on, rather than living only on whoever's machine runs the
+`<folder>/.chocofactory/workflows/coding-task.yaml` resolves to
+`<folder>/.chocofactory/workflows/prompts/coder.md`). This is the whole point
+of a project workflow: a team's own stages, roles, models and prompts. When
+the folder is a Git repository they can be reviewed and versioned alongside
+the code they work on, rather than living only on whoever's machine runs the
 daemon.
 
-A task created with no `--repo` of its own defaults to the project's
-`repo_path` (as `config.cwd`), so registering a repo on a project is also
-what makes `--repo` optional on every task under it. Without either, a
-worktree workflow (all the coding built-ins) can't start.
+A task created with no `--repo` of its own defaults to the project's folder
+(as `config.cwd`), so registering a Git repository as the folder is also what
+makes `--repo` optional on every task under it. A worktree workflow (all the
+coding built-ins) needs a Git repository. A project with no folder, or with one
+that isn't in a Git repository (a plain folder holding several repositories,
+say), supplies none: pass `--repo <absolute-path>`, naming the repository the
+task works in. A worktree task that is given no repository can't start, while a
+task without a worktree, such as `chat`, needs none; see
+[several repositories under one folder](plans.md#several-repositories-under-one-folder).
 
-`choco project init-workflows <project>` seeds a repo with all three built-in
+`choco project init-workflows <project>` seeds the project's folder, which
+need not be a Git repository, with all three built-in
 workflows (`chat`, `coding-task` and `coding-task-planned`) and their
 `prompts/` and `scripts/` as a starting point —
 never overwriting a file already there, so it is always safe to run again:
@@ -56,22 +66,22 @@ Seeded /Users/you/code/acme/.chocofactory/workflows
   created   /Users/you/code/acme/.chocofactory/workflows/prompts/coder-turn.md
   ...
 
-Commit this directory so the team shares it: git add .chocofactory/ && git commit
+If the project folder is a Git repository, commit this directory so the team shares it. From the project folder, run: git add .chocofactory/ && git commit
 ```
 
 From there, edit the seeded files freely (rename `coding-task.yaml` to
 something like `express-sonnet.yaml`, add a second `deep-opus.yaml` with
 different roles/models — a workflow file *is* the unit of configuration
-here, there is no separate project-settings layer) and commit
-`.chocofactory/` so every teammate's `choco task create --workflow ...`
-resolves the same file.
+here, there is no separate project-settings layer). If the folder is a Git
+repository, commit `.chocofactory/` so every teammate's
+`choco task create --workflow ...` resolves the same file.
 
-**Trust implication:** a repo's `.chocofactory/workflows/` can define
-`shell` stages, which the daemon runs as ordinary subprocesses on whatever
-machine it's on. Registering a repo on a project means trusting everything
-under that repo's `.chocofactory/` the same way you'd trust a Makefile or
-CI config in it — there is no separate approval step before those commands
-run.
+**Trust implication:** a project folder's `.chocofactory/workflows/` can
+define `shell` stages, which the daemon runs as ordinary subprocesses on
+whatever machine it's on. Registering a folder on a project means trusting
+everything under that folder's `.chocofactory/` the same way you'd trust a
+Makefile or CI config, whether or not the folder is a repository — there is no
+separate approval step before those commands run.
 
 ## Which workflow file a task ran
 
@@ -102,10 +112,10 @@ existed shows no `Workflow file` line at all.
 ## Customising workflows
 
 - **Eject.** `choco project init-workflows <project>` copies the built-ins in
-  this version of the daemon into the project's repo as a starting point.
+  this version of the daemon into the project's folder as a starting point.
   Later upgrades don't change the copies.
 - **A file of your own.** `choco task create --workflow <path-to.yaml>` runs
-  that file as is, without putting it in a repo. To try an unmerged change to
+  that file as is, without putting it in a project's folder. To try an unmerged change to
   a built-in, point it at the checkout:
   `--workflow <checkout>/workflows/coding-task.yaml`.
 - **A workflow-level setting.** A poll stage's `env:` passes settings to its
@@ -121,16 +131,16 @@ them. That folder is no longer read. At startup the daemon logs how many
 stale built-in copies it is ignoring, and warns about every other file in
 it (an edited copy, a custom workflow) with the two ways to keep using it:
 pass the file with `--workflow <path>`, or move it with its `prompts/` and
-`scripts/` into a repo's `.chocofactory/workflows/`. It also warns when
+`scripts/` into a project folder's `.chocofactory/workflows/`. It also warns when
 open or stuck tasks still point into the folder. The daemon never
 modifies or deletes anything there; delete it yourself once no task uses
 it. Tasks that already recorded a path into it keep running that file.
 
 ## Security
 
-A repo's `.chocofactory/workflows/` and any `--workflow` file
-can run shell commands as you. Pointing choco at an untrusted repo or file
-trusts its workflows.
+A project folder's `.chocofactory/workflows/` and any `--workflow` file
+can run shell commands as you, whether or not the folder is a repository.
+Pointing choco at an untrusted folder or file trusts its workflows.
 
 ## Routing on an agent's verdict
 
@@ -575,7 +585,7 @@ config file: only a workflow definition can loosen what its agents see.
 `claude_settings` may also come from the global config file, minus the
 workflow-only keys above, and never from task config. The
 built-in `chat` workflow inherits your setup; `coding-task` is isolated. A
-copy of `chat.yaml` you made yourself (in a repo, or run with
+copy of `chat.yaml` you made yourself (in a project folder, or run with
 `--workflow <path>`) needs `inherit_operator_config: true` added by hand to
 keep that behaviour.
 
@@ -919,7 +929,7 @@ not bundle a GitLab command.
 The built-in coding workflows' scripts talk to GitHub through `gh`. choco has
 no forge setting and bundles scripts for no other forge. To use your own, write
 a workflow YAML that names your own scripts and prompts, as
-[a file of your own or a repo workflow](#customising-workflows). You then own:
+[a file of your own or a project workflow](#customising-workflows). You then own:
 
 - the **publisher**: an `open_review` stage that follows the rules above. As
   under [Restarts and retries](#restarts-and-retries), it can run again after

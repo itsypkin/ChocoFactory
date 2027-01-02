@@ -157,13 +157,14 @@ printed was valid.
 ## Watching commits in a revise lap
 
 `git fetch` of the task branch shows only what has been pushed. The branch
-`task/<task-id>` is a local branch of the project's repo (`REPO` in
-`choco project list`), and the task's worktree is a linked worktree of the same repo, so the
-branch's commits show before they are pushed:
+`task/<task-id>` is a local branch of the repository the task works in, and the
+task's worktree is a linked worktree of the same repository, so the branch's
+commits show before they are pushed. `<task-repo>` is `worktree_repo` in
+`choco --json task status <task-id>`; `<task-id>` is the full ID.
 
 ```bash
-git -C <project-repo> log --oneline origin/main..task/<task-id>
-git -C <project-repo> worktree list --porcelain | grep -B2 'refs/heads/task/<task-id>'
+git -C <task-repo> log --oneline origin/main..task/<task-id>
+git -C <task-repo> worktree list --porcelain | grep -B2 'refs/heads/task/<task-id>'
 ```
 
 The second prints the task's worktree path on the `worktree <path>` line two

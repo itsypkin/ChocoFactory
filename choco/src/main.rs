@@ -45,18 +45,18 @@ fn role_overrides(args: &RoleOverrideArgs) -> RoleOverrides<'_> {
     }
 }
 
-/// Resolves a `--repo`/`project create --repo` value to an absolute,
+/// Resolves a `project create/update --folder` value to an absolute,
 /// existing directory (issue #88), client-side — the daemon's own cwd
 /// differs from the user's, so canonicalizing there would resolve the wrong
 /// path entirely. A relative path, including `.`, works, since
 /// `std::fs::canonicalize` resolves against *this process's* cwd.
-fn canonicalize_repo(path: &str) -> Result<String, ClientError> {
+fn canonicalize_folder(path: &str) -> Result<String, ClientError> {
     let canonical = std::fs::canonicalize(path).map_err(|err| {
-        ClientError::InvalidRepoPath(format!("--repo '{path}' could not be resolved: {err}"))
+        ClientError::InvalidRepoPath(format!("--folder '{path}' could not be resolved: {err}"))
     })?;
     if !canonical.is_dir() {
         return Err(ClientError::InvalidRepoPath(format!(
-            "--repo '{path}' is not a directory"
+            "--folder '{path}' is not a directory"
         )));
     }
     Ok(canonical.to_string_lossy().into_owned())
@@ -378,10 +378,10 @@ async fn run(client: &Client, command: Command) -> Result<Output, ClientError> {
     match command {
         Command::Project(ProjectCmd::Create {
             name,
-            repo,
+            folder,
             max_agents,
         }) => {
-            let repo_path = repo.as_deref().map(canonicalize_repo).transpose()?;
+            let repo_path = folder.as_deref().map(canonicalize_folder).transpose()?;
             Ok(Output::Project(
                 client
                     .create_project(&name, repo_path.as_deref(), max_agents)
@@ -391,23 +391,24 @@ async fn run(client: &Client, command: Command) -> Result<Output, ClientError> {
         Command::Project(ProjectCmd::Update {
             project,
             name,
-            repo,
-            no_repo,
+            folder,
+            no_folder,
             max_agents,
         }) => {
-            if name.is_none() && repo.is_none() && !no_repo && max_agents.is_none() {
+            if name.is_none() && folder.is_none() && !no_folder && max_agents.is_none() {
                 return Err(ClientError::InvalidConfig(
-                    "nothing to change — pass at least one of --name/--repo/--no-repo/--max-agents"
+                    "nothing to change — pass at least one of --name/--folder/--no-folder/--max-agents"
                         .to_string(),
                 ));
             }
-            // `--repo`/`--no-repo` conflict (clap), so at most one of these
-            // produces `Some`.
-            let repo_path: Option<Option<String>> = if no_repo {
+            // `--folder`/`--no-folder` conflict (clap), so at most one of
+            // these produces `Some`.
+            let repo_path: Option<Option<String>> = if no_folder {
                 Some(None)
             } else {
-                repo.as_deref()
-                    .map(canonicalize_repo)
+                folder
+                    .as_deref()
+                    .map(canonicalize_folder)
                     .transpose()?
                     .map(Some)
             };

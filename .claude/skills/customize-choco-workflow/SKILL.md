@@ -1,6 +1,6 @@
 ---
 name: customize-choco-workflow
-description: Helps change how a ChocoFactory (choco) workflow runs on your own repo — different stages, roles, models, prompts or checks. Picks the lightest place for the change (a per-task override, a workflow file of your own, or a workflow committed in the repo), explains what ejecting the built-ins costs, and gives the rules for editing a workflow safely. Use when asked to change a choco workflow's stages, roles, models, prompts or checks, or to choose between a per-task override, a workflow file and a repo workflow.
+description: Helps change how a ChocoFactory (choco) workflow runs on your own repo — different stages, roles, models, prompts or checks. Picks the lightest place for the change (a per-task override, a workflow file of your own, or a workflow in the project's folder), explains what ejecting the built-ins costs, and gives the rules for editing a workflow safely. Use when asked to change a choco workflow's stages, roles, models, prompts or checks, or to choose between a per-task override, a workflow file and a project workflow.
 ---
 
 # Customise a choco workflow
@@ -13,8 +13,8 @@ option that does the job, and try it on one task before you commit it.
 | Option | Use it when | It can't | It costs |
 |---|---|---|---|
 | **1. Per-task flags** | Only a role's model, CLI or system prompt changes, for one task. | Change stages, routing or turn prompts. | Nothing. No file changes. |
-| **2. Your own workflow file** | You want to try a changed stage or prompt, or run a personal variant, without touching the repo. | Reach teammates or other tasks. | A file to keep. A live-read caveat (below). |
-| **3. A repo workflow** | The team should share the change for every task in that repo. | Keep following choco updates for the names you edit. | An eject (section 2). |
+| **2. Your own workflow file** | You want to try a changed stage or prompt, or run a personal variant, without touching the project's folder. | Reach teammates or other tasks. | A file to keep. A live-read caveat (below). |
+| **3. A project workflow** | Every task of the project that names the workflow should get the change. A team shares it if the project's folder is a Git repository and you commit it. | Keep following choco updates for the names you edit. | An eject (section 2). |
 
 ### Option 1: per-task flags
 
@@ -66,34 +66,36 @@ in `.yaml` or `.yml` is a path. Its prompts and scripts resolve next to it.
 Start from a whole folder, not a lone YAML: the file fails to load without
 its `prompts/` and `scripts/`. Copy the whole
 `~/.config/chocofactory/.builtin-workflows/` folder somewhere outside your
-repo and run `chmod -R u+w` on the copy, because the built-in files are
-read-only. Don't use `choco project init-workflows` for this: it writes into
-the project's own checkout, and by-name tasks then run those copies (that is
-option 3).
+project's folder and run `chmod -R u+w` on the copy, because the built-in
+files are read-only. Don't use `choco project init-workflows` for this: it
+writes into the project's folder, and by-name tasks then run those copies
+(that is option 3).
 
 **Caveat:** a task started from a `--workflow` file reads that file's
-prompts and scripts from that checkout while it runs. Don't edit those
-files, and don't switch branches in that checkout, while a task from it is
-running. This holds for the YAML too.
+prompts and scripts from where they are while it runs. Don't edit those
+files, and don't switch branches in a checkout that holds them, while a task
+from it is running. This holds for the YAML too.
 
 `choco task status` marks the `Workflow file` line `(changed since task
 start)` only when the YAML file itself changes, and `(missing)` when it is
 gone. It doesn't flag edits to the prompt and script files, or a branch
 switch that leaves the YAML's bytes the same.
 
-### Option 3: a repo workflow
+### Option 3: a project workflow
 
-`choco project init-workflows <project>` (the project must have a repo)
-copies the built-ins into `<repo>/.chocofactory/workflows/`. Edit them,
-then commit `.chocofactory/`.
+`choco project init-workflows <project>` (the project must have a folder,
+which need not be a Git repository) copies the built-ins into
+`<folder>/.chocofactory/workflows/`. Edit them. If the folder is a Git
+repository, commit `.chocofactory/`.
 
-A task started by name from a repo workflow reads these files from the
-project's own checkout while it runs. The caveat above applies to that
-checkout too.
+A task started by name from a project workflow reads these files from the
+project's folder while it runs. The caveat above applies to that folder too.
+A coding task still needs a Git repository: the folder, or the task's
+`--repo`.
 
 ## 2. The cost of ejecting
 
-Once the repo has `.chocofactory/workflows/<name>.yaml`, that file wins over
+Once the folder has `.chocofactory/workflows/<name>.yaml`, that file wins over
 the built-in of that name. Choco updates stop reaching it and its prompts
 and scripts. When a release changes a built-in's default, your copy keeps
 the old one until you bring that change across or delete the copy and
@@ -105,9 +107,11 @@ eject again.
   keep following the daemon. Keep `prompts/` and `scripts/` whole, because
   the YAMLs share them. Running `init-workflows` again never overwrites a
   file, but it re-creates the ones you deleted.
-- **Commit twice.** First the seeded files, untouched, with the daemon
-  version in the message (the first line of `choco server status`). The
-  ejected files don't record it. Your edits go in later commits.
+- **Commit twice,** if the folder is a Git repository. First the seeded
+  files, untouched, with the daemon version in the message (the first line of
+  `choco server status`). The ejected files don't record it. Your edits go in
+  later commits. If it isn't a repository, keep an untouched copy of the
+  seeded files and note the version with it.
 - Renaming an ejected file, say `coding-task.yaml` to `my-flow.yaml`, makes
   the built-in name resolve to the built-in again. Set `name:` inside to
   match.
@@ -143,7 +147,7 @@ publisher's output rules are in
 
 ## 4. Try a change first
 
-1. Run one task with `--workflow <path>` before you commit.
+1. Run one task with `--workflow <path>` before you commit or share the change.
 2. Read `choco task status <id>`. For a file, the `Workflow file` line shows
    the path and `[hash]` the task actually runs, with `(changed since task
    start)` or `(missing)` when it changed or is gone. For a built-in, a
@@ -151,9 +155,10 @@ publisher's output rules are in
    start)` when the daemon's built-in changed since the task began. The first
    `Workflow` line is the YAML's `name:`, so check the path line.
 3. `--workflow` takes the workflow from wherever the file is. The task's code
-   still forks from `--repo`'s checkout (default: the project's repo) and
-   `--base`. To try a repo-workflow change on a branch, point `--workflow` at
-   a separate checkout or `git worktree` of that branch.
+   still forks from `--repo`'s checkout (default: the project's folder, which
+   must then be a Git repository) and `--base`. To try a project-workflow
+   change on a branch, point `--workflow` at a separate checkout or
+   `git worktree` of that branch.
 4. To wait for every stop that needs you, run
    `choco task status <id> --until attention --timeout <dur>`. It returns at
    any open `human_gate` stage, including ones you added, and when the task
@@ -166,8 +171,9 @@ change.
 
 ## 5. Security
 
-A repo's `.chocofactory/workflows/` and any `--workflow` file can run shell
-commands as you: shell stages, poll and watch commands, and scripts. They
+A project folder's `.chocofactory/workflows/` and any `--workflow` file can
+run shell commands as you, whether or not the folder is a repository: shell
+stages, poll and watch commands, and scripts. They
 run with the daemon's environment. Treat `.chocofactory/` like a Makefile
 or CI config, and review changes to it like code. See
 [Security](https://github.com/itsypkin/ChocoFactory/blob/main/docs/workflows.md#security).

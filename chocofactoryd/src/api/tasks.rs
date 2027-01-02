@@ -830,14 +830,123 @@ stages:
 
     fn repo_in(server: &TestServer) -> std::path::PathBuf {
         let repo = server.temp_dir().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        git(&repo, &["init", "-q"]);
-        git(&repo, &["config", "user.email", "t@example.com"]);
-        git(&repo, &["config", "user.name", "T"]);
-        std::fs::write(repo.join("a"), "a").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-q", "-m", "init"]);
+        commit_repo(&repo);
         repo
+    }
+
+    fn commit_repo(repo: &std::path::Path) {
+        std::fs::create_dir_all(repo).unwrap();
+        git(repo, &["init", "-q"]);
+        git(repo, &["config", "user.email", "t@example.com"]);
+        git(repo, &["config", "user.name", "T"]);
+        std::fs::write(repo.join("a"), "a").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "init"]);
+    }
+
+    fn git_stdout(dir: &std::path::Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?} failed");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Everything a task create could leave behind: task rows, and the
+    /// repository's task branches and worktrees.
+    async fn created_so_far(
+        server: &TestServer,
+        repo: &std::path::Path,
+    ) -> (Value, String, String) {
+        let tasks = server.get("/tasks").await;
+        assert_eq!(tasks.status(), 200);
+        let branches = ["for-each-ref", "--format=%(refname)", "refs/heads/task/"];
+        (
+            tasks.json(),
+            git_stdout(repo, &branches),
+            git_stdout(repo, &["worktree", "list", "--porcelain"]),
+        )
+    }
+
+    const PICK_A_REPO: &str = "; pass --repo with the Git repository the task should work in";
+
+    #[tokio::test]
+    async fn create_task_on_a_plain_folder_is_refused_and_says_to_pass_repo() {
+        let server = TestServer::start().await;
+        server.write_workflow("wt", WT_YAML);
+        let parent = server.temp_dir().join("parent");
+        let child = parent.join("api");
+        commit_repo(&child);
+        let elsewhere = server.temp_dir().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let project: Value = server
+            .post("/projects", json!({ "name": "demo", "repo_path": parent }))
+            .await
+            .json();
+
+        // The project's folder by default, then a task cwd that wins over it.
+        for (cwd, effective) in [(None, &parent), (Some(&elsewhere), &elsewhere)] {
+            let mut body = json!({
+                "project_id": project["id"],
+                "workflow_def": "wt",
+                "title": "t",
+                "prompt": "hi",
+            });
+            if let Some(cwd) = cwd {
+                body["config"] = json!({ "cwd": cwd });
+            }
+            let before = created_so_far(&server, &child).await;
+
+            let response = server.post("/tasks", body).await;
+            assert_eq!(response.status(), 400);
+            let error = response.json()["error"].as_str().unwrap().to_string();
+            let named = format!("not a git repository: {} (", effective.display());
+            assert!(error.contains(&named), "{error}");
+            assert!(error.contains(PICK_A_REPO), "{error}");
+            assert_eq!(created_so_far(&server, &child).await, before);
+        }
+    }
+
+    /// A broken gitlink is not a plain folder: passing another `--repo` is
+    /// not the advice to give, and git's own message stays.
+    #[tokio::test]
+    async fn create_task_on_a_broken_gitdir_gets_no_repo_advice() {
+        let server = TestServer::start().await;
+        server.write_workflow("wt", WT_YAML);
+        let project_id = create_project(&server).await;
+        let broken = server.temp_dir().join("broken");
+        let missing = server.temp_dir().join("missing");
+        std::fs::create_dir(&broken).unwrap();
+        std::fs::write(
+            broken.join(".git"),
+            format!("gitdir: {}\n", missing.display()),
+        )
+        .unwrap();
+        // Git versions word this differently, so take the words from the
+        // `git` the daemon runs.
+        let probe = std::process::Command::new("git")
+            .env("LC_ALL", "C")
+            .arg("-C")
+            .arg(&broken)
+            .args(["rev-parse", "--git-dir"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8(probe.stderr).unwrap();
+        let said = said.trim();
+        assert!(said.starts_with("fatal: "), "{said}");
+        assert!(
+            !said.starts_with("fatal: not a git repository (or any "),
+            "{said}"
+        );
+
+        let response = post_wt(&server, &project_id, "wt", &broken, None).await;
+        assert_eq!(response.status(), 400);
+        let error = response.json()["error"].as_str().unwrap().to_string();
+        assert!(error.contains(said), "{error}");
+        assert!(!error.contains("pass --repo"), "{error}");
     }
 
     async fn post_wt(

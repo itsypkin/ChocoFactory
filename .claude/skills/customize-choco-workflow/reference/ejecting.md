@@ -1,9 +1,12 @@
 # Ejecting: compare and sync
 
-Run the commands from the repo root. `<eject-commit>` is the first commit,
-the one that holds the seeded files untouched. The merge base for a sync is
-always the untouched built-in of the version you last synced to (the
-eject commit for the first sync), never a commit that holds your edits.
+Run the commands from the project's folder. `<eject-commit>` is the first
+commit, the one that holds the seeded files untouched. The `git diff` and
+`git show` commands here need the folder to be a Git repository; if it isn't
+one, use the untouched copy of the seeded files that you kept wherever a
+command reads the eject commit. The merge base for a sync is always the
+untouched built-in of the version you last synced to (the eject commit for the
+first sync), never a commit that holds your edits.
 
 ## Contents
 - Compare with the current built-ins
@@ -40,6 +43,14 @@ git diff <eject-commit> -- .chocofactory/workflows
 Before your first sync this shows only your edits. After a sync it also shows
 the upstream changes you merged.
 
+In a folder that isn't a Git repository, compare your untouched copy with the
+folder instead. Put its path in place of `path-to-your-untouched-copy`:
+
+```bash
+kept=path-to-your-untouched-copy
+diff -ru "$kept" .chocofactory/workflows
+```
+
 ## Bring upstream changes across
 
 For each file the built-in folder changed, merge it three ways. The base is
@@ -50,6 +61,11 @@ the version you last synced to (see the last section) instead, or merge with a
 base that already holds your edits and `git merge-file` would take the new
 built-in wholesale and silently drop them.
 
+In a folder that isn't a Git repository, replace the `git show` line below with
+`cp "$kept/$f" "$base"`, where `kept` is the path of your untouched copy. That
+is the base for the first sync, and for later ones if you update the copy after
+each sync, as described below.
+
 ```bash
 f=coding-task.yaml     # a path under the workflows folder, such as prompts/coder-turn.md
 base=$(mktemp)
@@ -59,8 +75,11 @@ git merge-file .chocofactory/workflows/$f "$base" ~/.config/chocofactory/.builti
 ```
 
 `git merge-file` edits your file in place and leaves conflict markers where
-the two sides disagree. Resolve them, then commit with the new daemon
-version in the message, so the next sync knows which tag to take as its base.
+the two sides disagree. Resolve them. Then, if the folder is a Git repository,
+commit with the new daemon version in the message, so the next sync knows which
+tag to take as its base. If it isn't, put the new built-in of each file you
+merged or copied in into your untouched copy, and note the new daemon version
+with it.
 
 - A file that is new in the built-ins: copy it in, then `chmod u+w` it,
   because copies of the built-in files are read-only.
