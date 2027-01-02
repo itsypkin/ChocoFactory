@@ -119,6 +119,17 @@ fn ticket(plan: &PlanDetail) -> String {
     }
 }
 
+/// The ticket links a worker is shown: its step's own, then the plan's.
+fn worker_tickets(plan: &PlanDetail, worker: &PlanStep) -> String {
+    let tickets = [
+        ("Step ticket", &worker.spec.ticket_url),
+        ("Plan ticket", &plan.ticket),
+    ];
+    let line =
+        |(label, url): (&str, &Option<String>)| url.as_ref().map(|url| format!("{label}: {url}\n"));
+    tickets.into_iter().filter_map(line).collect()
+}
+
 /// The assignment of the planner, or of the follower: any other row that is
 /// not a worker.
 fn control_assignment<'r>(
@@ -197,8 +208,8 @@ fn worker_assignment(
     claim: &Claim<'_>,
 ) -> String {
     let mut text = format!(
-        "\n## Your assignment\n\n{ticket}Your brief:\n\nBEGIN BRIEF\n{brief}\nEND BRIEF\n",
-        ticket = ticket(plan),
+        "\n## Your assignment\n\n{tickets}Your brief:\n\nBEGIN BRIEF\n{brief}\nEND BRIEF\n",
+        tickets = worker_tickets(plan, worker),
         brief = worker.spec.brief,
     );
     if !worker.spec.needs.is_empty() {
