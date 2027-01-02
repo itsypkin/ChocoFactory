@@ -165,9 +165,9 @@ may hold several repositories, or from `config.cwd`, which can be changed
 after the worktree is made. Put the task ID in place of `paste-the-task-id`:
 
 ```bash
-status=$(choco --json task status paste-the-task-id)
-id=$(printf '%s' "$status" | jq -r .id)
-repo=$(printf '%s' "$status" | jq -r .worktree_repo)
+detail=$(choco --json task status paste-the-task-id)
+id=$(printf '%s' "$detail" | jq -r .id)
+repo=$(printf '%s' "$detail" | jq -r .worktree_repo)
 git -C "$repo" log --oneline "origin/main..task/$id"
 git -C "$repo" worktree list --porcelain | grep -B2 "refs/heads/task/$id"
 ```
