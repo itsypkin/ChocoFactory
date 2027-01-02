@@ -80,13 +80,7 @@ choco task create --project my-project --workflow "$(pwd -P)/web/.chocofactory/w
 - `--repo` must be an absolute path for a worktree workflow such as `coding-task`: it is sent as written, and `./api` is refused. Without `--repo` the task would use `shop/`, which isn't a repository, so it is refused too.
 - `--repo` never changes where a workflow name is looked up. A name uses `shop/.chocofactory/workflows/<name>.yaml` if that file exists, else the built-in of that name; a file in `api/` or `web/` is used only when you pass its path.
 
-To have every agent of the plan follow the same rule, add this top-level key to `shop/.chocofactory/plans/config.yaml`:
-
-```yaml
-project_prompt_file: project.md
-```
-
-and write `project.md` in that folder, where the daemon can read it:
+To have every agent of the plan follow the same rule, add the optional top-level key `project_prompt_file: project.md` to `shop/.chocofactory/plans/config.yaml`, and write `project.md` in that folder, where the daemon can read it:
 
 ```markdown
 Name the repository in every step brief. When driving a Choco task for a step, pass its repository's absolute path with task `--repo`.
