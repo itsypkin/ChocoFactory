@@ -168,17 +168,27 @@ made. Put the task ID in place of `paste-the-task-id`:
 ```bash
 detail=$(choco --json task status paste-the-task-id)
 id=$(printf '%s' "$detail" | jq -r .id)
-repo=$(printf '%s' "$detail" | jq -r .worktree_repo)
-base=$(printf '%s' "$detail" | jq -r .base_commit)
-git -C "$repo" log --oneline "$base..task/$id"
+repo=$(printf '%s' "$detail" | jq -r '.worktree_repo // empty')
+base=$(printf '%s' "$detail" | jq -r '.base_commit // empty')
+```
+
+A task made by an older version of choco can have a worktree and no recorded
+`base_commit`. For such a task, set `base` yourself, to a local branch or commit
+that the task forked from (`base=main`, say). Then list the commits and find the
+worktree:
+
+```bash
+git -C "${repo:?no worktree is recorded for this task}" log --oneline "${base:?set base to the branch or commit the task forked from}..task/$id" &&
 git -C "$repo" worktree list --porcelain | grep -B2 "refs/heads/task/$id"
 ```
 
-The log lists what the branch has added since `base_commit`, so after a rebase
-it also lists the base branch's newer commits. The last command prints the task's worktree path on the `worktree <path>` line
-two lines above the `branch` line. `worktree_repo` is `null` until the task's
-worktree is made, and stays set after the worktree and the branch are removed:
-it says where to look, not that they are still there.
+The log lists the commits on the task's branch that `base` doesn't have. With
+the recorded `base_commit`, a rebased task also lists the base branch's newer
+commits. The last command prints the task's worktree path on the
+`worktree <path>` line two lines above the `branch` line, and runs only when the
+log succeeded. `worktree_repo` is `null` until the task's worktree is made, and
+stays set after the worktree and the branch are removed: it says where to look,
+not that they are still there.
 
 ## Stage times
 

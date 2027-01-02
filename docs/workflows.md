@@ -43,10 +43,11 @@ daemon.
 A task created with no `--repo` of its own defaults to the project's folder
 (as `config.cwd`), so registering a Git repository as the folder is also what
 makes `--repo` optional on every task under it. A worktree workflow (all the
-coding built-ins) needs a Git repository: with neither a folder nor `--repo`,
-or with a folder that isn't one and no `--repo`, it can't start. Under a folder
-that holds several repositories, each task of a worktree workflow takes
-`--repo`, while a task without a worktree, such as `chat`, needs none; see
+coding built-ins) needs a Git repository. A project with no folder, or with one
+that isn't in a Git repository (a plain folder holding several repositories,
+say), supplies none: pass `--repo <absolute-path>`, naming the repository the
+task works in. A worktree task that is given no repository can't start, while a
+task without a worktree, such as `chat`, needs none; see
 [several repositories under one folder](plans.md#several-repositories-under-one-folder).
 
 `choco project init-workflows <project>` seeds the project's folder, which

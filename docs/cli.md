@@ -1287,8 +1287,8 @@ keeps the config it started with.
   `config.cwd`). Defaults to the project's folder when the project has one. A
   worktree workflow (all the coding built-ins) forks from it, so it needs an
   absolute path to a Git repository there; the task then runs in its own linked
-  worktree of that repository, not in that directory. With neither a folder nor
-  `--repo`, or with a path that isn't in a Git repository, creating such a task
+  worktree of that repository, not in that directory. When the task gets no
+  directory, or one that isn't in a Git repository, creating such a task
   fails with an error and nothing is created. A non-worktree workflow such as
   `chat` needs no repository: it runs in that directory, or in the daemon's own
   working directory when there is none.

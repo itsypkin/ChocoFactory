@@ -178,12 +178,13 @@ command in step 3 and the pre-merge check in step 4.
   column on wide terminals.
 - **A project with no folder** (`-` in the `FOLDER` column of `choco project
   list`) finds workflow names only among the built-ins (a `--workflow` file
-  path still works), and every task of a worktree workflow, such as
-  `coding-task`, needs `--repo`.
-- **A project folder need not be a Git repository.** Under one that isn't,
-  such as a folder holding several repositories, each task of a worktree
-  workflow takes `--repo <absolute-path>`, naming the repository it works in;
-  without it the create is refused. A task without a worktree needs none.
+  path still works), and supplies no repository: for a task of a worktree
+  workflow, such as `coding-task`, pass `--repo <absolute-path>`.
+- **A project folder need not be a Git repository.** One that isn't in a Git
+  repository, such as a plain folder holding several, supplies none either:
+  pass `--repo <absolute-path>`, naming the repository the task works in. A
+  worktree task that is given no repository is refused; a task without a
+  worktree needs none.
 - **A project folder can override a built-in.** If the *project's* folder has
   `.chocofactory/workflows/<name>.yaml`, that file wins over the built-in of
   that name, whatever `--repo` says, and choco updates don't change it (`choco
