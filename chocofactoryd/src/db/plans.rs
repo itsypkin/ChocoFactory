@@ -16,7 +16,7 @@ use std::fmt;
 use chocofactory_core::duration::parse_duration;
 use chocofactory_core::plans::{
     CreatePlan, FOLLOWER_ID, PLANNER_ID, PlanContact, PlanDetail, PlanState, PlanStep, PlanSummary,
-    ReplacePending, ReportBlocked, ReportDone, StepReadiness, StepSpec, StepState,
+    ReplacePending, ReportBlocked, ReportDone, ReportProgress, StepReadiness, StepSpec, StepState,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::types::Json;
@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::plans::config::{ConfigError, SelectedRole};
 use crate::plans::dispatch::Stop;
-use crate::plans::{PlanError, validate_pending};
+use crate::plans::{PlanError, is_https_url, validate_pending};
 
 /// The `position` of each control; workers start at 0.
 const PLANNER_POSITION: i64 = -2;
@@ -46,6 +46,7 @@ impl ControlAssignment<'_> {
             brief: String::new(),
             needs: Vec::new(),
             delay: None,
+            ticket_url: None,
         }
     }
 }
@@ -62,6 +63,12 @@ pub enum StoreError {
     /// The step is a control, isn't started and unfinished, or has another
     /// session.
     ReportNotAccepted,
+    /// A report of a ready mark for a step that has no pull request.
+    ReadyWithoutPullRequest,
+    /// A reported link that is not an `https` URL; `option` is what gave it.
+    InvalidProgressUrl {
+        option: &'static str,
+    },
     /// A claim of a step that is not pending.
     NotPending,
     /// A claim of a pending step that can't start yet, and why.
@@ -92,6 +99,10 @@ impl fmt::Display for StoreError {
             StoreError::ReportNotAccepted => {
                 f.write_str("the step cannot accept a report for this session")
             }
+            StoreError::ReadyWithoutPullRequest => {
+                f.write_str("the step has no pull request: add --pr URL to mark it ready")
+            }
+            StoreError::InvalidProgressUrl { option } => write!(f, "{option} needs an https URL"),
             StoreError::NotPending => f.write_str("the step is not pending"),
             StoreError::NotReady(StepReadiness::Ready) => f.write_str("the step is not ready"),
             StoreError::NotReady(held) => held.fmt(f),
@@ -201,6 +212,9 @@ pub struct StepRow {
     brief: String,
     needs: Json<Vec<String>>,
     delay: Option<String>,
+    ticket_url: Option<String>,
+    pr_url: Option<String>,
+    ready: bool,
     state: Json<StepState>,
     result: Option<String>,
     reason: Option<String>,
@@ -227,6 +241,7 @@ impl StepRow {
             brief: self.brief.clone(),
             needs: self.needs.0.clone(),
             delay: self.delay.clone(),
+            ticket_url: self.ticket_url.clone(),
         }
     }
 
@@ -240,6 +255,8 @@ impl StepRow {
             reason: self.reason.clone(),
             launch_error: self.launch_error.clone(),
             finished_at: self.finished_at,
+            pr_url: self.pr_url.clone(),
+            ready: self.ready,
             readiness: None,
         }
     }
@@ -401,8 +418,9 @@ async fn load(conn: &mut SqliteConnection, plan_id: &str) -> Result<Option<Plan>
         return Ok(None);
     };
     let steps = sqlx::query_as::<_, StepRow>(
-        "SELECT id, position, role, cli, brief, needs, delay, json_quote(state) AS state, \
-         result, reason, finished_at, session_id, terminal, launch_error, first_opened_at, argv \
+        "SELECT id, position, role, cli, brief, needs, delay, ticket_url, pr_url, ready, \
+         json_quote(state) AS state, result, reason, finished_at, session_id, terminal, \
+         launch_error, first_opened_at, argv \
          FROM plan_steps WHERE plan_id = ? ORDER BY position, id",
     )
     .bind(plan_id)
@@ -428,8 +446,9 @@ async fn insert_pending(
     step: &StepSpec,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO plan_steps (plan_id, id, position, role, cli, brief, needs, delay, state) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
+        "INSERT INTO plan_steps \
+         (plan_id, id, position, role, cli, brief, needs, delay, ticket_url, state) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
     )
     .bind(plan_id)
     .bind(&step.id)
@@ -439,6 +458,7 @@ async fn insert_pending(
     .bind(&step.brief)
     .bind(Json(&step.needs))
     .bind(&step.delay)
+    .bind(&step.ticket_url)
     .execute(conn)
     .await?;
     Ok(())
@@ -599,17 +619,27 @@ pub async fn replace_pending(
     Ok(detail)
 }
 
-/// The write of a report: `$set`, on the worker that has this session and
-/// unfinished work, in a plan that isn't cancelled. No terminal or receipt is
-/// needed, and a pause doesn't stop it.
+/// Which row a report may change: the worker `?2` of plan `?1`, not a control
+/// (`?3`, `?4`), that has the session `?5` and unfinished work, in a plan that
+/// isn't cancelled. No terminal or receipt is needed, and a pause doesn't stop
+/// it.
+macro_rules! reportable {
+    () => {
+        "plan_id = ?1 AND id = ?2 AND id NOT IN (?3, ?4) \
+         AND session_id = ?5 AND state IN ('starting', 'running', 'blocked') \
+         AND EXISTS (SELECT 1 FROM plans WHERE plans.id = ?1 AND NOT plans.cancelled)"
+    };
+}
+
+/// The write of a report that finishes or blocks a step: `$set`, where the row
+/// is [`reportable`].
 macro_rules! report_update {
     ($set:literal) => {
         concat!(
             "UPDATE plan_steps SET ",
             $set,
-            ", launch_error = NULL WHERE plan_id = ?1 AND id = ?2 AND id NOT IN (?3, ?4) \
-             AND session_id = ?5 AND state IN ('starting', 'running', 'blocked') \
-             AND EXISTS (SELECT 1 FROM plans WHERE plans.id = ?1 AND NOT plans.cancelled)"
+            ", launch_error = NULL WHERE ",
+            reportable!()
         )
     };
 }
@@ -637,7 +667,7 @@ pub async fn report_blocked(
     step_id: &str,
     input: &ReportBlocked,
 ) -> Result<bool, StoreError> {
-    let update = report_update!("state = 'blocked', reason = ?6");
+    let update = report_update!("state = 'blocked', reason = ?6, ready = 0");
     let (session, text) = (&input.session, &input.reason);
     report(pool, plan_id, step_id, update, session, text, None).await
 }
@@ -689,24 +719,100 @@ async fn report(
     // For a finished step the first statement, as in `replace_pending`.
     let matched = update.execute(&mut *tx).await?.rows_affected();
     if matched == 0 {
-        let found: Option<(bool, bool)> = sqlx::query_as(
-            "SELECT p.cancelled, s.id IS NOT NULL FROM plans p \
-             LEFT JOIN plan_steps s ON s.plan_id = p.id AND s.id = ?2 WHERE p.id = ?1",
-        )
-        .bind(plan_id)
-        .bind(step_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        return Err(match found {
-            None => StoreError::MissingPlan,
-            Some((true, _)) => StoreError::CancelledPlan,
-            Some((false, false)) => StoreError::MissingStep,
-            Some((false, true)) => StoreError::ReportNotAccepted,
-        });
+        return Err(refused_report(&mut tx, plan_id, step_id).await?);
     }
     bump_revision(&mut tx, plan_id).await?;
     tx.commit().await?;
     Ok(!was_blocked)
+}
+
+/// Why a report's write matched no row, read on the writer's own connection: the
+/// plan is missing or cancelled, the step is missing, or else the step doesn't
+/// accept the report.
+async fn refused_report(
+    conn: &mut SqliteConnection,
+    plan_id: &str,
+    step_id: &str,
+) -> Result<StoreError, sqlx::Error> {
+    let found: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT p.cancelled, s.id IS NOT NULL FROM plans p \
+         LEFT JOIN plan_steps s ON s.plan_id = p.id AND s.id = ?2 WHERE p.id = ?1",
+    )
+    .bind(plan_id)
+    .bind(step_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(match found {
+        None => StoreError::MissingPlan,
+        Some((true, _)) => StoreError::CancelledPlan,
+        Some((false, false)) => StoreError::MissingStep,
+        Some((false, true)) => StoreError::ReportNotAccepted,
+    })
+}
+
+/// Records what the step's current session says of its ticket and pull request.
+/// It finishes and blocks nothing: the step's state, result, reason, finish
+/// time and launch error are left as they are.
+///
+/// A field left out keeps its stored value, with one exception: a ready mark
+/// that the report doesn't give is cleared by a pull request other than the
+/// stored one. Saying ready needs a pull request, reported or stored.
+pub async fn report_progress(
+    pool: &SqlitePool,
+    plan_id: &str,
+    step_id: &str,
+    input: &ReportProgress,
+) -> Result<(), StoreError> {
+    for (option, url) in [("--pr", &input.pr_url), ("--ticket", &input.ticket_url)] {
+        if url.as_deref().is_some_and(|url| !is_https_url(url)) {
+            return Err(StoreError::InvalidProgressUrl { option });
+        }
+    }
+    let mut tx = pool.begin().await?;
+    // The first statement, as in `replace_pending`. Every right-hand side reads
+    // the row as it was before this write.
+    let matched = sqlx::query(concat!(
+        "UPDATE plan_steps SET ticket_url = COALESCE(?8, ticket_url), \
+         pr_url = COALESCE(?6, pr_url), \
+         ready = COALESCE(?7, CASE WHEN ?6 IS NOT NULL AND ?6 IS NOT pr_url THEN 0 \
+         ELSE ready END) \
+         WHERE (?7 IS NOT TRUE OR COALESCE(?6, pr_url) IS NOT NULL) AND ",
+        reportable!()
+    ))
+    .bind(plan_id)
+    .bind(step_id)
+    .bind(PLANNER_ID)
+    .bind(FOLLOWER_ID)
+    .bind(&input.session)
+    .bind(&input.pr_url)
+    .bind(input.ready)
+    .bind(&input.ticket_url)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if matched == 0 {
+        // An eligible row was left out only for want of a pull request.
+        let eligible: bool = sqlx::query_scalar(concat!(
+            "SELECT EXISTS (SELECT 1 FROM plan_steps WHERE ",
+            reportable!(),
+            ")"
+        ))
+        .bind(plan_id)
+        .bind(step_id)
+        .bind(PLANNER_ID)
+        .bind(FOLLOWER_ID)
+        .bind(&input.session)
+        .fetch_one(&mut *tx)
+        .await?;
+        return Err(if eligible {
+            StoreError::ReadyWithoutPullRequest
+        } else {
+            refused_report(&mut tx, plan_id, step_id).await?
+        });
+    }
+    bump_revision(&mut tx, plan_id).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Counts a change to a plan's rows.
@@ -839,9 +945,10 @@ pub enum LaunchOutcome {
 }
 
 /// Records the outcome of the launch of `session`, on a row that still has that
-/// session and is `starting`. Where a report got there first, only a missing
-/// tab address is filled in, if the outcome has one. An outcome that matches no
-/// write changes nothing and is not an error.
+/// session and is `starting`; a blocked outcome clears the ready mark. Where
+/// the agent had already reported it done or blocked, only a missing tab address
+/// is filled in, if the outcome has one. An outcome that matches no write
+/// changes nothing and is not an error.
 /// A pause or cancellation does not stop the record of what happened.
 /// Returns whether the outcome changed the step to blocked. Filling an address
 /// is not a new block.
@@ -872,7 +979,8 @@ pub async fn record_launch(
     // The first statement, as in `replace_pending`.
     let mut changed = sqlx::query(
         "UPDATE plan_steps SET state = ?4, terminal = ?5, reason = ?6, launch_error = ?7, \
-         first_opened_at = COALESCE(first_opened_at, ?8) \
+         first_opened_at = COALESCE(first_opened_at, ?8), \
+         ready = CASE WHEN ?4 = 'blocked' THEN 0 ELSE ready END \
          WHERE plan_id = ?1 AND id = ?2 AND session_id = ?3 AND state = 'starting'",
     )
     .bind(plan_id)
@@ -1005,7 +1113,8 @@ pub async fn recoverable(
 /// The one write of a recovery: claims the step `seen` for one launch of
 /// `session` with `role`'s CLI and command. It becomes `starting` if its state,
 /// session and saved address are still those seen and its plan is neither
-/// cancelled nor finished. Another step's change doesn't count.
+/// cancelled nor finished. Another step's change doesn't count. A new session
+/// clears the ready mark; a reopened one keeps it.
 ///
 /// The look at `stop`, with the writer held, is where a recovery is admitted: a
 /// stop asked for by then refuses it, and one asked for later lets it go on for
@@ -1028,7 +1137,8 @@ pub async fn recovery_claim<'a>(
     }
     let matched = sqlx::query(concat!(
         "UPDATE plan_steps SET state = 'starting', session_id = ?8, cli = ?9, argv = ?10, \
-         terminal = NULL, reason = NULL, launch_error = NULL \
+         terminal = NULL, reason = NULL, launch_error = NULL, \
+         ready = CASE WHEN session_id IS ?8 THEN ready ELSE 0 END \
          WHERE plan_id = ?3 AND id = ?4 AND json_quote(state) = ?5 \
          AND session_id IS ?6 AND terminal IS ?7 \
          AND EXISTS (SELECT 1 FROM plans p WHERE p.id = ?3 AND NOT p.cancelled AND ",
@@ -1135,7 +1245,7 @@ pub async fn running_tabs(pool: &SqlitePool) -> Result<Vec<RunningTab>, sqlx::Er
 pub async fn block_lost(pool: &SqlitePool, tab: &Tab, reason: &str) -> Result<bool, StoreError> {
     let mut tx = pool.begin().await?;
     let matched = sqlx::query(
-        "UPDATE plan_steps SET state = 'blocked', reason = ?5 \
+        "UPDATE plan_steps SET state = 'blocked', reason = ?5, ready = 0 \
          WHERE plan_id = ?1 AND id = ?2 AND state = 'running' \
          AND session_id = ?3 AND terminal = ?4 \
          AND EXISTS (SELECT 1 FROM plans WHERE plans.id = ?1 AND NOT plans.cancelled)",
@@ -1307,6 +1417,7 @@ pub(crate) mod tests {
             brief: format!("Write the {id} part"),
             needs: needs.iter().map(|&need| need.into()).collect(),
             delay: None,
+            ticket_url: None,
         }
     }
 
@@ -1343,7 +1454,7 @@ pub(crate) mod tests {
         sqlx::raw_sql(sql).execute(pool).await.unwrap();
     }
 
-    /// Puts a row in `state` with every identity, receipt and progress column
+    /// Puts a row in `state` with every identity, receipt and outcome column
     /// filled, whether or not a real writer would leave that state so.
     async fn set_state(pool: &SqlitePool, plan_id: &str, step_id: &str, state: &str) {
         sqlx::query(
@@ -1368,8 +1479,8 @@ pub(crate) mod tests {
             "SELECT json_array(id, project_id, title, prompt, ticket, space_id, cwd, paused, \
              cancelled, revision, created_at) FROM plans WHERE id = ?",
             "SELECT json_array(id, position, role, cli, brief, needs, delay, state, result, \
-             reason, finished_at, session_id, argv, terminal, launch_error, first_opened_at) \
-             FROM plan_steps WHERE plan_id = ? ORDER BY position, id",
+             reason, finished_at, session_id, argv, terminal, launch_error, first_opened_at, \
+             ticket_url, pr_url, ready) FROM plan_steps WHERE plan_id = ? ORDER BY position, id",
         ] {
             let query = sqlx::query_scalar::<_, String>(sql).bind(plan_id);
             rows.extend(query.fetch_all(pool).await.unwrap());
@@ -1505,7 +1616,7 @@ pub(crate) mod tests {
                 format!(
                     r#"["{id}","{project}","Ship it","Build the whole thing","T-7","space-7f3a","/Users/me/projects/demo",0,0,0,"{created}"]"#
                 ),
-                r#"["@planner",-2,"planner-role","claude","","[]",null,"pending",null,null,null,null,null,null,null,null]"#
+                r#"["@planner",-2,"planner-role","claude","","[]",null,"pending",null,null,null,null,null,null,null,null,null,null,0]"#
                     .to_string(),
             ]
         );
@@ -1655,6 +1766,8 @@ pub(crate) mod tests {
                 reason: Some("reason-s-run".into()),
                 launch_error: Some("launch-s-run".into()),
                 finished_at: Some("2026-04-05T06:07:08Z".parse().unwrap()),
+                pr_url: None,
+                ready: false,
                 readiness: None,
             }
         );
@@ -2471,5 +2584,314 @@ pub(crate) mod tests {
         };
         let held = readiness(&spec, &index, false, false, None, last);
         assert_eq!(held, StepReadiness::UnusableDueTime);
+    }
+
+    const PR: &str = "https://github.com/o/r/pull/1";
+    const TICKET: &str = "https://linear.app/o/issue/T-1";
+
+    /// A row's stored pull request, ready mark and ticket.
+    type Links = (Option<String>, bool, Option<String>);
+
+    async fn links(pool: &SqlitePool, plan_id: &str, step_id: &str) -> Links {
+        sqlx::query_as(
+            "SELECT pr_url, ready, ticket_url FROM plan_steps WHERE plan_id = ? AND id = ?",
+        )
+        .bind(plan_id)
+        .bind(step_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Gives a row both links and the ready mark.
+    async fn seed_links(pool: &SqlitePool, plan_id: &str, step_id: &str) {
+        sqlx::query(
+            "UPDATE plan_steps SET pr_url = ?, ticket_url = ?, ready = 1 \
+             WHERE plan_id = ? AND id = ?",
+        )
+        .bind(PR)
+        .bind(TICKET)
+        .bind(plan_id)
+        .bind(step_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn progress_of(
+        session: &str,
+        pr: Option<&str>,
+        ready: Option<bool>,
+        ticket: Option<&str>,
+    ) -> ReportProgress {
+        ReportProgress {
+            session: session.into(),
+            pr_url: pr.map(String::from),
+            ready,
+            ticket_url: ticket.map(String::from),
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_is_recorded_and_moves_nothing() {
+        let pool = connect_in_memory().await.unwrap();
+        let id = planned(&pool, &[step("a", &[]), step("b", &["a"])]).await;
+        mark_opened(&pool, &id, FOLLOWER_ID).await;
+        seed_claim(&pool, &id, "a", "running", MINE).await;
+        let [one, two, three] = [1, 2, 3].map(|n| format!("https://github.com/o/r/pull/{n}"));
+        let [one, two, three] = [one.as_str(), two.as_str(), three.as_str()];
+        let (t1, t2) = (TICKET, "https://linear.app/o/issue/T-2");
+
+        // What each report sends, and what is stored after it.
+        let reports = [
+            (Some(one), Some(true), Some(t1), (one, true, t1)),
+            (None, None, Some(t2), (one, true, t2)),
+            (Some(one), None, None, (one, true, t2)),
+            (Some(two), None, None, (two, false, t2)),
+            (Some(three), Some(true), None, (three, true, t2)),
+            (None, Some(false), None, (three, false, t2)),
+        ];
+        for (n, (pr, ready, ticket, after)) in reports.into_iter().enumerate() {
+            let input = progress_of(MINE, pr, ready, ticket);
+            report_progress(&pool, &id, "a", &input).await.unwrap();
+            if n == 0 {
+                let plan = read(&pool, &id).await;
+                let a = &plan.steps[0];
+                assert_eq!(a.state, StepState::Running);
+                assert_eq!((a.result.as_deref(), a.finished_at), (None, None));
+                assert_eq!(plan.steps[1].state, StepState::Pending);
+                let needs = Some(StepReadiness::Needs {
+                    ids: vec!["a".into()],
+                });
+                assert_eq!(why(&plan, "b"), needs);
+                assert_eq!(plan.summary.revision, 2);
+            }
+            let (pr, ready, ticket) = after;
+            let after = (Some(pr.to_string()), ready, Some(ticket.to_string()));
+            assert_eq!(links(&pool, &id, "a").await, after, "report {n}");
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_is_refused_and_changes_nothing() {
+        let pool = connect_in_memory().await.unwrap();
+        let workers = [step("a", &[]), step("over", &[]), step("held", &[])];
+        let id = planned(&pool, &workers).await;
+        seed_claim(&pool, &id, "a", "running", MINE).await;
+        seed_claim(&pool, &id, "over", "running", SECOND).await;
+        done(&pool, &id, "over", SECOND, TEXT).await.unwrap();
+        seed_claim(&pool, &id, PLANNER_ID, "running", THIRD).await;
+        let gone = planned(&pool, &[step("a", &[])]).await;
+        seed_claim(&pool, &gone, "a", "running", MINE).await;
+        cancel(&pool, &gone).await.unwrap();
+
+        let http = "http://github.com/o/r/pull/1";
+        let needs_pr = "ReadyWithoutPullRequest: the step has no pull request: add --pr URL to \
+                        mark it ready";
+        let bad_pr = "InvalidProgressUrl { option: \"--pr\" }: --pr needs an https URL";
+        let bad_ticket = "InvalidProgressUrl { option: \"--ticket\" }: --ticket needs an https URL";
+        let cancelled = "CancelledPlan: the plan is cancelled";
+        for (name, plan, step, input, expected) in [
+            (
+                "another session",
+                &id,
+                "a",
+                progress_of(FOURTH, Some(PR), None, Some(TICKET)),
+                NOT_ACCEPTED,
+            ),
+            (
+                "a done step",
+                &id,
+                "over",
+                progress_of(SECOND, Some(PR), None, None),
+                NOT_ACCEPTED,
+            ),
+            (
+                "a control",
+                &id,
+                PLANNER_ID,
+                progress_of(THIRD, Some(PR), None, None),
+                NOT_ACCEPTED,
+            ),
+            (
+                "ready without a pull request",
+                &id,
+                "a",
+                progress_of(MINE, None, Some(true), None),
+                needs_pr,
+            ),
+            (
+                "an http pull request",
+                &id,
+                "a",
+                progress_of(MINE, Some(http), None, None),
+                bad_pr,
+            ),
+            (
+                "an http ticket",
+                &id,
+                "a",
+                progress_of(MINE, Some(PR), None, Some(http)),
+                bad_ticket,
+            ),
+            (
+                "a cancelled plan",
+                &gone,
+                "a",
+                progress_of(MINE, Some(PR), None, None),
+                cancelled,
+            ),
+        ] {
+            let before = stored(&pool, plan).await;
+            let result = report_progress(&pool, plan, step, &input).await;
+            let err = result.expect_err(name);
+            assert_eq!(said(err), expected, "{name}");
+            assert_eq!(stored(&pool, plan).await, before, "{name}");
+        }
+
+        // Accepted: a blocked worker of a paused plan, with no tab receipt,
+        // whose stored pull request lets it say ready.
+        seed_claim(&pool, &id, "held", "blocked", FOURTH).await;
+        seed_links(&pool, &id, "held").await;
+        exec(
+            &pool,
+            "UPDATE plan_steps SET ready = 0, reason = 'No access', launch_error = 'no tab' \
+             WHERE id = 'held'",
+        )
+        .await;
+        pause(&pool, &id).await.unwrap();
+        let kept = progress(&pool, &id, "held").await;
+        let input = progress_of(FOURTH, None, Some(true), None);
+        report_progress(&pool, &id, "held", &input).await.unwrap();
+        let after = (Some(PR.to_string()), true, Some(TICKET.to_string()));
+        assert_eq!(links(&pool, &id, "held").await, after);
+        assert_eq!(progress(&pool, &id, "held").await, kept);
+        assert_eq!(
+            (&kept[0], &kept[2]),
+            (&json!("blocked"), &json!("No access"))
+        );
+        assert_eq!(kept[7], json!("no tab"));
+    }
+
+    #[tokio::test]
+    async fn every_block_clears_ready() {
+        let pool = connect_in_memory().await.unwrap();
+        let workers = ["agent", "lost", "failed", "opened"].map(|id| step(id, &[]));
+        let id = planned(&pool, &workers).await;
+        for (step, state, session) in [
+            ("agent", "running", MINE),
+            ("lost", "running", SECOND),
+            ("failed", "starting", THIRD),
+            ("opened", "starting", FOURTH),
+        ] {
+            seed_claim(&pool, &id, step, state, session).await;
+            seed_links(&pool, &id, step).await;
+        }
+        exec(
+            &pool,
+            "UPDATE plan_steps SET terminal = 'tab-9' WHERE id = 'lost'",
+        )
+        .await;
+        let row = async |step: &str| {
+            let plan = read(&pool, &id).await;
+            let found = plan.steps.into_iter().find(|found| found.spec.id == step);
+            let found = found.unwrap();
+            let links = (found.pr_url, found.ready, found.spec.ticket_url);
+            (found.state, links)
+        };
+        let links = |ready| (Some(PR.to_string()), ready, Some(TICKET.to_string()));
+        let blocked = (StepState::Blocked, links(false));
+
+        let input = ReportBlocked {
+            session: MINE.into(),
+            reason: REASON.into(),
+        };
+        report_blocked(&pool, &id, "agent", &input).await.unwrap();
+        assert_eq!(row("agent").await, blocked, "the agent's block");
+
+        let tab = Tab {
+            plan_id: id.clone(),
+            step_id: "lost".into(),
+            session: SECOND.into(),
+            address: "tab-9".into(),
+        };
+        assert!(block_lost(&pool, &tab, "the tab is gone").await.unwrap());
+        assert_eq!(row("lost").await, blocked, "a lost tab");
+
+        let outcome = LaunchOutcome::Blocked {
+            address: None,
+            reason: "could not open a tab".into(),
+            launch_error: "no tab".into(),
+        };
+        let newly = record_launch(&pool, &id, "failed", THIRD, &outcome).await;
+        assert!(newly.unwrap());
+        assert_eq!(row("failed").await, blocked, "a failed launch");
+
+        let outcome = LaunchOutcome::Running {
+            address: "tab-4".into(),
+        };
+        record_launch(&pool, &id, "opened", FOURTH, &outcome)
+            .await
+            .unwrap();
+        assert_eq!(row("opened").await, (StepState::Running, links(true)));
+    }
+
+    #[tokio::test]
+    async fn recovery_claim_keeps_links_and_clears_ready_only_for_fresh_session() {
+        let pool = connect_in_memory().await.unwrap();
+        for (recovery, session, ready) in [
+            (Recovery::Reopen, MINE, true),
+            (Recovery::Retry, SECOND, false),
+        ] {
+            let id = planned(&pool, &[step("a", &[])]).await;
+            seed_claim(&pool, &id, "a", "blocked", MINE).await;
+            seed_links(&pool, &id, "a").await;
+            let seen = recoverable(&pool, &id, "a", recovery).await.unwrap();
+            let argv = ["claude".to_string()];
+            let role = SelectedRole {
+                cli: "claude",
+                argv: argv[..].into(),
+                role_prompt: String::new(),
+                project_prompt: None,
+            };
+            let stop = running();
+            let claim = recovery_claim(&pool, &id, &seen, session.into(), role, &stop);
+            claim.await.map(|_| ()).unwrap();
+            let after = (Some(PR.to_string()), ready, Some(TICKET.to_string()));
+            assert_eq!(links(&pool, &id, "a").await, after, "{recovery:?}");
+            let a = &read(&pool, &id).await.steps[0];
+            assert_eq!(a.state, StepState::Starting, "{recovery:?}");
+            assert_eq!(a.session.as_deref(), Some(session), "{recovery:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_and_revision_roll_back_together() {
+        let pool = connect_in_memory().await.unwrap();
+        let id = planned(&pool, &[step("a", &[])]).await;
+        seed_claim(&pool, &id, "a", "running", MINE).await;
+        let before = stored(&pool, &id).await;
+        let input = progress_of(MINE, Some(PR), Some(true), Some(TICKET));
+        for (trigger, diagnostic) in [
+            (
+                "CREATE TRIGGER refuse BEFORE UPDATE ON plan_steps WHEN OLD.id = 'a' \
+                 BEGIN SELECT RAISE(ABORT, 'progress step refused'); END",
+                "progress step refused",
+            ),
+            (
+                "CREATE TRIGGER refuse BEFORE UPDATE OF revision ON plans BEGIN SELECT CASE \
+                 WHEN EXISTS (SELECT 1 FROM plan_steps WHERE plan_id = NEW.id AND id = 'a' \
+                 AND pr_url = 'https://github.com/o/r/pull/1') \
+                 THEN RAISE(ABORT, 'revision refused after progress write') \
+                 ELSE RAISE(ABORT, 'revision refused before progress write') END; END",
+                "revision refused after progress write",
+            ),
+        ] {
+            exec(&pool, trigger).await;
+            let err = report_progress(&pool, &id, "a", &input).await.unwrap_err();
+            assert_eq!(database(&err).message(), diagnostic);
+            assert_eq!(stored(&pool, &id).await, before, "{diagnostic}");
+            exec(&pool, "DROP TRIGGER refuse").await;
+        }
     }
 }

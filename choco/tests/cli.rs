@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chocofactory_test_support::{LOAD_ALLOWANCE, wait_until};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -5252,7 +5252,10 @@ async fn plan_agents_commands_work_as_printed() {
     let asked = "--revision N --file PATH";
     assert!(line.contains(asked), "{line}");
     let line = line.replace(asked, &format!("--revision {revision} --file -"));
-    let steps = format!("{ONE_STEP}- id: b\n  role: writer\n  brief: Do b\n  needs: [a]\n");
+    let ticket = "https://linear.app/o/issue/T-1";
+    let steps = format!(
+        "{ONE_STEP}  ticket_url: {ticket}\n- id: b\n  role: writer\n  brief: Do b\n  needs: [a]\n"
+    );
     rig.shell(&line, &steps).await;
 
     let plan = rig
@@ -5266,6 +5269,42 @@ async fn plan_agents_commands_work_as_printed() {
     wrong.extend(["--result", "x"]);
     rig.refused(&wrong, "the step cannot accept a report for this session")
         .await;
+    assert_eq!(rig.status(&id).await, plan);
+
+    let pr = "https://github.com/o/r/pull/7?tab=files&view=split";
+    let line = rig.printed(&id, "a", "plan progress");
+    let line = line.replace("'URL'", &format!("'{pr}'"));
+    let said = rig.shell(&line, "").await;
+    let recorded = format!("plan {id}, step a: progress recorded\n");
+    assert_eq!(said.stdout, recorded);
+    let opened = rig.status(&id).await;
+    let a = &opened["steps"][0];
+    assert_eq!((&a["pr_url"], &a["ready"]), (&json!(pr), &json!(false)));
+    assert_eq!(a["state"], "running");
+    assert_eq!(opened["steps"][1]["state"], "pending");
+    let needs = json!({"kind": "needs", "ids": ["a"]});
+    assert_eq!(opened["steps"][1]["readiness"], needs);
+    let line = line.replace("--ready no", "--ready yes --json");
+    let ack: Value = serde_json::from_str(&rig.shell(&line, "").await.stdout).unwrap();
+    assert_eq!(
+        ack,
+        json!({"plan_id": id, "step_id": "a", "recorded": "progress"})
+    );
+    let plan = rig.status(&id).await;
+    let a = &plan["steps"][0];
+    assert_eq!(a["spec"]["ticket_url"], ticket);
+    assert_eq!((&a["pr_url"], &a["ready"]), (&json!(pr), &json!(true)));
+    assert_eq!(a["state"], "running");
+    assert_eq!(plan["steps"][1]["state"], "pending");
+    assert_eq!(plan["steps"][1]["readiness"], needs);
+    let session = a["session"].as_str().unwrap();
+    let out = rig
+        .choco(&["plan", "progress", &id, "a", "--session", session])
+        .await;
+    assert_eq!(out.code, Some(2), "{}", out.stderr);
+    let missing = "error: the following required arguments were not provided:\n  \
+                   <--pr <URL>|--ready <READY>|--ticket <URL>>\n";
+    assert!(out.stderr.starts_with(missing), "{}", out.stderr);
     assert_eq!(rig.status(&id).await, plan);
 
     let result = "- it \"worked\" in $HOME";

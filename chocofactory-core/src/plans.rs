@@ -26,6 +26,9 @@ pub struct StepSpec {
     /// The wait after the needed steps, such as `30s`, `5m` or `24h`, kept as
     /// written. `None`: no wait.
     pub delay: Option<String>,
+    /// The step's ticket link, as the plan gave it or as its agent last
+    /// reported it.
+    pub ticket_url: Option<String>,
 }
 
 /// Where one agent of a plan stands.
@@ -85,12 +88,25 @@ pub struct ReportBlocked {
     pub reason: String,
 }
 
+/// A session's report on its step's ticket and pull request, which finishes
+/// nothing. A field left out keeps the stored value, except that a `pr_url`
+/// other than the stored one clears the ready mark unless `ready` is given.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportProgress {
+    pub session: String,
+    pub pr_url: Option<String>,
+    /// Whether only the merge is left, as the agent says it.
+    pub ready: Option<bool>,
+    pub ticket_url: Option<String>,
+}
+
 /// What a report, a change of a plan's flags or a recovery recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanAction {
     Done,
     Blocked,
+    Progress,
     Paused,
     Resumed,
     Cancelled,
@@ -176,6 +192,11 @@ pub struct PlanStep {
     pub reason: Option<String>,
     pub launch_error: Option<String>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// The pull request the step's agent reported.
+    pub pr_url: Option<String>,
+    /// Whether the agent says only the merge is left. It is the agent's own
+    /// word; nothing checks it.
+    pub ready: bool,
     /// Whether a pending step can start, or why not. `None` for any other step.
     pub readiness: Option<StepReadiness>,
 }
@@ -348,16 +369,19 @@ mod tests {
             brief: "Build it".into(),
             needs: vec!["design".into()],
             delay: Some("5m".into()),
+            ticket_url: Some("https://t.example/1".into()),
         };
         let step_wire = json!({"id": "build", "role": "writer", "cli": "claude",
-            "brief": "Build it", "needs": ["design"], "delay": "5m"});
+            "brief": "Build it", "needs": ["design"], "delay": "5m",
+            "ticket_url": "https://t.example/1"});
         shape(&step, &step_wire, &["id", "role", "brief"]);
         let bare = StepSpec {
             cli: None,
             delay: None,
+            ticket_url: None,
             ..step.clone()
         };
-        optional(&step_wire, &bare, &["cli", "delay"]);
+        optional(&step_wire, &bare, &["cli", "delay", "ticket_url"]);
         let mut value = step_wire.clone();
         value.as_object_mut().unwrap().remove("needs");
         assert_eq!(decode::<StepSpec>(&value).unwrap().needs, [""; 0]);
@@ -488,6 +512,7 @@ mod tests {
                         brief: "First".into(),
                         needs: vec![],
                         delay: None,
+                        ticket_url: Some("https://t.example/1".into()),
                     },
                     state: StepState::Done,
                     session: Some("sess-1".into()),
@@ -496,6 +521,8 @@ mod tests {
                     reason: Some("reason-1".into()),
                     launch_error: Some("error-1".into()),
                     finished_at: Some("2026-02-03T04:05:06Z".parse().unwrap()),
+                    pr_url: Some("https://p.example/1".into()),
+                    ready: true,
                     readiness: None,
                 },
                 PlanStep {
@@ -506,6 +533,7 @@ mod tests {
                         brief: "Second".into(),
                         needs: vec!["one".into()],
                         delay: Some("24h".into()),
+                        ticket_url: None,
                     },
                     state: StepState::Pending,
                     session: None,
@@ -514,6 +542,8 @@ mod tests {
                     reason: None,
                     launch_error: None,
                     finished_at: None,
+                    pr_url: None,
+                    ready: false,
                     readiness: Some(StepReadiness::Delay {
                         due_at: "2026-02-04T04:05:06Z".parse().unwrap(),
                     }),
@@ -532,15 +562,16 @@ mod tests {
                 "reason": null, "launch_error": null},
             "steps": [
                 {"spec": {"id": "one", "role": "writer", "cli": null, "brief": "First",
-                        "needs": [], "delay": null},
+                        "needs": [], "delay": null, "ticket_url": "https://t.example/1"},
                     "state": "done", "session": "sess-1", "terminal": "term-1",
                     "result": "result-1", "reason": "reason-1", "launch_error": "error-1",
-                    "finished_at": "2026-02-03T04:05:06Z", "readiness": null},
+                    "finished_at": "2026-02-03T04:05:06Z", "pr_url": "https://p.example/1",
+                    "ready": true, "readiness": null},
                 {"spec": {"id": "two", "role": "reviewer", "cli": "omp", "brief": "Second",
-                        "needs": ["one"], "delay": "24h"},
+                        "needs": ["one"], "delay": "24h", "ticket_url": null},
                     "state": "pending", "session": null, "terminal": null,
                     "result": null, "reason": null, "launch_error": null,
-                    "finished_at": null,
+                    "finished_at": null, "pr_url": null, "ready": false,
                     "readiness": {"kind": "delay", "due_at": "2026-02-04T04:05:06Z"}}
             ]
         });

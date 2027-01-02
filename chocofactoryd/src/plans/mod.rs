@@ -109,6 +109,9 @@ pub enum PlanError {
         role: String,
         cli: String,
     },
+    InvalidTicketUrl {
+        step: String,
+    },
     DelayWithoutNeeds {
         step: String,
     },
@@ -156,6 +159,9 @@ impl fmt::Display for PlanError {
                     "step {step:?}: role {role:?} has no command for cli {cli:?}"
                 )
             }
+            PlanError::InvalidTicketUrl { step } => {
+                write!(f, "step {step:?}: ticket_url needs an https URL")
+            }
             PlanError::DelayWithoutNeeds { step } => {
                 write!(f, "step {step:?} has a delay but waits for no step")
             }
@@ -183,6 +189,15 @@ impl fmt::Display for PlanError {
 }
 
 impl std::error::Error for PlanError {}
+
+/// Whether `url` can be stored as a ticket or pull request link: `https://`,
+/// something after it, and no whitespace or control character. Nothing else of
+/// it is read.
+pub fn is_https_url(url: &str) -> bool {
+    url.strip_prefix("https://").is_some_and(|rest| {
+        !rest.is_empty() && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
+}
 
 /// Checks the complete pending list against the steps that already started.
 /// `role_clis` returns the CLIs a role has a command for, or `None` for an unknown role.
@@ -232,6 +247,11 @@ pub fn validate_pending(
                 role: step.role.clone(),
                 cli: cli.clone(),
             });
+        }
+        if let Some(url) = &step.ticket_url
+            && !is_https_url(url)
+        {
+            return Err(PlanError::InvalidTicketUrl { step: id() });
         }
         if let Some(delay) = &step.delay {
             if step.needs.is_empty() {
@@ -335,6 +355,7 @@ mod tests {
             brief: "Do the work".into(),
             needs: needs.iter().map(|&need| need.into()).collect(),
             delay: None,
+            ticket_url: None,
         }
     }
 
@@ -392,6 +413,11 @@ mod tests {
         assert_eq!(steps[1].delay.as_deref(), Some("90m"));
         assert_eq!(steps[3].delay.as_deref(), Some("24h"));
         assert_eq!(steps[2].cli.as_deref(), Some("omp"));
+
+        let ticket = "https://linear.app/o/issue/T-1";
+        let list = format!("- {{id: a, role: writer, brief: x, ticket_url: '{ticket}'}}\n");
+        let steps = accepted(&[], &list);
+        assert_eq!(steps[0].ticket_url.as_deref(), Some(ticket));
 
         // Started steps are only checked as part of the graph.
         let retained = yaml(
@@ -579,6 +605,14 @@ mod tests {
                 delay: delay.into(),
             };
             rows.push((vec![], with(delayed(delay)), error));
+        }
+        for url in ["http://t.example/1", "https://t.example/T 1"] {
+            let bad = StepSpec {
+                ticket_url: Some(url.into()),
+                ..a()
+            };
+            let error = PlanError::InvalidTicketUrl { step: "a".into() };
+            rows.push((vec![], with(bad), error));
         }
         for (retained, pending, error) in rows {
             let got = validate_pending(&retained, &pending, role_clis);

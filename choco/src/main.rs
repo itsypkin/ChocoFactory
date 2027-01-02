@@ -22,7 +22,7 @@ use chocofactory_core::models::{
 use chocofactory_core::plan_launchers::EffectiveCommands;
 use chocofactory_core::plans::{
     CreatePlan, PlanAck, PlanDetail, PlanRoles, PlanSummary, ReplacePending, ReportBlocked,
-    ReportDone, StepSpec,
+    ReportDone, ReportProgress, StepSpec,
 };
 use clap::Parser;
 use cli::{Cli, Command, PlanCmd, ProjectCmd, RoleOverrideArgs, TaskCmd};
@@ -606,6 +606,22 @@ async fn run_plan(client: &Client, command: PlanCmd) -> Result<Output, ClientErr
         } => {
             let input = ReportBlocked { session, reason };
             Output::PlanAck(client.report_blocked(&id, &step, &input).await?)
+        }
+        PlanCmd::Progress {
+            id,
+            step,
+            session,
+            pr,
+            ready,
+            ticket,
+        } => {
+            let input = ReportProgress {
+                session,
+                pr_url: pr,
+                ready: ready.map(|ready| ready == cli::YesNo::Yes),
+                ticket_url: ticket,
+            };
+            Output::PlanAck(client.report_progress(&id, &step, &input).await?)
         }
         PlanCmd::Pause { id } => Output::PlanAck(client.pause_plan(&id).await?),
         PlanCmd::Resume { id } => Output::PlanAck(client.resume_plan(&id).await?),

@@ -581,6 +581,7 @@ roles:
                 brief: format!("Write the {id} part"),
                 needs: needs.iter().map(|&need| need.into()).collect(),
                 delay: None,
+                ticket_url: None,
             });
             let input = ReplacePending {
                 revision: 0,
@@ -1720,6 +1721,13 @@ roles:
             .await
             .unwrap();
         }
+        // `w` has a ticket of its own and `w2` has none, in a plan with one.
+        world
+            .sql(&format!(
+                "UPDATE plan_steps SET ticket_url = 'https://tracker.test/T-7' \
+                 WHERE plan_id = '{plan}' AND id = 'w'"
+            ))
+            .await;
         // A `choco` that records what the shell gave it.
         let bin = world.fixture.dir.join("it's a bin dir");
         std::fs::create_dir(&bin).unwrap();
@@ -1755,7 +1763,6 @@ roles:
                 prompt.contains("--base-url http://127.0.0.1:50123 "),
                 "bound URL: {prompt}"
             );
-            assert!(prompt.contains("Ticket: https://tracker.test/T-42\n"));
             for tool in ["`hc --skill`", "`herdr-app --skill`"] {
                 assert!(prompt.contains(tool), "{tool}");
             }
@@ -1813,7 +1820,11 @@ roles:
             assert!(prompt.contains(&format!("\nYou are the {role} role.\n")));
         }
         for control in [planner, follower] {
-            assert!(control.contains("Plan title: Ship the thing\n"));
+            assert!(control.contains(
+                "Plan title: Ship the thing\nTicket: https://tracker.test/T-42\nThe request:\n"
+            ));
+            assert!(!control.contains("Step ticket:"), "{control}");
+            assert!(!control.contains("Plan ticket:"), "{control}");
             assert!(control.contains("BEGIN REQUEST\nBuild the whole thing\nEND REQUEST\n"));
             assert!(control.contains("The configured roles are: \"lead\", \"watch\", \"writer\"."));
             assert!(!control.contains("BEGIN RESULT"), "{control}");
@@ -1840,6 +1851,19 @@ roles:
         assert!(follower.contains("`reopen` resumes the saved conversation if that is possible"));
         assert!(follower.contains("ask the owner before you repeat its work"));
 
+        assert!(
+            worker.contains(
+                "## Your assignment\n\nStep ticket: https://tracker.test/T-7\n\
+                 Plan ticket: https://tracker.test/T-42\nYour brief:\n"
+            ),
+            "both tickets: {worker}"
+        );
+        assert!(
+            second_worker.contains(
+                "## Your assignment\n\nPlan ticket: https://tracker.test/T-42\nYour brief:\n"
+            ),
+            "the plan's ticket alone: {second_worker}"
+        );
         assert!(worker.contains("BEGIN BRIEF\nWrite the w part\nEND BRIEF\n"));
         assert!(!worker.contains("INDIRECT-ONLY"), "no indirect result");
         let handoffs = format!(
@@ -1915,6 +1939,18 @@ roles:
                 status,
                 &[
                     "plan",
+                    "progress",
+                    id,
+                    "w",
+                    "--session",
+                    session,
+                    "--pr",
+                    "URL",
+                    "--ready",
+                    "no"
+                ],
+                &[
+                    "plan",
                     "done",
                     id,
                     "w",
@@ -1937,6 +1973,35 @@ roles:
             "recorded shell argv"
         );
         assert!(!bin.join("pwned").exists());
+
+        // A step's ticket in a plan without one.
+        let bare = world.plan(&project).await;
+        world.workers(&bare, &[("s", &[], None)]).await;
+        world
+            .sql(&format!(
+                "UPDATE plans SET ticket = NULL WHERE id = '{bare}'"
+            ))
+            .await;
+        world
+            .sql(&format!(
+                "UPDATE plan_steps SET ticket_url = 'https://tracker.test/T-8' \
+                 WHERE plan_id = '{bare}' AND id = 's'"
+            ))
+            .await;
+        world.tick().await;
+        let header = format!("Choco plan {bare}, step s\n");
+        let runs = world.runs();
+        let alone = runs
+            .iter()
+            .map(|(_, argv)| &argv[5])
+            .find(|prompt| prompt.starts_with(&header))
+            .expect("the step was started");
+        assert!(
+            alone.contains(
+                "## Your assignment\n\nStep ticket: https://tracker.test/T-8\nYour brief:\n"
+            ),
+            "the step's ticket alone: {alone}"
+        );
     }
 
     #[tokio::test]

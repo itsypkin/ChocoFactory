@@ -68,6 +68,7 @@ pub fn router(state: AppState) -> Router {
         .route("/plans/{id}/pending", put(plans::replace_pending))
         .route("/plans/{id}/steps/{step}/done", post(plans::done))
         .route("/plans/{id}/steps/{step}/block", post(plans::block))
+        .route("/plans/{id}/steps/{step}/progress", post(plans::progress))
         .route("/plans/{id}/pause", post(plans::pause))
         .route("/plans/{id}/resume", post(plans::resume))
         .route("/plans/{id}/cancel", post(plans::cancel))

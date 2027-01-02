@@ -307,6 +307,7 @@ mod tests {
                 brief: "Write it".into(),
                 needs: Vec::new(),
                 delay: None,
+                ticket_url: None,
             });
             let input = ReplacePending {
                 revision: 0,

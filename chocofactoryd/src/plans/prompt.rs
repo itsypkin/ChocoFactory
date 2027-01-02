@@ -119,6 +119,17 @@ fn ticket(plan: &PlanDetail) -> String {
     }
 }
 
+/// The ticket links a worker is shown: its step's own, then the plan's.
+fn worker_tickets(plan: &PlanDetail, worker: &PlanStep) -> String {
+    let tickets = [
+        ("Step ticket", &worker.spec.ticket_url),
+        ("Plan ticket", &plan.ticket),
+    ];
+    let line =
+        |(label, url): (&str, &Option<String>)| url.as_ref().map(|url| format!("{label}: {url}\n"));
+    tickets.into_iter().filter_map(line).collect()
+}
+
 /// The assignment of the planner, or of the follower: any other row that is
 /// not a worker.
 fn control_assignment<'r>(
@@ -172,7 +183,8 @@ fn control_assignment<'r>(
          steps that have not started, and N is the revision you read:\n\n{apply}\n\
          PATH may be `-` to read the list from standard input. The file is a YAML list at the \
          top level. Each item has `id`, `role`, optionally `cli`, `brief`, and optionally \
-         `needs` and `delay`. The configured roles are: {names}. For example:\n\n\
+         `needs`, `delay` and `ticket_url` (the step's `https` ticket link). The configured \
+         roles are: {names}. For example:\n\n\
          ```yaml\n- id: fix\n  role: {example}\n  brief: |\n    fix #425\n```\n\n\
          Keep `brief: |` with the text indented under it: in plain YAML a ` #` starts a \
          comment and the rest of the line is lost.\n\n\
@@ -196,8 +208,8 @@ fn worker_assignment(
     claim: &Claim<'_>,
 ) -> String {
     let mut text = format!(
-        "\n## Your assignment\n\n{ticket}Your brief:\n\nBEGIN BRIEF\n{brief}\nEND BRIEF\n",
-        ticket = ticket(plan),
+        "\n## Your assignment\n\n{tickets}Your brief:\n\nBEGIN BRIEF\n{brief}\nEND BRIEF\n",
+        tickets = worker_tickets(plan, worker),
         brief = worker.spec.brief,
     );
     if !worker.spec.needs.is_empty() {
@@ -225,6 +237,15 @@ fn worker_assignment(
             quote(claim.session()),
         ))
     };
+    let _ = write!(
+        text,
+        "\nWhile you work, report your pull request as soon as it is open:\n\n{progress}\n\
+         Run it again with `--ready yes` once only the merge is left, with `--ready no` if that \
+         stops being\ntrue, and after a block, which clears the mark. Keep each URL in quotes. \
+         `--ticket 'URL'` records the step's ticket, also on its\nown. This does not finish the \
+         step.\n",
+        progress = report("progress", "--pr 'URL' --ready no"),
+    );
     let _ = write!(
         text,
         "\nWhen your work is finished:\n\n{done}\n\

@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use chocofactory_core::plan_launchers::StartCommands;
 use chocofactory_core::plans::{
     CreatePlan, PlanAck, PlanAction, PlanDetail, PlanRoles, PlanSummary, RecoverStep,
-    ReplacePending, ReportBlocked, ReportDone,
+    ReplacePending, ReportBlocked, ReportDone, ReportProgress,
 };
 use chrono::Utc;
 use serde::Deserialize;
@@ -169,6 +169,17 @@ pub async fn block(
         notify_attention(&state.pool, &id, &step, &body.reason).await;
     }
     Ok(ack(id, Some(step), PlanAction::Blocked))
+}
+
+/// Stores what a step's agent says of its ticket and pull request. It runs no
+/// attention command and starts nothing.
+pub async fn progress(
+    State(state): State<AppState>,
+    Path((id, step)): Path<(String, String)>,
+    Json(body): Json<ReportProgress>,
+) -> Result<Json<PlanAck>, ApiError> {
+    plans::report_progress(&state.pool, &id, &step, &body).await?;
+    Ok(ack(id, Some(step), PlanAction::Progress))
 }
 
 pub async fn pause(

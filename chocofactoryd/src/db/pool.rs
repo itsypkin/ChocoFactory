@@ -675,4 +675,78 @@ INSERT INTO workflow_state (task_id, current_stage, loop_counters, payload, upda
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
+
+    /// Plans stored before steps had progress columns load with nothing set.
+    #[tokio::test]
+    async fn plans_saved_before_progress_load_with_nothing_set() {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")
+            .unwrap()
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        // The earlier migrations, recorded as `MIGRATOR.run` records them.
+        sqlx::raw_sql(
+            "CREATE TABLE _sqlx_migrations (
+                version BIGINT PRIMARY KEY,
+                description TEXT NOT NULL,
+                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                success BOOLEAN NOT NULL,
+                checksum BLOB NOT NULL,
+                execution_time BIGINT NOT NULL
+            );",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let progress = MIGRATOR
+            .iter()
+            .find(|m| &*m.description == "plan step progress")
+            .expect("the plan step progress migration")
+            .version;
+        for migration in MIGRATOR.iter().filter(|m| m.version < progress) {
+            sqlx::raw_sql(migration.sql.clone())
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+                 VALUES (?1, ?2, TRUE, ?3, -1)",
+            )
+            .bind(migration.version)
+            .bind(&*migration.description)
+            .bind(&*migration.checksum)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::raw_sql(
+            r#"
+INSERT INTO projects (id, name, created_at) VALUES ('p1', 'demo', '2026-01-01T00:00:00+00:00');
+INSERT INTO plans (id, project_id, title, prompt, space_id, cwd, created_at)
+    VALUES ('plan-1', 'p1', 'Ship it', 'Build', 's1', '/Users/me/demo', '2026-01-01T00:00:00+00:00');
+INSERT INTO plan_steps (plan_id, id, position, role, cli, brief, needs, state) VALUES
+    ('plan-1', '@planner', -2, 'lead', 'claude', '', '[]', 'pending'),
+    ('plan-1', 'build', 0, 'writer', NULL, 'Build it', '[]', 'pending');
+"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        MIGRATOR.run(&pool).await.unwrap();
+
+        let plan = crate::db::plans::detail(&pool, "plan-1").await.unwrap();
+        let steps = plan.expect("the old plan").steps;
+        let [step] = &steps[..] else {
+            panic!("{steps:?}");
+        };
+        assert_eq!(step.spec.id, "build");
+        assert_eq!(
+            (&step.spec.ticket_url, &step.pr_url, step.ready),
+            (&None, &None, false)
+        );
+    }
 }

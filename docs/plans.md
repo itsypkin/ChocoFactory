@@ -64,6 +64,7 @@ Claude Code is set the same way with `--claude`. Where a role command's program 
 - id: build
   role: driver
   needs: [research]
+  ticket_url: https://github.com/my-org/my-project/issues/12
   brief: |
     Add rate limiting as the research says, and open a pull request.
 - id: check
@@ -74,7 +75,7 @@ Claude Code is set the same way with `--claude`. Where a role command's program 
     Is the change merged and working? Write what you find.
 ```
 
-`needs` names the steps a step waits for; leave it out if it waits for nothing (left blank means that too). `delay` counts from when the needed steps finish.
+`needs` names the steps a step waits for; leave it out if it waits for nothing (left blank means that too). `delay` counts from when the needed steps finish. `ticket_url` is optional: the step's ticket, as an `https` link.
 
 ## While it runs
 
@@ -85,6 +86,8 @@ choco plan list --project my-project
 plan=paste-the-plan-id
 choco plan status $plan
 ```
+
+`plan status` shows each step's ticket, pull request and ready mark, as far as there are any. The agent reports the pull request and ready mark while it works, and can replace the ticket. Ready is what the agent said: nothing checks the pull request.
 
 With `choco plan pause $plan`, no more steps start by themselves; `choco plan resume $plan` ends the pause. `choco plan cancel $plan` ends the whole plan for good.
 

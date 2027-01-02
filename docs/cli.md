@@ -573,6 +573,7 @@ choco plan status ID
 choco plan apply ID --revision N --file PATH
 choco plan done ID STEP --session UUID --result TEXT
 choco plan block ID STEP --session UUID --reason TEXT
+choco plan progress ID STEP --session UUID [--pr URL] [--ready yes|no] [--ticket URL]
 choco plan pause ID
 choco plan resume ID
 choco plan cancel ID
@@ -584,11 +585,26 @@ choco plan retry ID TARGET
 steps, a YAML list in `--file` (`-` reads standard input), and the revision
 from `status`. Empty input is refused and `[]` removes every pending step, and
 is refused if no started step would remain. The agents of a plan report with
-`done` and `block`. The reply to a report that newly blocks a step waits for
-one attempt to run the `on_attention` command, if one is configured, and an
-attempt that fails or is cut short is not repeated. `pause` stops further
+`progress`, `done` and `block`. The reply to a report that newly blocks a step
+waits for one attempt to run the `on_attention` command, if one is configured,
+and an attempt that fails or is cut short is not repeated. `pause` stops further
 automatic launches (`reopen` and `retry` still work), and `cancel` leaves
 terminal tabs and tasks as they are.
+
+`progress` records a step's ticket link, its pull request and whether only the
+merge is left, and finishes nothing: only `done` does, and only then do the
+steps that need it start. It takes at least one of `--pr`, `--ready` and
+`--ticket`. A value you leave out is kept, except the ready mark: a different
+pull request clears it unless the same report sets it. Only the worker's current
+session can report, while the step is `starting`, `running` or `blocked`, in a
+plan that is not cancelled; a pause does not stop it. Both links are `https`
+URLs. Ready is the agent's own word, which nothing checks, and needs a pull
+request.
+
+Every move to blocked, including a lost tab or a failed reopen, clears the ready
+mark; the pull request and ticket are kept, and the agent can report
+`--ready yes` again. A fresh agent from `retry` starts without the mark, and
+`reopen` keeps it unless it ends in a block.
 
 ### Plan roles and start commands
 
@@ -685,9 +701,9 @@ minute, blocks a step only once it has confirmed the loss: its tab is finished
 or removed, or showed only a shell on two checks. A tab it can't read is left
 running, and a planner is not checked once there is a follower. A failed launch
 that is recorded as a block leaves the step `blocked` with the reason. If the
-agent had already reported on the step, the report stands, and the command says
-that the step changed. If the daemon can't record what came of a launch, the
-command fails with that error and the step may stay `starting`, which refuses
+agent had already reported it done or blocked, the report stands, and the
+command says that the step changed. If the daemon can't record what came of a
+launch, the command fails with that error and the step may stay `starting`, which refuses
 both commands until a restarted daemon settles it.
 
 ## Stuck tasks
