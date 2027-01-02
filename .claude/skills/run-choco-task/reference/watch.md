@@ -159,30 +159,16 @@ printed was valid.
 `git fetch` of the task branch shows only what has been pushed. The branch
 `task/<task-id>` is a local branch of the repository the task works in, and the
 task's worktree is a linked worktree of the same repository, so the branch's
-commits show before they are pushed. Take that repository, the full task ID
-and the commit the task forked from (`base_commit`) from the task's status.
-Don't take the repository from the project's `FOLDER`, which may hold several
-repositories, or from `config.cwd`, which can be changed after the worktree is
-made. Put the task ID in place of `paste-the-task-id`:
+commits show before they are pushed. `<task-repo>` is `worktree_repo` in
+`choco --json task status <task-id>`; `<task-id>` is the full ID.
 
 ```bash
-(
-  detail=$(choco --json task status paste-the-task-id) &&
-  id=$(printf '%s' "$detail" | jq -r .id) &&
-  repo=$(printf '%s' "$detail" | jq -r '.worktree_repo // empty') &&
-  base=$(printf '%s' "$detail" | jq -r .base_commit) &&
-  git -C "${repo:?no worktree is recorded for this task}" log --oneline "$base..task/$id" &&
-  git -C "$repo" worktree list --porcelain | grep -B2 "refs/heads/task/$id"
-)
+git -C <task-repo> log --oneline origin/main..task/<task-id>
+git -C <task-repo> worktree list --porcelain | grep -B2 'refs/heads/task/<task-id>'
 ```
 
-The log lists the commits on the task's branch that the recorded `base_commit`
-doesn't have, so a rebased task also lists the base branch's newer commits. The
-last command prints the task's worktree path on the `worktree <path>` line two
-lines above the `branch` line. If the status can't be read, the block stops at
-`choco`'s error: run it again once the daemon answers. `worktree_repo` is `null`
-until the task's worktree is made, and stays set after the worktree and the
-branch are removed: it says where to look, not that they are still there.
+The second prints the task's worktree path on the `worktree <path>` line two
+lines above the `branch` line.
 
 ## Stage times
 
