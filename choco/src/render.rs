@@ -92,7 +92,7 @@ pub fn project(p: &Project) -> String {
     fields(&[
         ("Name", single_line(&p.name)),
         ("ID", p.id.clone()),
-        ("Repo", p.repo_path.as_deref().unwrap_or("-").to_string()),
+        ("Folder", p.repo_path.as_deref().unwrap_or("-").to_string()),
         ("Max agents", max_agents_cell(p)),
         ("Created", timestamp(&p.created_at)),
     ])
@@ -120,7 +120,7 @@ pub fn projects(list: &[Project]) -> String {
             ]
         })
         .collect();
-    table(&["NAME", "ID", "REPO", "MAX AGENTS", "CREATED"], &rows)
+    table(&["NAME", "ID", "FOLDER", "MAX AGENTS", "CREATED"], &rows)
 }
 
 /// `choco project init-workflows`'s result (issue #88).
@@ -133,8 +133,8 @@ pub fn init_workflows(result: &crate::client::InitWorkflowsResult) -> String {
         out.push_str(&format!("  existing  {path}\n"));
     }
     out.push_str(
-        "\nCommit this directory so the team shares it: \
-         git add .chocofactory/ && git commit",
+        "\nIf the project folder is a Git repository, commit this directory \
+         so the team shares it: git add .chocofactory/ && git commit",
     );
     out
 }
@@ -4141,8 +4141,9 @@ mod queue_tests {
         let out = projects(&[project("acme", Some(2)), project("shared", None)]);
         let lines: Vec<&str> = out.lines().collect();
         assert!(lines[0].contains("MAX AGENTS"), "{out}");
+        assert!(lines[0].contains("FOLDER"), "{out}");
         assert!(lines[1].split_whitespace().any(|c| c == "2"), "{out}");
-        // `-` for a project that shares the server's cap (REPO is `-` too).
+        // `-` for a project that shares the server's cap (FOLDER is `-` too).
         assert_eq!(
             lines[2].split_whitespace().filter(|c| *c == "-").count(),
             2,

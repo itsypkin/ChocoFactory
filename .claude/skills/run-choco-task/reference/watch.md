@@ -157,17 +157,25 @@ printed was valid.
 ## Watching commits in a revise lap
 
 `git fetch` of the task branch shows only what has been pushed. The branch
-`task/<task-id>` is a local branch of the project's repo (`REPO` in
-`choco project list`), and the task's worktree is a linked worktree of the same repo, so the
-branch's commits show before they are pushed:
+`task/<task-id>` is a local branch of the repository the task works in, and the
+task's worktree is a linked worktree of the same repository, so the branch's
+commits show before they are pushed. Take that repository, and the full task
+ID, from the task's status. Don't take it from the project's `FOLDER`, which
+may hold several repositories, or from `config.cwd`, which can be changed
+after the worktree is made. Put the task ID in place of `paste-the-task-id`:
 
 ```bash
-git -C <project-repo> log --oneline origin/main..task/<task-id>
-git -C <project-repo> worktree list --porcelain | grep -B2 'refs/heads/task/<task-id>'
+status=$(choco --json task status paste-the-task-id)
+id=$(printf '%s' "$status" | jq -r .id)
+repo=$(printf '%s' "$status" | jq -r .worktree_repo)
+git -C "$repo" log --oneline "origin/main..task/$id"
+git -C "$repo" worktree list --porcelain | grep -B2 "refs/heads/task/$id"
 ```
 
-The second prints the task's worktree path on the `worktree <path>` line two
-lines above the `branch` line.
+The last command prints the task's worktree path on the `worktree <path>` line
+two lines above the `branch` line. `worktree_repo` is `null` until the task's
+worktree is made, and stays set after the worktree and the branch are removed:
+it says where to look, not that they are still there.
 
 ## Stage times
 

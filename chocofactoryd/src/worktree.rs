@@ -576,10 +576,13 @@ async fn remove_locked(repo: &Path, path: &Path) -> Result<(), WorktreeError> {
 }
 
 async fn ensure_git_repo(repo: &Path) -> Result<(), WorktreeError> {
-    match run_git(repo, &["rev-parse", "--git-dir"]).await {
-        Ok(()) => Ok(()),
-        // `rev-parse --git-dir` ran and reported `repo` isn't inside a
-        // git working tree — that's the actual "not a git repo" case.
+    // `LC_ALL=C`: task creation matches git's own wording to tell a plain
+    // folder from other failures, so it must not be translated.
+    match run_git_locale(repo, &["rev-parse", "--git-dir"], Some("C")).await {
+        Ok(_) => Ok(()),
+        // `rev-parse --git-dir` ran and failed. Usually `repo` isn't inside
+        // a git repository, but a broken gitlink or a missing directory
+        // lands here too; git's own message in `source` says which.
         Err(err @ WorktreeError::GitFailed { .. }) => Err(WorktreeError::NotAGitRepo {
             path: repo.to_path_buf(),
             source: Box::new(err),
@@ -1061,7 +1064,20 @@ async fn run_git(repo: &Path, args: &[&str]) -> Result<(), WorktreeError> {
 }
 
 async fn run_git_stdout(repo: &Path, args: &[&str]) -> Result<String, WorktreeError> {
-    let output = Command::new("git")
+    run_git_locale(repo, args, None).await
+}
+
+/// [`run_git_stdout`] with `LC_ALL` set for the child when `locale` is given.
+async fn run_git_locale(
+    repo: &Path,
+    args: &[&str],
+    locale: Option<&str>,
+) -> Result<String, WorktreeError> {
+    let mut command = Command::new("git");
+    if let Some(locale) = locale {
+        command.env("LC_ALL", locale);
+    }
+    let output = command
         .arg("-C")
         .arg(repo)
         .args(args)

@@ -1,9 +1,12 @@
 # Ejecting: compare and sync
 
-Run the commands from the repo root. `<eject-commit>` is the first commit,
-the one that holds the seeded files untouched. The merge base for a sync is
-always the untouched built-in of the version you last synced to (the
-eject commit for the first sync), never a commit that holds your edits.
+Run the commands from the project's folder. `<eject-commit>` is the first
+commit, the one that holds the seeded files untouched. The `git diff` and
+`git show` commands here need the folder to be a Git repository; if it isn't
+one, use the untouched copy of the seeded files that you kept wherever a
+command reads the eject commit. The merge base for a sync is always the
+untouched built-in of the version you last synced to (the eject commit for the
+first sync), never a commit that holds your edits.
 
 ## Contents
 - Compare with the current built-ins

@@ -645,10 +645,11 @@ pub struct TaskCreateArgs {
     #[arg(long)]
     pub project: String,
     /// A workflow name, or a path to a workflow `.yaml` file. A name resolves
-    /// to `<repo>/.chocofactory/workflows/<name>.yaml` when the project has
-    /// a repo, else to the built-in of that name. A path (anything
-    /// containing `/` or ending in `.yaml` or `.yml`) is used as is; its
-    /// prompts and scripts resolve next to it.
+    /// to `<folder>/.chocofactory/workflows/<name>.yaml` in the project's
+    /// folder when that file exists, else to the built-in of that name;
+    /// `--repo` does not change this. A path (anything containing `/` or
+    /// ending in `.yaml` or `.yml`) is read by `choco` as is; its prompts and
+    /// scripts resolve next to it.
     #[arg(long)]
     pub workflow: String,
     #[arg(long)]
@@ -656,9 +657,10 @@ pub struct TaskCreateArgs {
     /// The task's initial message.
     #[arg(long)]
     pub prompt: String,
-    /// Working directory for the task's agent subprocess. Maps to
-    /// `config.cwd`. Defaults to the project's own repo path (issue #88)
-    /// when the project has one and this is omitted.
+    /// Working directory for the task's agent subprocess, and the repository
+    /// a worktree task forks from. Maps to `config.cwd`, sent as written: a
+    /// worktree task needs an absolute path to a Git repository. Defaults to
+    /// the project's folder when no task cwd is supplied.
     #[arg(long)]
     pub repo: Option<String>,
     /// Commit to fork the task's worktree from: a `<remote>/<branch>`
@@ -751,33 +753,33 @@ pub enum ProjectCmd {
     Create {
         /// Project name.
         name: String,
-        /// A repo this project's tasks default their own `--repo` to
-        /// (issue #88). Resolved to an absolute path client-side (a
-        /// relative path, including `.`, works) — canonicalization fails
-        /// before any request reaches the daemon if the path doesn't exist
-        /// or isn't a directory.
-        #[arg(long)]
-        repo: Option<String>,
+        /// The project's folder, which its tasks default `--repo` to. It
+        /// need not be a Git repository. Resolved to an absolute path
+        /// client-side (a relative path, including `.`, works); a path that
+        /// doesn't exist or isn't a directory fails before any request
+        /// reaches the daemon.
+        #[arg(long, alias = "repo")]
+        folder: Option<String>,
         /// The project's own cap on agent turns running at once. A project
         /// with a cap is its own pool: its turns neither use nor wait for the
         /// server's slots. `0` means no cap of its own.
         #[arg(long, value_name = "N")]
         max_agents: Option<u32>,
     },
-    /// Change a project's name, repo path and/or agent cap.
+    /// Change a project's name, folder and/or agent cap.
     Update {
         /// Project name or id.
         project: String,
         /// New name.
         #[arg(long)]
         name: Option<String>,
-        /// New repo path, resolved to an absolute path client-side like
-        /// `project create --repo`. Conflicts with `--no-repo`.
-        #[arg(long, conflicts_with = "no_repo")]
-        repo: Option<String>,
-        /// Clears the project's repo path. Conflicts with `--repo`.
-        #[arg(long, conflicts_with = "repo")]
-        no_repo: bool,
+        /// New project folder, resolved to an absolute path client-side like
+        /// `project create --folder`. Conflicts with `--no-folder`.
+        #[arg(long, alias = "repo", conflicts_with = "no_folder")]
+        folder: Option<String>,
+        /// Clears the project's folder. Conflicts with `--folder`.
+        #[arg(long, alias = "no-repo", conflicts_with = "folder")]
+        no_folder: bool,
         /// The project's own cap on agent turns running at once; `0` removes
         /// it, so the project shares the server's cap again. Applies to the
         /// next start decision, with no restart.
@@ -786,14 +788,14 @@ pub enum ProjectCmd {
     },
     /// List all projects.
     List,
-    /// Seed this project's repo with the built-in workflows and their
-    /// prompt files, under `<repo>/.chocofactory/workflows/` (issue #88).
+    /// Seed this project's folder with the built-in workflows and their
+    /// prompt files, under `<folder>/.chocofactory/workflows/` (issue #88).
     ///
     /// Never overwrites an existing file. Copies the built-ins in this
     /// version of chocofactoryd as a starting point (an eject); later
     /// upgrades don't change the copies.
-    /// The seeded directory is meant to be committed and shared with the
-    /// team: `git add .chocofactory/ && git commit`.
+    /// If the project folder is a Git repository, commit the seeded directory
+    /// to share it with the team: `git add .chocofactory/ && git commit`.
     InitWorkflows {
         /// Project name or id.
         project: String,
@@ -822,6 +824,23 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("--after <NEXT_TOKEN>"), "{text}");
         assert!(text.contains("next_token"), "{text}");
+    }
+
+    /// Setting and clearing the project folder at once is a usage error,
+    /// under the public spellings and the hidden old ones.
+    #[test]
+    fn project_update_refuses_setting_and_clearing_the_folder_at_once() {
+        for (set, clear) in [("--folder", "--no-folder"), ("--repo", "--no-repo")] {
+            let argv = ["choco", "project", "update", "p", set, "/x", clear];
+            let parsed = Cli::try_parse_from(argv)
+                .map(|_| ())
+                .map_err(|err| err.kind());
+            assert_eq!(
+                parsed,
+                Err(clap::error::ErrorKind::ArgumentConflict),
+                "{set} with {clear}"
+            );
+        }
     }
 
     #[test]

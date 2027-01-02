@@ -98,7 +98,7 @@ pub enum ClientError {
     /// Always reported rather than skipped: silently dropping an override
     /// would run the task on a model the caller didn't ask for.
     InvalidConfig(String),
-    /// `project create --repo`/`project update --repo` couldn't be resolved
+    /// `project create --folder`/`project update --folder` couldn't be resolved
     /// to an absolute, existing directory client-side (issue #88) — the
     /// daemon's own cwd differs from the user's, so `choco` canonicalizes
     /// before ever sending a request, and a failure here is reported
@@ -613,7 +613,7 @@ impl Client {
     }
 
     /// `repo_path` must already be an absolute, existing directory — the
-    /// caller (`choco project create --repo`) canonicalizes it client-side
+    /// caller (`choco project create --folder`) canonicalizes it client-side
     /// before this is ever called (issue #88); the daemon validates but
     /// does not canonicalize.
     pub async fn create_project(

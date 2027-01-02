@@ -786,7 +786,25 @@ impl fmt::Display for CreateTaskError {
             CreateTaskError::Start { task_id, source } => {
                 write!(f, "task '{task_id}' failed to start: {source}")
             }
-            CreateTaskError::Base(err) => write!(f, "{err}"),
+            CreateTaskError::Base(err) => {
+                write!(f, "{err}")?;
+                // Only git's own "there is no repository here": other
+                // discovery failures have other remedies.
+                if let worktree::BaseError::Git(worktree::WorktreeError::NotAGitRepo {
+                    source, ..
+                }) = err
+                    && let worktree::WorktreeError::GitFailed { stderr, .. } = source.as_ref()
+                    && stderr
+                        .trim()
+                        .starts_with("fatal: not a git repository (or any ")
+                {
+                    write!(
+                        f,
+                        "; pass --repo with the Git repository the task should work in"
+                    )?;
+                }
+                Ok(())
+            }
             CreateTaskError::BaseWithoutWorktree => {
                 write!(
                     f,

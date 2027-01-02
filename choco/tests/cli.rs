@@ -1647,86 +1647,98 @@ impl Drop for TempRepoDir {
     }
 }
 
-/// `project create --repo .` must resolve `.` client-side (`choco`'s own
+/// `project create --folder .` must resolve `.` client-side (`choco`'s own
 /// cwd, not the daemon's) before it ever reaches the API — the whole point
-/// of `canonicalize_repo` living in `choco/src/main.rs` rather than being
-/// left to the daemon. This is the one CLI-level proof that it actually
-/// runs, not just its request-body-building unit test in `client.rs`.
+/// of `canonicalize_folder` living in `choco/src/main.rs` rather than being
+/// left to the daemon. The old `--repo` spelling does the same. Neither
+/// folder is a Git repository.
 #[tokio::test]
 async fn project_create_with_repo_dot_sends_an_absolute_path() {
     let daemon = Daemon::spawn(TempHome::new()).await;
+    let (dot, other) = (TempRepoDir::new(), TempRepoDir::new());
+    std::fs::create_dir(other.0.join("inner")).unwrap();
 
-    let created = run_choco_json(
-        &daemon.base_url,
-        &["project", "create", "demo", "--repo", "."],
-    )
-    .await;
-    assert_eq!(created.code, Some(0), "stderr: {}", created.stderr);
-    let project = created.json();
-    let repo_path = project["repo_path"]
-        .as_str()
-        .expect("repo_path should be set");
-
-    let expected = std::fs::canonicalize(".").unwrap();
-    assert_eq!(
-        PathBuf::from(repo_path),
-        expected,
-        "repo_path should be choco's own cwd, canonicalized"
-    );
-    assert!(
-        PathBuf::from(repo_path).is_absolute(),
-        "repo_path should be absolute: {repo_path}"
-    );
+    for (flag, cwd, given) in [("--folder", &dot, "."), ("--repo", &other, "inner")] {
+        let created = run_choco_in(
+            Some(daemon._home.0.as_os_str()),
+            &cwd.0,
+            &daemon.base_url,
+            &["--json", "project", "create", "demo", flag, given],
+        )
+        .await;
+        assert_eq!(
+            created.code,
+            Some(0),
+            "create with {flag}: {}",
+            created.stderr
+        );
+        let expected = std::fs::canonicalize(cwd.0.join(given)).unwrap();
+        assert_eq!(
+            created.json()["repo_path"].as_str(),
+            expected.to_str(),
+            "create with {flag}"
+        );
+    }
 }
 
-/// `project update --no-repo` must send an explicit `repo_path: null`
-/// through clap and `client.rs`'s absent-vs-null `PATCH` body, not just
-/// omit the field (which would leave the old value in place per the
-/// server's semantics).
+/// `project update --folder` sets the folder and `--no-folder` sends an
+/// explicit `repo_path: null` through clap and `client.rs`'s absent-vs-null
+/// `PATCH` body; the old `--repo`/`--no-repo` spellings do the same.
 #[tokio::test]
 async fn project_update_no_repo_clears_the_repo_path() {
     let daemon = Daemon::spawn(TempHome::new()).await;
-    let repo = TempRepoDir::new();
+    let dirs = [TempRepoDir::new(), TempRepoDir::new(), TempRepoDir::new()];
+    let [old, new, other] = dirs.each_ref().map(|dir| {
+        let path = std::fs::canonicalize(&dir.0).unwrap();
+        path.to_str().unwrap().to_string()
+    });
 
-    let created = run_choco_json(
-        &daemon.base_url,
-        &[
-            "project",
-            "create",
-            "demo",
-            "--repo",
-            repo.0.to_str().unwrap(),
-        ],
-    )
-    .await
-    .json();
-    assert!(created["repo_path"].is_string(), "{created:?}");
-    let project_id = created["id"].as_str().unwrap().to_string();
+    for (flags, expected) in [
+        (vec!["--folder", new.as_str()], json!(new)),
+        (vec!["--repo", other.as_str()], json!(other)),
+        (vec!["--no-folder"], Value::Null),
+        (vec!["--no-repo"], Value::Null),
+    ] {
+        // Seeded through the API, not through a spelling under test.
+        let seeded = api_post(
+            &daemon.base_url,
+            "/projects",
+            Some(json!({ "name": "demo", "repo_path": old })),
+        )
+        .await;
+        assert_eq!(seeded["repo_path"], old.as_str(), "{seeded}");
+        let id = seeded["id"].as_str().unwrap();
 
-    let updated = run_choco_json(
-        &daemon.base_url,
-        &["project", "update", &project_id, "--no-repo"],
-    )
-    .await;
-    assert_eq!(updated.code, Some(0), "stderr: {}", updated.stderr);
-    assert!(
-        updated.json()["repo_path"].is_null(),
-        "expected repo_path cleared: {:?}",
-        updated.json()
-    );
+        let mut args = vec!["project", "update", id];
+        args.extend(&flags);
+        let updated = run_choco_json(&daemon.base_url, &args).await;
+        assert_eq!(
+            updated.code,
+            Some(0),
+            "update with {flags:?}: {}",
+            updated.stderr
+        );
+        assert_eq!(
+            updated.json().get("repo_path"),
+            Some(&expected),
+            "response of {flags:?}"
+        );
 
-    // The clearing round-trips through `project list` too, not just the
-    // `update` response.
-    let listed = run_choco_json(&daemon.base_url, &["project", "list"]).await;
-    let found = listed
-        .json()
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["id"] == project_id)
-        .cloned()
-        .expect("project missing from list");
-    assert!(found["repo_path"].is_null(), "{found:?}");
+        let listed = run_choco_json(&daemon.base_url, &["project", "list"])
+            .await
+            .json();
+        let found = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            .expect("project missing from list");
+        assert_eq!(
+            found.get("repo_path"),
+            Some(&expected),
+            "list after {flags:?}"
+        );
+    }
 }
 
 /// `project init-workflows` seeds the built-in workflows and prompts into

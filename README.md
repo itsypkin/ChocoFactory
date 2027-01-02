@@ -32,7 +32,7 @@ Handing a coding task to an AI agent and walking away goes wrong in familiar way
 
 - **A workflow is a state machine.** Every task moves through explicit stages, and every transition is a named outcome. The built-in `coding-task` goes: code → internal review → open a PR → wait for CI → human review → done. Every way back (a rejected review, red CI, your `/request-changes`, a resumed escalation, an answered blocker, a PR that started conflicting) goes through a revise stage, so there is one path for fixing things.
 - **Several workflows come built in.** `coding-task` is the full pipeline above. `coding-task-planned` puts a planning agent in front: it checks the spec against the code and asks you only when it must. `chat` is a deliberately simple example, a single standing conversation with an agent.
-- **A workflow is just a YAML file.** You, or your agents, can write your own workflows from scratch, or copy a built-in and change its stages, roles, models and prompts. Put them in your repo's `.chocofactory/workflows/` and the whole team shares them. See [Customising workflows](#customising-workflows).
+- **A workflow is just a YAML file.** You, or your agents, can write your own workflows from scratch, or copy a built-in and change its stages, roles, models and prompts. Put them in your project folder's `.chocofactory/workflows/`; when that folder is a Git repository, commit them and the whole team shares them. See [Customising workflows](#customising-workflows).
 - **Harnesses and models are per role.** Roles run on Claude Code by default. A role can run on [omp (oh-my-pi)](https://github.com/can1357/oh-my-pi) instead, which reaches other providers' models, so the coder and the reviewer can run different models. For example, a Claude coder with an OpenAI GPT reviewer, using your existing omp login:
 
   ```
@@ -89,13 +89,15 @@ To update, run `choco update`. `choco update --check` only reports whether an up
 
 ## Quick start
 
-Set up once (`project create` is once per repo; start the daemon again after a reboot or logout, since nothing restarts it):
+Set up once from your project's folder (`project create` is once per project; start the daemon again after a reboot or logout, since nothing restarts it):
 
 ```
-choco server start                          # background daemon; waits until it answers
-choco server status                         # version, pid, port, open tasks
-choco project create <name> --repo <path>   # register a repo
+choco server start
+choco server status
+choco project create my-project --folder .
 ```
+
+`server start` runs the daemon in the background and waits until it answers, `server status` shows its version, pid, port and open tasks, and `project create` registers the folder.
 
 After that you only create tasks. Create one as in [How it is used](#how-it-is-used), and watch it in the [dashboard](#the-dashboard). The full walkthrough (statuses, cost and time, messages, cancelling, events) is in [docs/cli.md](docs/cli.md#a-full-walkthrough). If a task gets stuck, see [Stuck tasks](docs/cli.md#stuck-tasks).
 
@@ -186,12 +188,12 @@ With `clear: true` you must give `PATH` (with the folders your `claude`, `git` a
 A task's workflow comes from the first of these that matches:
 
 1. an explicit path: `choco task create --workflow <path-to.yaml>`;
-2. the project repo's `.chocofactory/workflows/<name>.yaml`;
+2. the project folder's `.chocofactory/workflows/<name>.yaml`;
 3. the built-in of that name, which ships inside the daemon.
 
-`choco project init-workflows <project>` copies the built-ins into the project's repo as a starting point, so a team can version its own stages, roles, models and prompts next to the code.
+`choco project init-workflows <project>` copies the built-ins into the project's folder as a starting point. If that folder is a Git repository, a team can version its own stages, roles, models and prompts next to the code.
 
-**Trust warning:** a repo's workflows, and any `--workflow` file, can run shell commands as you. Only point choco at repos and files you trust.
+**Trust warning:** a project folder's workflows (whether or not it is a repository), and any `--workflow` file, can run shell commands as you. Only point choco at folders and files you trust.
 
 To pass Claude Code settings to a role's agents (for example `attribution` to drop the `Co-Authored-By` trailer) without loosening the rest of their isolation, give the role `claude_settings` in `config.yaml` or the workflow: see [docs/workflows.md](docs/workflows.md#claude_settings-claude-code-settings-for-chocos-agents).
 
@@ -204,7 +206,7 @@ Two skills are available:
 - `run-choco-task` teaches Claude Code to drive a coding task end to end:
   write the spec, watch the task, review its PR and recover it.
 - `customize-choco-workflow` helps you change a workflow: it picks between a
-  per-task override, a workflow file and a repo workflow, and gives the
+  per-task override, a workflow file and a project workflow, and gives the
   rules for editing safely.
 
 Copy the whole skill folders, including `scripts/` and `reference/`, into
